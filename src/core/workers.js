@@ -544,10 +544,13 @@ async function runWorker({
     // a pinned account wins over the account the thread last ran on (the session is carried there)
     if (existing?.sessionId) { engine.sessionId = existing.sessionId; engine.account = pinned ? pinned.name : existing.account || null; }
     if (wake) {
-      // A parked job's scheduled check: the same session, preferably on the account it ran on (if that one is busy
-      // or limited, the normal pick chooses another ready one). A Codex session cannot move between accounts.
+      // A parked job's scheduled check: the same session, preferably on the account it ran on: while it is under its
+      // cap and not 2 or more jobs (running + parked) busier than the least loaded worker it could go to; otherwise
+      // the normal pick chooses another ready one and the session is carried there. A Codex session cannot move
+      // between accounts.
       engine.sessionId = wake.sessionId;
       engine.account = wake.account || null;
+      engine.wakeAffinity = true;
       if (codex && wake.account) engine.filter = (a) => isWorker(a) && a.name === wake.account;
     }
 
@@ -1127,7 +1130,7 @@ function statusText(cwd) {
     const { open, caps } = openAccounts(ready, { load, cache, now, max: cap });
     caps.forEach((c, n) => capOf.set(n, c));
     const order = pickOrder(open, { load, cache, now });
-    const fewest = order.length ? order[0].n : 0;
+    const fewest = order.length ? order[0].total : 0;
     order.forEach((o, k) => place.set(o.x.name, { k, o, fewest, alone: order.length === 1, order }));
   }
   for (const a of accounts) {
@@ -1147,13 +1150,13 @@ function statusText(cwd) {
       const capText = !c ? '' : c.unknown ? `usage unknown → cap ${c.cap}`
         : c.weekFull ? `week ${Math.round(c.pct)}% used → cap ${c.cap} (${c.lastResort ? 'every other worker is full' : 'takes one only when every other worker is full'})`
           : `daily spare ${c.spare.toFixed(1)}%/day → cap ${c.cap} (resets ${when(c.reset)})`;
-      // The order: fewest running jobs first; at the same load the lower tier; then a 5h window at 95%+ goes last; then
-      // the earliest weekly reset.
+      // The order: fewest jobs in total (running + parked) first; at the same load the lower tier; then a 5h window at
+      // 95%+ goes last; then the earliest weekly reset.
       const order = p ? p.order : [];
       const why = !p ? '' : [
-        p.alone ? 'only free worker' : p.o.n === p.fewest ? 'fewest jobs' : `more jobs than others`,
+        p.alone ? 'only free worker' : p.o.total === p.fewest ? 'fewest jobs incl. parked' : 'more jobs than others incl. parked',
         // the tier, when it put this worker before another one with as many jobs
-        !p.alone && order.some((o) => o.n === p.o.n && o.tier > p.o.tier) ? `tier ${p.o.tier} before tier ${Math.max(...order.filter((o) => o.n === p.o.n).map((o) => o.tier))}` : '',
+        !p.alone && order.some((o) => o.total === p.o.total && o.tier > p.o.tier) ? `tier ${p.o.tier} before tier ${Math.max(...order.filter((o) => o.total === p.o.total).map((o) => o.tier))}` : '',
         p.o.hot ? `5h window at ${Math.round(p.o.pct)}%, used after others with as many jobs` : '',
         p.o.reset ? `week resets ${when(p.o.reset)}` : 'weekly reset unknown',
       ].filter(Boolean).join('; ');

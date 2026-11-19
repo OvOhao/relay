@@ -117,8 +117,11 @@ account at 86% resetting in 4.5 days has 3.1 %/day → cap 1; one at 81% resetti
 **The order.** Among the workers that are ready (not limited, signed in, of the job's provider, not avoided by the
 health check) and under their cap, the pick (`engine._pick`, `pickOrder`) takes:
 
-1. the fewest **running** jobs on the account right now (every live run file of every process; a parked job holds no
-   run, so it counts 0; a job whose worker has exited and that only runs the project's `post_checks` counts 0 too);
+1. the fewest jobs on the account **in total: running + parked**. Running: every live run file of every process (a
+   job whose worker has exited and that only runs the project's `post_checks` counts 0). Parked: job records in state
+   `parked` on that account. A parked job holds no slot (the cap above counts running jobs only), but it wakes on its
+   account and spends that account's quota then, so an account with 1 running and 5 parked jobs gets a new job after
+   one with 1 running and none parked;
 2. at the same load, the lower tier (each worker's tier, 1 / 2 / 3, set on its card in the panel and stored as `tier`
    in `accounts.json`; 1 = most preferred and the default). With a, b at tier 1 and c at tier 2 the jobs go a, b, c,
    a, b, c: every worker still gets one job before any gets a second;
@@ -133,16 +136,21 @@ is picked like any worker, with its own tier and quota cap, and can be named as 
 Before this order the weekly reset came first, so every job went to the account whose week reset soonest (up to its
 3 slots) while the others idled.
 
-**Exceptions.** The account a resumed thread (or a parked job's wake) runs on is used while it is ready and under its
-own cap; otherwise the job goes to the next worker in the order above. An explicit `account` is used while it is ready
+**Exceptions.** The account a resumed thread runs on is used while it is ready and under its own cap; otherwise the job
+goes to the next worker in the order above. A parked job's **wake** keeps its session's account only while that account
+is ready, under its cap, and **not 2 or more jobs busier** (running + parked, the waking job itself not counted) than the
+least loaded account the wake could use; otherwise the wake goes to the first account in the order above and its
+session is carried there (`core/sessions.js` copies and verifies it; a Codex session cannot move, so a Codex wake stays
+on its account). An explicit `account` is used while it is ready
 and runs fewer than `jobsPerWorker` jobs, whatever its quota cap (the caller chose it); when it is full the job waits
 for a slot there (its ticket names that account). An explicit account that is limited or signed out is passed over.
 Codex workers follow the same rules among the Codex accounts.
 
-`relay_status` shows, per ready worker, its cap and place, e.g. `1 running, 0 parked · daily spare 11.2%/day → cap 3
-(resets Thu 08:59 AM) · next in line (fewest jobs; week resets Thu 08:59 AM)`, `usage unknown → cap 2`,
+`relay_status` shows, per ready worker, its running and parked jobs, its cap and place, e.g. `1 running, 0 parked ·
+daily spare 11.2%/day → cap 3 (resets Thu 08:59 AM) · next in line (fewest jobs incl. parked; week resets Thu 08:59
+AM)`, `#2 in line (more jobs than others incl. parked; …)`, `usage unknown → cap 2`,
 `week 96% used → cap 0 (takes one only when every other worker is full)`, or `full: 1 of 1 jobs`. The panel's account
-card shows `Working · 2/3 jobs` (`正在工作 · 2/3 个任务`), with the daily spare in its tooltip.
+card shows `Working · 2/3 jobs · 5 parked` (`正在工作 · 2/3 个任务 · 挂起 5`), with the daily spare in its tooltip.
 
 ## Job priority
 

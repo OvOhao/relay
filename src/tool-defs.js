@@ -24,7 +24,7 @@ const TOOLS = [
         context: { type: 'string', description: 'Background from this conversation the worker needs: the user\'s goal in their words, decisions already made, constraints, relevant files, what has been tried.' },
         thread: { type: 'string', description: 'Short kebab-case name for this line of work, e.g. "auth-refactor". Reuse it to continue; omit for a one-off.' },
         read_only: { type: 'boolean', description: 'True for investigation or review that must not change any file.' },
-        account: { type: 'string', description: 'Optional: run on this worker account (its e-mail or name as relay_status lists it), e.g. to run two jobs on two different accounts at the same time. Omit to let Relay pick: among workers under their own cap (1-3 jobs at once, from how much weekly usage they have left per day until the reset), the one with the fewest running jobs, then the lower tier (1-3, set per worker in Relay\'s panel), then the one whose weekly usage resets soonest. The leader account (this window) only takes jobs while its switch "Leader takes jobs too" is on. A named account is used up to 3 jobs whatever its cap; when it is full the job waits for a slot there (one that is limited or signed out is passed over).' },
+        account: { type: 'string', description: 'Optional: run on this worker account (its e-mail or name as relay_status lists it), e.g. to run two jobs on two different accounts at the same time. Omit to let Relay pick: among workers under their own cap (1-3 jobs at once, from how much weekly usage they have left per day until the reset), the one with the fewest jobs (running + parked: parked jobs hold no slot but wake on that account), then the lower tier (1-3, set per worker in Relay\'s panel), then the one whose weekly usage resets soonest. The leader account (this window) only takes jobs while its switch "Leader takes jobs too" is on. A named account is used up to 3 jobs whatever its cap; when it is full the job waits for a slot there (one that is limited or signed out is passed over).' },
         model: { type: 'string', description: 'Optional model for the worker, e.g. "haiku", "sonnet", "opus", "fable" or a full id such as "claude-haiku-5-5" or "claude-fable-5-1". Omit to use the worker account\'s default. Use a smaller model for mechanical work to save usage. For agent "codex": a Codex model id, or omit to use the Codex account\'s own.' },
         effort: {
           type: 'string', enum: ['low', 'medium', 'high', 'xhigh', 'max'],
@@ -192,14 +192,16 @@ TOOLS.push({
 const WORKER_RULE = 'Which worker gets a job: each worker has its own cap of jobs at once from its weekly quota. Daily spare = ' +
   '(100 - weekly % used) / days until its weekly reset (at least 0.25): 10 %/day or more -> 3 jobs, 5 to 10 -> 2, below 5 -> 1; ' +
   'a week at 95% or more -> 0 (it takes one job only when every other ready worker is at its cap); usage unknown -> 2; never above ' +
-  'Settings > Jobs per worker (at most 3). Among the workers under their cap Relay takes the one with the fewest running jobs (parked ' +
-  'jobs do not count), so every worker gets one before any gets a second; at the same load the lower tier first (each worker has a tier ' +
+  'Settings > Jobs per worker (at most 3). Among the workers under their cap (which counts running jobs only) Relay takes the one with ' +
+  'the fewest jobs in total, running + parked (a parked job holds no slot, but it wakes on that account and spends its quota), so every ' +
+  'worker gets one before any gets a second; at the same load the lower tier first (each worker has a tier ' +
   '1, 2 or 3 in Relay\'s panel, 1 = most preferred and the default: with a and b at tier 1 and c at tier 2 jobs go a, b, c, a, b, c), ' +
   'then within a tier a 5-hour window at 95% or more goes after the others, then the earliest weekly reset, the least recently used. ' +
   'The leader account (this window) takes jobs like a worker only while its switch "Leader takes jobs too" is on. ' +
   'Background jobs (relay_start, parked wakes, jobs started from the panel) wait for a free worker or their folder as long as it takes ' +
   '(Settings: backgroundMaxWaitMin), showing their place in line; only relay_run gives up with BUSY after 30 minutes. A thread continues on its own worker only while that ' +
-  'worker is under its cap; an explicit `account` is used up to 3 jobs whatever its cap, and the job waits when it is full. ' +
+  'worker is under its cap; a parked job wakes on its own worker only while that worker is under its cap and not 2 or more jobs ' +
+  '(running + parked) busier than the least loaded one it could use, otherwise its session is carried to that one; an explicit `account` is used up to 3 jobs whatever its cap, and the job waits when it is full. ' +
   'relay_status shows each worker\'s tier, daily spare, cap and place in line.';
 
 const HELP_ORDER = ['relay_run', 'relay_start', 'relay_wait', 'relay_poll', 'relay_cancel', 'relay_ack', 'relay_wake', 'relay_health', 'relay_status', 'relay_ledger'];

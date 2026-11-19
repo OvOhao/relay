@@ -89,7 +89,7 @@ test('relay_status says who is next in line and why, with running and parked cou
   s.busy('a', 1);
   const { statusText } = require(`${SRC}/core/workers`);
   const text = statusText();
-  assert.match(text, /b@x\.com \[worker\] ready .*· 0 running, 0 parked · daily spare 280\.0%\/day → cap 3 \(resets .*\) · next in line \(fewest jobs; week resets /);
+  assert.match(text, /b@x\.com \[worker\] ready .*· 0 running, 0 parked · daily spare 280\.0%\/day → cap 3 \(resets .*\) · next in line \(fewest jobs incl\. parked; week resets /);
   assert.match(text, /a@x\.com \[worker\] ready .*· 1 running, 0 parked .*#2 in line/);
 });
 

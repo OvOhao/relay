@@ -36,6 +36,7 @@ const T = {
     accounts: 'Accounts', refresh_usage: 'Refresh usage', more_actions: (x) => `More actions for ${x}`,
     ready: 'Ready', working: 'Working now', limited: 'Limited', back_in_pre: 'back in ', back_in_post: '',
     working_jobs: (n, cap) => `Working · ${cap != null ? `${n}/${cap}` : n} job${n === 1 && cap == null ? '' : 's'}`,
+    parked_count: (m) => `${m} parked`,
     cap_title: (c) => c.unknown ? `Usage unknown → up to ${c.cap} jobs at once` : c.weekFull ? `Week at 95% or more → ${c.cap ? '1 job, every other worker is full' : 'no job while another worker has room'}` : `Daily spare ${c.spare}%/day → up to ${c.cap} jobs at once`, parked_wakes: (x) => `Parked · wakes ${x}`, more_jobs: (n) => `+${n} more`,
     parked_tip: 'Long-running work was launched and checked; no worker is held until this time, then the same session checks on it.',
     signin_needed: 'Sign-in needed', sign_in: 'Sign in',
@@ -145,6 +146,7 @@ const T = {
     accounts: '账号', refresh_usage: '刷新额度', more_actions: (x) => `${x} 的更多操作`,
     ready: '就绪', working: '正在工作', limited: '额度用完', back_in_pre: '', back_in_post: ' 后恢复',
     working_jobs: (n, cap) => `正在工作 · ${cap != null ? `${n}/${cap}` : n} 个任务`,
+    parked_count: (m) => `挂起 ${m}`,
     cap_title: (c) => c.unknown ? `额度未知 → 同时最多 ${c.cap} 个任务` : c.weekFull ? `本周额度已用 95% 以上 → ${c.cap ? '其他 worker 都满了，可接 1 个' : '其他 worker 有空位时不接任务'}` : `每天可用余量 ${c.spare}%/天 → 同时最多 ${c.cap} 个任务`, parked_wakes: (x) => `已挂起 · ${x} 回来检查`, more_jobs: (n) => `还有 ${n} 个`,
     parked_tip: '长时间运行的任务已启动并确认在跑；到这个时间之前不占用任何 worker，到时同一个会话回来检查。',
     signin_needed: '需要重新登录', sign_in: '登录',
@@ -504,9 +506,11 @@ function statusLine(a) {
   const s = stateOf(a);
   const n = (a.work || []).length;
   const cap = a.cap ? a.cap.cap : null; // this worker's own cap from its weekly quota
-  const text = s === 'working' ? (n ? t('working_jobs', n, cap) : t('working'))
+  const m = (a.parked || []).length; // parked jobs hold no slot, but they wake on this account
+  const base = s === 'working' ? (n ? t('working_jobs', n, cap) : t('working'))
     : s === 'limited' ? [t('limited'), ' · ', t('back_in_pre'), h('span', { class: 'num', 'data-cd': a.blockedUntil }, fmtCountdown(a.blockedUntil)), t('back_in_post')]
       : s === 'login' ? t('signin_needed') : t('ready');
+  const text = m ? [...[].concat(base), ' · ', t('parked_count', m)] : base;
   return h('div', { class: `status s-${s}`, title: s === 'limited' ? t('resets_at', fmtTime(a.blockedUntil)) : a.cap ? t('cap_title', a.cap) : null }, h('i', { class: 'dot' }), h('span', {}, text));
 }
 // The spinner is for readings someone is waiting for: an account's first one, or after pressing Refresh.

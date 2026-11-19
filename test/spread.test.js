@@ -42,9 +42,10 @@ function sandbox(names = ['a', 'b', 'c'], plan = {}) {
   const { Engine } = require(`${SRC}/core/engine`);
   const engines = [];
   // A job's pick that KEEPS its reservation (as a running job would), so picks add up like real jobs.
-  const job = ({ pinned = null, preferred = null, max = store.jobsPerWorker(), provider = null } = {}) => {
+  const job = ({ pinned = null, preferred = null, max = store.jobsPerWorker(), provider = null, filter = (x) => !x.desktop, wake = false } = {}) => {
     const e = new Engine();
-    e.filter = (x) => !x.desktop;
+    e.filter = filter;
+    if (wake) e.wakeAffinity = true;
     if (provider) e.provider = provider;
     e.maxPerAccount = max;
     if (pinned) e.pinned = pinned;
@@ -102,18 +103,57 @@ test('the cap is 3 whatever Settings say; 1 and 2 still lower it', () => {
   s.release();
 });
 
-test('parked jobs count 0: a worker with parked jobs gets the next job before one that is running a job', () => {
+test('parked jobs hold no slot but count in the order: fewest jobs incl. parked go first', () => {
   const s = sandbox(['a', 'b']);
   s.setUsage({ a: [10, 5 * 24 * H], b: [10, 5 * H] }); // b resets sooner
   s.parkedJob('a');
   s.parkedJob('a');
   s.busy('b', 1);
-  assert.equal(s.job(), 'a', 'a has two parked jobs but none running; b runs one');
-  const { statusText } = require(`${SRC}/core/workers`);
+  assert.equal(s.job(), 'b', 'a: 0 running + 2 parked = 2; b: 1 running = 1');
   s.release();
+  const { statusText } = require(`${SRC}/core/workers`);
   const text = statusText();
-  assert.match(text, /a@x\.com \[worker\] ready .*· 0 running, 2 parked · daily spare 14\.0%\/day → cap 3 \(resets .*\) · next in line \(fewest jobs; week resets /);
-  assert.match(text, /b@x\.com \[worker\] ready .*· 1 running, 0 parked .*· #2 in line \(more jobs than others; week resets /);
+  assert.match(text, /b@x\.com \[worker\] ready .*· 1 running, 0 parked · daily spare .* · next in line \(fewest jobs incl\. parked; week resets /);
+  assert.match(text, /a@x\.com \[worker\] ready .*· 0 running, 2 parked · daily spare 14\.0%\/day → cap 3 \(resets .*\) · #2 in line \(more jobs than others incl\. parked; week resets /);
+});
+
+test('parked jobs take no slot: a worker with 3 parked jobs still runs 3 at once', () => {
+  const s = sandbox(['a']);
+  s.setUsage({ a: [10, 2 * 24 * H] }); // cap 3
+  for (let i = 0; i < 3; i++) s.parkedJob('a');
+  assert.deepEqual([s.job(), s.job(), s.job(), s.job()], ['a', 'a', 'a', 'BUSY'], 'the cap counts running jobs only');
+  s.release();
+});
+
+test("the user's case: leader (taking jobs) 1 running 0 parked vs a worker 1 running 5 parked: the next new job goes to the leader", () => {
+  const s = sandbox(['w']);
+  s.store.update('lead', { takesJobs: true });
+  s.setUsage({ lead: [10, 3 * 24 * H], w: [10, 1 * 24 * H] }); // both cap 3, same tier; the worker resets sooner
+  s.busy('lead', 1);
+  s.busy('w', 1);
+  for (let i = 0; i < 5; i++) s.parkedJob('w');
+  assert.equal(s.job({ filter: s.store.isWorker }), 'lead', 'lead: 1 job in total; w: 6');
+  assert.equal(s.job({ filter: s.store.isWorker }), 'lead');
+  assert.equal(s.job({ filter: s.store.isWorker }), 'w', 'lead now runs 3 (its cap): w gets one');
+  s.release();
+});
+
+test('a wake keeps its account unless it has 2 or more jobs (running + parked) more than the least loaded; then the order decides', () => {
+  const s = sandbox(['a', 'b', 'c']);
+  s.setUsage({ a: [10, 3 * 24 * H], b: [10, 2 * 24 * H], c: [10, 1 * 24 * H] });
+  const wake = () => s.job({ preferred: 'a', wake: true });
+  s.parkedJob('a'); // a 1, b 0, c 0
+  assert.equal(wake(), 'a', 'only 1 more: stays');
+  s.release();
+  s.parkedJob('a'); // a 2, b 0, c 0
+  assert.equal(wake(), 'c', '2 more: moves, to the first in the normal order (c resets soonest)');
+  s.release();
+  s.busy('b', 1);
+  s.busy('c', 1); // a 2, b 1, c 1: only 1 more than the least loaded
+  assert.equal(wake(), 'a');
+  s.release();
+  assert.equal(s.job({ preferred: 'a' }), 'a', 'a new job continuing a thread on a (not a wake) keeps it while under its cap');
+  s.release();
 });
 
 test('the 95% rule only orders accounts with the same number of jobs', () => {
@@ -124,8 +164,8 @@ test('the 95% rule only orders accounts with the same number of jobs', () => {
     assert.equal(s.job(), 'a', 'b now runs one, a none: fewest jobs wins over the 95% rule');
     const { statusText } = require(`${SRC}/core/workers`);
     const text = statusText();
-    assert.match(text, /b@x\.com \[worker\] ready .*· 1 running, 0 parked .*· next in line \(fewest jobs; week resets /);
-    assert.match(text, /a@x\.com \[worker\] ready .*· 1 running, 0 parked .*· #2 in line \(fewest jobs; 5h window at 96%, used after others with as many jobs; week resets /);
+    assert.match(text, /b@x\.com \[worker\] ready .*· 1 running, 0 parked .*· next in line \(fewest jobs incl\. parked; week resets /);
+    assert.match(text, /a@x\.com \[worker\] ready .*· 1 running, 0 parked .*· #2 in line \(fewest jobs incl\. parked; 5h window at 96%, used after others with as many jobs; week resets /);
     assert.equal(s.job(), 'b', 'one each again: the hot one goes after');
   } finally { s.release(); }
 });

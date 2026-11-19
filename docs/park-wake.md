@@ -31,8 +31,10 @@ The detached runner (`src/job-runner.js`) loops as follows:
 4. The sleeping runner does not wake the job itself. At the wake time it hands the job to a fresh runner process,
    which runs the code on disk now, and exits (see [A fresh process for every wake](#a-fresh-process-for-every-wake)).
 5. At the wake, `wakes` goes up by one, and `runWorker({ ...request, wake: { sessionId, account, provider, n } })`
-   resumes the same session with the scheduled-check prompt. The account it ran on is preferred; otherwise the normal
-   pick runs, with `jobsPerWorker` and BUSY waiting as usual. A Claude session is carried to the account that runs the
+   resumes the same session with the scheduled-check prompt. The account it ran on is preferred while it is under its
+   cap and not 2 or more jobs (running + parked) busier than the least loaded account the wake could use; otherwise the
+   normal pick runs (fewest jobs including parked ones first; see [Which worker gets a
+   job](handoff-and-priority.md#which-worker-gets-a-job)), with `jobsPerWorker` and BUSY waiting as usual. A Claude session is carried to the account that runs the
    check (see [Sessions across accounts](handoff-and-priority.md#sessions-across-accounts)). Codex sessions cannot
    move, so a Codex wake is limited to its own account.
 6. If every worker is busy or limited at a wake, the job parks again for 5 minutes (or until the limit resets).

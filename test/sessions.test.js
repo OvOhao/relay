@@ -204,3 +204,37 @@ test('"No conversation found" is its own outcome (session_missing), never a usag
   assert.equal(o.code, 'session_missing');
   assert.equal(be.outcome({ sid: 's', stderr: 'No conversation found with session ID: x', code: 1 }).code, 'session_missing');
 });
+
+// ---- a parked job's wake goes to a less loaded worker, its session carried there ----
+function parkedRecord(account, cwd) {
+  const jobs = require(`${SRC}/core/jobs`);
+  fs.mkdirSync(jobs.dir(), { recursive: true });
+  const id = `pk-${account}-${Math.random().toString(36).slice(2, 8)}`;
+  fs.writeFileSync(jobs.jobFile(id), JSON.stringify({ id, state: 'parked', account, wakeAt: Date.now() + 3600e3, createdAt: Date.now(), request: { task: 'x', cwd }, cwd }));
+  return id;
+}
+
+test('a wake moves off its own account when that one has 2 or more jobs (running + parked) more than the least loaded; the session is carried', async () => {
+  const s = sandbox();
+  s.store.saveSettings({ jobsPerWorker: 3 });
+  s.store.markLimited('w2', s.store.nowSec() + 3600, 'usage'); // only w1 (the session's account) and w3 (own projects folder)
+  const a = await workers().runWorker({ task: 'turn 1: launch it', cwd: s.project, thread: 'exp', account: 'w1' });
+  assert.equal(a.ok, true, a.text);
+  const sid = a.sessionId;
+  const wake = (n) => ({ sessionId: sid, account: 'w1', provider: 'claude', n, files: [], jobId: `job-${n}`, report: a.report, handoffs: 0, sessions: [] });
+
+  parkedRecord('w1', s.project); // w1: 1 parked, w3: 0 -> only 1 more: the wake stays on its own account
+  const stay = await workers().runWorker({ task: 'turn 1: launch it', cwd: s.project, thread: 'exp', wake: wake(1) });
+  assert.equal(stay.ok, true, stay.text);
+  assert.equal(stay.accountName, 'w1');
+  assert.equal(stay.sessionId, sid);
+
+  parkedRecord('w1', s.project); // w1: 2 parked, w3: 0 -> 2 more: the wake moves to w3
+  const moved = await workers().runWorker({ task: 'turn 1: launch it', cwd: s.project, thread: 'exp', wake: wake(2) });
+  assert.equal(moved.ok, true, moved.text);
+  assert.equal(moved.accountName, 'w3', 'the least loaded worker takes the wake');
+  assert.equal(moved.sessionId, sid, 'the same session');
+  assert.match(moved.text, /The session moved to w3: Relay copied it there first/);
+  assert.ok(fs.existsSync(s.transcript('w3', sid)), 'carried into w3\'s own projects folder (verified by core/sessions.js)');
+  assert.equal(s.invocations().filter((i) => i.behaviour === 'missing-session').length, 0, 'the CLI never failed to find it');
+});

@@ -217,10 +217,12 @@ class Engine extends EventEmitter {
 
   // The account for the next attempt. Worker runs (maxPerAccount set) give each account its own cap from its weekly
   // quota (workerCaps: how much of its week is left per day until the reset; never above maxPerAccount): an account at
-  // its cap is not free. Among the ready accounts under their caps, the preferred one (the account a resumed session
-  // lives on) wins; otherwise the first in pickOrder (the fewest Relay runs on it right now, so every worker gets one
-  // job before any gets a second; at the same load a 5-hour window at 95% or more goes last, then the weekly window that
-  // resets soonest, the least recently used, registry order). An account the caller pinned (this.pinned) is used
+  // its cap is not free (the cap counts running jobs only: a parked job holds no slot). Among the ready accounts under
+  // their caps, the preferred one (the account a resumed session lives on) wins (a parked job's wake, this.wakeAffinity:
+  // only while it is not WAKE_SLACK or more jobs busier, running + parked, than the least loaded one); otherwise the
+  // first in pickOrder (the fewest jobs in total, running + parked, so every worker gets one job before any gets a
+  // second; then the tier, a 5-hour window at 95% or more last, the weekly window that resets soonest, the least
+  // recently used, registry order). An account the caller pinned (this.pinned) is used
   // while it is under maxPerAccount, whatever its quota cap (the caller chose it); when it is full the run waits for it.
   // When every ready account is at its cap, _pick answers BUSY and the run waits for a slot. Several windows start jobs
   // at the same moment, so choosing and reserving (lastUsed + this run's account in its run file, via onReserve) happen
@@ -232,6 +234,7 @@ class Engine extends EventEmitter {
       const now = store.nowSec();
       const accounts = store.load().filter((x) => this._accepts(x));
       const load = activeRuns();
+      const parked = parkedLoad();
       const cache = usageCache();
       const max = this.maxPerAccount;
       const ready = accounts.filter((x) => store.isReady(x, now));
@@ -257,7 +260,7 @@ class Engine extends EventEmitter {
             if (t.pinned) n = pool.some((x) => x.name === t.pinned) && (seen.get(t.pinned) || 0) < max ? t.pinned : null;
             else {
               const can = openIn(pool, seen).filter((x) => !Array.isArray(t.accepts) || t.accepts.includes(x.name));
-              n = can.length ? pickOrder(can, { load: seen, cache, now })[0].x.name : null;
+              n = can.length ? pickOrder(can, { load: seen, parked, cache, now })[0].x.name : null;
             }
             if (n) seen.set(n, (seen.get(n) || 0) + 1);
           }
@@ -269,7 +272,15 @@ class Engine extends EventEmitter {
       if (pinnedReady) a = ready.find((x) => x.name === this.pinned);
       else {
         a = (preferred && open.find((x) => x.name === preferred)) || null; // a resumed session's account, under its cap
-        if (!a && open.length) a = pickOrder(open, { load: seen, cache, now })[0].x;
+        // A parked job's wake: its own account only while it is not WAKE_SLACK or more jobs (running + parked) busier
+        // than the least loaded account it could go to; otherwise the session moves (core/sessions.js carries it).
+        this.wakeMoved = null;
+        if (a && this.wakeAffinity) {
+          const total = (x) => (seen.get(x.name) || 0) + (parked.get(x.name) || 0);
+          const least = Math.min(...open.map(total));
+          if (total(a) - least >= WAKE_SLACK) { this.wakeMoved = { from: a.name, jobs: total(a), least }; a = null; }
+        }
+        if (!a && open.length) a = pickOrder(open, { load: seen, parked, cache, now })[0].x;
       }
       if (!a) return null;
       this._dropTicket();
@@ -500,6 +511,9 @@ function usageCache() {
   try { return require('./usage').readCache(); } catch { return {}; }
 }
 const WEEK = 7 * 86400;
+// A wake stays on its session's own account unless that account has this many more jobs (running + parked) than the
+// least loaded account it could go to.
+const WAKE_SLACK = 2;
 const SESSION_HOT = 95; // a 5-hour window this full is used after the others with the same number of jobs
 // When the account's weekly usage window resets next (seconds), or null when unknown. A reading from before the
 // last reset still tells the weekday and time: the window repeats every 7 days.
@@ -511,19 +525,22 @@ function weeklyReset(u, now) {
 }
 // The order accounts that are ready and have a free slot are used in (every worker gets one job before any worker gets
 // a second, two before any gets a third; then worker tiers):
-//   1. the fewest Relay runs on it right now (parked jobs hold no run, so they count 0);
+//   1. the fewest jobs on it in total: Relay runs right now plus parked jobs (a parked job holds no slot, but it wakes on
+//      that account and spends its quota then, so an account with many parked jobs gets new ones last);
 //   2. at the same load, the lower tier first (Accounts panel: 1 = most preferred, the default; 2; 3). With a and b at
 //      tier 1 and c at tier 2, jobs go a, b, c, a, b, c, ...: c gets its first job once a and b have one each;
 //   3. within a tier, a 5-hour window at 95% or more goes after the others;
 //   4. the weekly window that resets soonest ("use it or lose it": what is left of it is gone at the reset), unknown
 //      reset times after known ones;
 //   5. the least recently used, then registry order.
-// Returns [{ x: account, i, n: runs now, tier, reset, hot }], best first.
-function pickOrder(accounts, { load = activeRuns(), cache = usageCache(), now = store.nowSec() } = {}) {
+// Returns [{ x: account, i, n: runs now, parked, total, tier, reset, hot }], best first.
+function pickOrder(accounts, { load = activeRuns(), parked = parkedLoad(), cache = usageCache(), now = store.nowSec() } = {}) {
   return accounts.map((x, i) => {
     const u = cache[x.name]?.data || null;
-    return { x, i, n: load.get(x.name) || 0, tier: store.tierOf(x), reset: weeklyReset(u, now), hot: Number(u?.session?.pct) >= SESSION_HOT, pct: Number(u?.session?.pct) };
-  }).sort((p, q) => (p.n - q.n) || (p.tier - q.tier) || (p.hot - q.hot)
+    const n = load.get(x.name) || 0;
+    const pk = parked.get(x.name) || 0;
+    return { x, i, n, parked: pk, total: n + pk, tier: store.tierOf(x), reset: weeklyReset(u, now), hot: Number(u?.session?.pct) >= SESSION_HOT, pct: Number(u?.session?.pct) };
+  }).sort((p, q) => (p.total - q.total) || (p.tier - q.tier) || (p.hot - q.hot)
     || ((p.reset == null) - (q.reset == null)) || (p.reset != null && q.reset != null ? p.reset - q.reset : 0)
     || (p.x.lastUsed || 0) - (q.x.lastUsed || 0) || p.i - q.i);
 }
@@ -563,6 +580,16 @@ function openAccounts(accounts, opts = {}) {
   return { open: accounts.filter((x) => (load.get(x.name) || 0) < caps.get(x.name).cap), caps };
 }
 
+// How many parked jobs each account has (job records in state "parked"; a job that is waking is "queued" again, so
+// it is not counted here): they hold no slot, but they wake on that account.
+function parkedLoad() {
+  const count = new Map();
+  let list = [];
+  try { list = require('./jobs').list(); } catch { return count; }
+  for (const j of list) if (j && j.state === 'parked' && j.account) count.set(j.account, (count.get(j.account) || 0) + 1);
+  return count;
+}
+
 // How many Relay runs use each account right now: the live run files of every process (each Claude window's Relay
 // tool writes one per job) plus this process's own engines (counted once: its own run files are skipped).
 function activeRuns() {
@@ -573,4 +600,4 @@ function activeRuns() {
   return count;
 }
 
-module.exports = { Engine, splitArgs, PERMISSION_MODES, CONTINUE_PROMPT, pickOrder, weeklyReset, activeRuns, SESSION_HOT, dailyCap, workerCaps, openAccounts, WEEK_FULL, liveTickets, ticketsDir };
+module.exports = { Engine, splitArgs, PERMISSION_MODES, CONTINUE_PROMPT, pickOrder, weeklyReset, activeRuns, parkedLoad, WAKE_SLACK, SESSION_HOT, dailyCap, workerCaps, openAccounts, WEEK_FULL, liveTickets, ticketsDir };
