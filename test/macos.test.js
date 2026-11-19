@@ -213,9 +213,10 @@ test('permission rules are cleaned: tool names with an optional pattern, nothing
   sandbox();
   const store = require(`${SRC}/core/store`);
   const { rules, bad } = store.cleanAllowedTools(['Bash(python3 *)', ' Bash(ssh gpu-box *) ', 'WebFetch', 'mcp__github__get_issue', 'Bash(python3 *)', '',
-    '--dangerously-skip-permissions', 'Bash(rm -rf /)\n--x', 'Bash(', 7]);
-  assert.deepEqual(rules, ['Bash(python3 *)', 'Bash(ssh gpu-box *)', 'WebFetch', 'mcp__github__get_issue']);
-  assert.deepEqual(bad, ['--dangerously-skip-permissions', 'Bash(rm -rf /)\n--x', 'Bash(', '7']);
+    'mcp__my-tools', 'mcp__my-tools__whoami',
+    '--dangerously-skip-permissions', '-x', 'Bash(rm -rf /)\n--x', 'Bash(', 7]);
+  assert.deepEqual(rules, ['Bash(python3 *)', 'Bash(ssh gpu-box *)', 'WebFetch', 'mcp__github__get_issue', 'mcp__my-tools', 'mcp__my-tools__whoami']);
+  assert.deepEqual(bad, ['--dangerously-skip-permissions', '-x', 'Bash(rm -rf /)\n--x', 'Bash(', '7']);
 });
 
 test('every worker run gets the rules from Settings as --allowedTools, and Extra args as they are', async () => {

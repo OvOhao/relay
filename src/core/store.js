@@ -277,9 +277,11 @@ const DEFAULT_SETTINGS = { backgroundMaxWaitMin: 0, preventSleepForWakes: false,
 
 // Commands (and other tools) workers may use without asking: Claude Code permission rules, passed to every worker and
 // takeover run as --allowedTools. A rule is a tool name, optionally with a pattern in parentheses: "Bash(npm test)",
-// "Bash(python3 *)", "WebFetch", "mcp__github__get_issue". One line, starting with a letter, so it can never be read
-// as another command-line flag. Returns { rules, bad }: the cleaned, de-duplicated rules and whatever was refused.
-const RULE_RE = /^[A-Za-z][A-Za-z0-9_]*(\([^\n\r]{1,300}\))?$/;
+// "Bash(python3 *)", "WebFetch", "mcp__github__get_issue". MCP server names may contain hyphens ("mcp__my-tools",
+// "mcp__my-tools__whoami"), so the name allows them after its first character. One line, starting with a letter, so it
+// can never be read as another command-line flag. Returns { rules, bad }: the cleaned, de-duplicated rules and whatever
+// was refused.
+const RULE_RE = /^[A-Za-z][A-Za-z0-9_-]*(\([^\n\r]{1,300}\))?$/;
 function cleanAllowedTools(list) {
   const rules = [];
   const bad = [];
