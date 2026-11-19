@@ -107,9 +107,12 @@ function gitPathAbs(cwd, prefix, rel) {
 // hidePaths / writePaths / protectedPaths / outputFile: the job's path rules, told to the worker (Relay enforces them).
 const ISOLATED_NOTE = 'This is an ISOLATED job (an independent review or audit): Relay gives you no project ledger and no results or conclusions of other workers, and you must not look for them (not in Relay\'s files either). Form your own judgment from the material itself.';
 // handoff: { note, n } when this is the first prompt of a new session that continues a thread whose context was full.
-function buildPrompt({ task, context, ledger, resumed, scopes = null, isolated = false, readOnly = false, hidePaths = null, writePaths = null, protectedPaths = null, outputFile = '', handoff = null }) {
+// claudeDefault: a Claude job in Claude Code's "default" permission mode (read-only jobs): told what that mode refuses.
+function buildPrompt({ task, context, ledger, resumed, scopes = null, isolated = false, readOnly = false, hidePaths = null, writePaths = null, protectedPaths = null, outputFile = '', handoff = null, claudeDefault = false }) {
   const limit = readOnly
-    ? `This job is READ-ONLY: do not create, change or delete any file in the project, neither with edit tools (they are disabled) nor with shell commands (no redirects, no python or other scripts that write)${outputFile ? '; Relay writes the report file itself' : ''}. Put scratch files, if you need any, in a temporary folder outside the project. Relay compares the folder before and after the job and flags any change as READ_ONLY_VIOLATED.`
+    ? `This job is READ-ONLY: do not create, change or delete any file in the project, neither with edit tools (they are disabled) nor with shell commands (no redirects, no python or other scripts that write)${outputFile ? '; Relay writes the report file itself' : ''}. ${claudeDefault
+      ? 'It runs in Claude Code\'s "default" permission mode, where nobody can approve a request: reading files outside the current folder, writing anywhere (also /tmp), and shell commands that are neither read-only nor in the allowed list (Relay\'s Settings, the project\'s health_checks) are refused. Keep commands simple (one command per call; `cmd; echo $?` counts as two), and when a call you need is refused, say exactly which in your report instead of trying variants.'
+      : 'Put scratch files, if you need any, in a temporary folder outside the project.'} Relay compares the folder before and after the job and flags any change as READ_ONLY_VIOLATED.`
     : writePaths && writePaths.length
     ? `You may create or change files ONLY under: ${writePaths.join(', ')} (relative to the current folder). Edits anywhere else are refused, and any change outside these paths (also by a shell command) makes Relay fail the job.`
     : scopes && scopes.length
@@ -550,7 +553,7 @@ async function runWorker({
 
     const promptBase = {
       context: String(context || ''), scopes: run.scopes,
-      isolated: isolatedJob, readOnly: !!readOnly, hidePaths: hide, writePaths: writeOnly, outputFile: out ? out.rel : '',
+      isolated: isolatedJob, readOnly: !!readOnly, claudeDefault: !!readOnly && !codex, hidePaths: hide, writePaths: writeOnly, outputFile: out ? out.rel : '',
       protectedPaths: readOnly ? null : config.protected.map((p) => `${p.pattern}${p.appendOnly ? ' (new files may be added)' : ''}`),
     };
     const prompt = wake ? park.wakePrompt(wake.n || 1, { manual: !!wake.manual }) : buildPrompt({
@@ -656,6 +659,10 @@ async function runWorker({
       // read-only: no edit tool at all (Claude Code's "default" mode; plan mode made the harness push Explore agents
       // and ExitPlanMode, at odds with the job's own instructions)
       if (readOnly) deniedTools.push(...EDIT_TOOLS);
+      // "default" mode (read-only and write_paths jobs) refuses every command that is neither read-only nor allowed,
+      // on every account alike: the project's health_checks are commands its jobs are declared to need, so they are
+      // allowed exactly as written (relay_health checks each account can run them).
+      if (readOnly || writeOnly.length) for (const c of config.healthChecks || []) if (c && c.cmd) allowedTools.push(`Bash(${String(c.cmd).trim()})`);
       if (!readOnly) for (const p of config.protected) if (!p.appendOnly) deniedTools.push(...project.pathRules('Edit', config.root, p.pattern), ...project.pathRules('Write', config.root, p.pattern));
     }
     // read-only: Codex needs 'plan' (its read-only profile); Claude runs in 'default' with every edit tool denied.

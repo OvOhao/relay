@@ -18,7 +18,7 @@ function sandbox({ names = ['w1', 'w2'], health = {}, trusted = names } = {}) {
   Object.assign(process.env, {
     RELAY_HOME: path.join(root, 'home'), RELAY_HUB: path.join(root, 'hub'), FAKE_STATE: path.join(root, 'state'),
     FAKE_PLAN: '{}', RELAY_CLAUDE_CMD: JSON.stringify([process.execPath, FAKE_CLAUDE]), RELAY_TICK: '0.05', RELAY_SLACK: '0',
-    FAKE_HEALTH: JSON.stringify(health),
+    FAKE_HEALTH: JSON.stringify(health), RELAY_HEALTH_RETRY_MS: '10',
   });
   for (const k of ['RELAY_TAKEOVER', 'FAKE_DELAY_MS', 'FAKE_REPORT', 'FAKE_TOOLS', 'FAKE_CONTEXT', 'FAKE_HEALTH_NOBLOCK', 'RELAY_HEALTH_EVERY_MS']) delete process.env[k];
   fs.mkdirSync(process.env.FAKE_STATE, { recursive: true });
@@ -115,10 +115,13 @@ test('relay_health: one haiku/low job per worker runs the listed commands; resul
   assert.equal(r.isError, false, r.text);
   assert.match(r.text, /Worker health for .*: 4 health_checks/);
   assert.match(r.text, /w1@x\.com: health: ok, checked \d\d:\d\d/);
-  assert.match(r.text, /w2@x\.com: health: 2 refused \(ssh, latexmk\), untrusted, checked \d\d:\d\d/);
-  assert.match(r.text, /REFUSED ssh -o BatchMode=yes gpu-box true/);
+  // w2 has not trusted the folder: its network check (ssh) is not run but reported as skipped, not as failed
+  assert.match(r.text, /w2@x\.com: health: 1 refused \(latexmk\), 1 skipped \(untrusted: ssh\), untrusted, checked \d\d:\d\d/);
+  assert.match(r.text, /SKIPPED ssh -o BatchMode=yes gpu-box true \(untrusted/);
+  assert.match(r.text, /REFUSED latexmk -v\n {10}\| This command requires approval/, 'what the refused call printed');
+  assert.match(r.text, /run mode: untrusted, not sandboxed, permission mode \w+/);
   assert.match(r.text, /ok {6}bin\/researchctl status \(exit 0\)/);
-  assert.match(r.text, /Fix: add "Bash\(ssh -o BatchMode=yes gpu-box true\)", "Bash\(latexmk -v\)" to Relay's Settings › Allowed commands/);
+  assert.match(r.text, /Fix: add "Bash\(latexmk -v\)" to Relay's Settings › Allowed commands/);
   assert.match(r.text, /w2@x\.com: workspace not trusted .* Fix: set projects\[".*"\]\.hasTrustDialogAccepted to true/);
   assert.match(r.text, /Relay does not change trust or permissions itself/);
   const inv = s.invocations();
@@ -130,14 +133,14 @@ test('relay_health: one haiku/low job per worker runs the listed commands; resul
     assert.equal(i.resume, null);
     for (const t of ['Edit', 'Write']) assert.ok(i.disallowedTools.includes(t), 'no file edits');
     assert.ok(i.disallowedTools.some((d) => d.startsWith('Read(/') && d.includes(`${path.sep}projects${path.sep}**`)), 'no reading Relay\'s records');
-    for (const c of CHECKS) assert.ok(i.prompt.includes(`. ${c}`), 'every listed command is in the prompt');
+    for (const c of CHECKS) assert.equal(i.prompt.includes(`. ${c}`), !(i.account === 'w2' && c === CHECKS[2]), 'every listed command is in the prompt, but no network check in an untrusted folder');
   }
   assert.deepEqual(inv.map((i) => i.account).sort(), ['w1', 'w2']);
   // stored under Relay's home, read by relay_status
   const saved = JSON.parse(fs.readFileSync(path.join(process.env.RELAY_HOME, 'health.json'), 'utf8'));
   assert.equal(Object.keys(saved).length, 2);
   const status = await toolCall('relay_status', { cwd: s.project });
-  assert.match(status.text, /Worker health in .*:\n {2}- w1@x\.com: health: ok, checked \d\d:\d\d\n {2}- w2@x\.com: health: 2 refused \(ssh, latexmk\), untrusted/);
+  assert.match(status.text, /Worker health in .*:\n {2}- w1@x\.com: health: ok, checked \d\d:\d\d\n {2}- w2@x\.com: health: 1 refused \(latexmk\), 1 skipped \(untrusted: ssh\), untrusted/);
   // one account only
   await toolCall('relay_health', { cwd: s.project, account: 'w1@x.com' });
   assert.equal(s.invocations().length, 3);
@@ -209,4 +212,102 @@ test('worker choice: a job naming a refused command avoids that worker; an untru
   const pinned = await workers().runWorker({ task: 'ssh into gpu-box', cwd: s.project, account: 'w1@x.com' });
   assert.equal(pinned.accountName, 'w1');
   assert.match(pinned.text, /HEALTH WARNING: the account asked for \(w1@x\.com\) failed its last health check/);
+});
+
+test('the tool result decides: "Exit code N" is a command that ran (even when it printed "Permission denied"), and its last lines are kept', () => {
+  const h = H();
+  const checks = h.checksOf({ healthChecks: [{ cmd: CHECKS[2] }, { cmd: CHECKS[3] }] });
+  const r = h.parseReport('no block', checks, [
+    { name: 'Bash', input: { command: CHECKS[2] }, done: true, error: true, errorText: 'Exit code 255\nuser@gpu-box: Permission denied (publickey).', output: 'Exit code 255\nuser@gpu-box: Permission denied (publickey).' },
+    { name: 'Bash', input: { command: CHECKS[3] }, done: true, output: 'Latexmk, version 4.85' },
+  ]);
+  assert.deepEqual(r.results.map((x) => [x.name, x.status, x.exit]), [['ssh', 'allowed', 255], ['latexmk', 'allowed', 0]]);
+  assert.match(r.results[0].output, /Permission denied \(publickey\)/);
+  assert.equal(h.networkFailure(checks[0], r.results[0]), true, 'ssh exit 255 is worth a retry');
+  assert.equal(h.networkFailure(checks[1], { status: 'allowed', exit: 1, output: 'Latexmk: missing file' }), false);
+  assert.equal(h.networkFailure({ name: 'curl', cmd: 'curl -sf https://example.org' }, { status: 'allowed', exit: 7, output: 'curl: (7) Failed to connect: Connection refused' }), true);
+  assert.equal(h.isNetworkCheck({ name: 'git', cmd: 'git ls-remote origin' }), true);
+  assert.equal(h.isNetworkCheck({ name: 'git', cmd: 'git status' }), false);
+});
+
+test('history: every check is kept (the last 20 per account and project) with each command\'s exit code, last output lines and run mode', async () => {
+  const s = sandbox({ names: ['w1'], health: { w1: { [CHECKS[3]]: 'allowed:3' } } });
+  const h = H();
+  await h.run({ cwd: s.project, account: 'w1' });
+  const failed = h.latest('w1', s.project);
+  const tex = failed.results.find((r) => r.name === 'latexmk');
+  assert.deepEqual([tex.status, tex.exit, tex.retried], ['allowed', 3, undefined], 'not a network failure: no retry');
+  assert.equal(tex.output.split('\n').length, 10, 'the last 10 lines');
+  assert.match(tex.output, /line 14 of latexmk -v$/);
+  assert.doesNotMatch(tex.output, /line 4 of/);
+  assert.deepEqual(tex.mode, { trusted: true, sandboxed: false, permissionMode: failed.mode.permissionMode });
+  assert.ok(failed.results.every((r) => r.mode && r.mode.trusted === true));
+  // the next check passes: the latest record says ok, the failure and its output stay in the history
+  process.env.FAKE_HEALTH = '{}';
+  const r = await h.run({ cwd: s.project, account: 'w1' });
+  assert.match(r.text, /w1@x\.com: health: ok/);
+  assert.match(r.text, /earlier: \d\d:\d\d 1 failed \(latexmk exit 3\)/);
+  assert.deepEqual(h.problems(h.latest('w1', s.project)), []);
+  const hist = h.history('w1', s.project);
+  assert.equal(hist.length, 2);
+  assert.deepEqual(h.problems(hist[1]), ['1 failed (latexmk exit 3)']);
+  assert.match(hist[1].results.find((x) => x.name === 'latexmk').output, /line 14 of latexmk -v/);
+  const onDisk = JSON.parse(fs.readFileSync(h.historyFile(), 'utf8'));
+  assert.equal(Object.values(onDisk)[0].length, 2);
+  // capped at 20
+  for (let i = 0; i < 20; i++) await h.checkOne(s.store.get('w1'), s.project, require(`${SRC}/core/project`).loadConfig(s.project).config);
+  assert.equal(h.history('w1', s.project, 100).length, h.HISTORY_MAX);
+  assert.equal(h.history('w1', s.project, 100).filter((x) => h.problems(x).length).length, 0, 'the oldest went first');
+});
+
+test('a network command that fails like a dropped connection is tried once more ~10 s later before it counts as failed', async () => {
+  const s = sandbox({ names: ['w1', 'w2'], health: { w1: { [CHECKS[2]]: 'flaky:255' }, w2: { [CHECKS[2]]: 'allowed:255' } } });
+  const h = H();
+  const r = await h.run({ cwd: s.project });
+  const inv = s.invocations();
+  // one check job each, then one retry job each with only the ssh command
+  assert.equal(inv.length, 4);
+  const retries = inv.filter((i) => !i.prompt.includes(`. ${CHECKS[0]}`));
+  assert.deepEqual(retries.map((i) => i.account).sort(), ['w1', 'w2']);
+  for (const i of retries) assert.ok(i.prompt.includes(`1. ${CHECKS[2]}`));
+  // w1: the second try worked; the first try's output is kept
+  const ok = h.latest('w1', s.project).results.find((x) => x.name === 'ssh');
+  assert.deepEqual([ok.status, ok.exit, ok.retried, ok.firstAttempt.exit], ['allowed', 0, true, 255]);
+  assert.match(ok.firstAttempt.output, /Operation timed out/);
+  assert.match(r.text, /w1@x\.com: health: ok/);
+  assert.match(r.text, /ok {6}ssh -o BatchMode=yes gpu-box true \(exit 0\); first try exit 255, tried again/);
+  // w2: failed twice, with what it printed
+  assert.match(r.text, /w2@x\.com: health: 1 failed \(ssh exit 255 twice\)/);
+  assert.match(r.text, /FAILED {2}ssh -o BatchMode=yes gpu-box true \(exit 255\); first try exit 255[^\n]*\n {10}\| line 10 of ssh/);
+  // an untrusted folder: the network check is skipped, not failed, and not retried
+  s.setTrust('w2', false);
+  const before = s.invocations().length;
+  await h.run({ cwd: s.project, account: 'w2' });
+  assert.equal(s.invocations().length, before + 1);
+  assert.deepEqual(h.problems(h.latest('w2', s.project)), ['1 skipped (untrusted: ssh)', 'untrusted']);
+  const st = await toolCall('relay_status', { cwd: s.project });
+  assert.match(st.text, /w2@x\.com: health: 1 skipped \(untrusted: ssh\), untrusted/);
+});
+
+test('read-only jobs: the same permissions on the leader (taking jobs) as on any worker; the project\'s health_checks are allowed as written', async () => {
+  const s = sandbox({ names: ['w1'] });
+  s.setTrust('lead', true);
+  s.store.update('lead', { takesJobs: true });
+  const ro = async (account) => {
+    const r = await workers().runWorker({ task: 'Look at the logs and report.', cwd: s.project, readOnly: true, account });
+    assert.equal(r.ok, true, r.text);
+    return s.invocations().filter((i) => i.behaviour !== 'health').pop();
+  };
+  const onLead = await ro('lead');
+  const onW1 = await ro('w1');
+  assert.deepEqual([onLead.account, onW1.account], ['lead', 'w1']);
+  for (const k of ['permissionMode', 'allowedTools', 'disallowedTools', 'settings', 'extra']) assert.deepEqual(onLead[k], onW1[k], `same ${k}`);
+  assert.equal(onLead.permissionMode, 'default');
+  for (const c of CHECKS) assert.ok(onLead.allowedTools.includes(`Bash(${c})`), `health check allowed: ${c}`);
+  assert.match(onLead.prompt, /"default" permission mode, where nobody can approve a request/);
+  // a job that may change files keeps Settings' own mode and rules: nothing added
+  await workers().runWorker({ task: 'Tidy the README.', cwd: s.project, account: 'w1' });
+  const rw = s.invocations().pop();
+  assert.ok(!(rw.allowedTools || []).some((t) => CHECKS.some((c) => t === `Bash(${c})`)));
+  assert.doesNotMatch(rw.prompt, /"default" permission mode/);
 });

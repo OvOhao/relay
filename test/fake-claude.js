@@ -6,7 +6,9 @@
 // Behaviours: ok | limit:<secs> | limit-text:<secs> | context-limit | too-long | auth | hang | crash
 // Prompts Relay sends by itself use no plan entry:
 //   RELAY_HANDOFF…       a handoff note ("FAKE HANDOFF NOTE …"), or the context-limit error with FAKE_HANDOFF_FAIL=1
-//   RELAY_HEALTH_CHECK…  runs the numbered commands as Bash calls; FAKE_HEALTH { "<account>": { "<cmd>": "allowed:<exit>" | "refused" } }
+//   RELAY_HEALTH_CHECK…  runs the numbered commands as Bash calls; FAKE_HEALTH { "<account>": { "<cmd>": "allowed:<exit>" | "refused"
+//                        | "flaky:<exit>" (exits <exit> with a network error the first time, 0 after) } }; each call's tool result
+//                        carries its output (non-zero: "Exit code N" and an ssh-like error line, as Claude Code returns it)
 // FAKE_CONTEXT: tokens in the session's context (every assistant message reports it; FAKE_CONTEXT_WINDOW: the window)
 
 const fs = require('fs');
@@ -140,12 +142,22 @@ process.stdin.on('end', async () => {
     const cmds = prompt.split('\n').map((l) => /^\d+\. (.*)$/.exec(l)).filter(Boolean).map((m) => m[1]);
     const results = [];
     for (const [k, cmd] of cmds.entries()) {
-      const how = want[cmd] || 'allowed:0';
+      let how = want[cmd] || 'allowed:0';
+      if (how.startsWith('flaky:')) { // fails the first time this account runs it, then works
+        const seen = path.join(process.env.FAKE_STATE || '.', `flaky-${account}-${Buffer.from(cmd).toString('hex').slice(0, 40)}`);
+        how = fs.existsSync(seen) ? 'allowed:0' : `net:${how.split(':')[1]}`;
+        if (process.env.FAKE_STATE) fs.writeFileSync(seen, '1');
+      }
+      const code = Number(how.split(':')[1] || 0);
       out({ type: 'assistant', message: { content: [{ type: 'tool_use', id: `toolu_h${k}`, name: 'Bash', input: { command: cmd } }] } });
-      if (how === 'refused') out({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: `toolu_h${k}`, is_error: true, content: 'This command requires approval' }] } });
+      const res = (is_error, content) => out({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: `toolu_h${k}`, is_error, content }] } });
+      if (how === 'refused') res(true, 'This command requires approval');
       // "claims-allowed": the worker says allowed although the call was refused (Relay must believe the tool result)
-      if (how === 'claims-allowed') out({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: `toolu_h${k}`, is_error: true, content: 'Permission to use Bash has been denied.' }] } });
-      results.push({ cmd, status: how === 'refused' ? 'refused' : 'allowed', exit: how === 'refused' ? null : how === 'claims-allowed' ? 0 : Number(how.split(':')[1] || 0) });
+      else if (how === 'claims-allowed') res(true, 'Permission to use Bash has been denied.');
+      else if (how.startsWith('net:')) res(true, `Exit code ${code}\nssh: connect to host gpu-box port 22: Operation timed out`);
+      else if (code) res(true, `Exit code ${code}\n${Array.from({ length: 14 }, (_, i) => `line ${i + 1} of ${cmd}`).join('\n')}`);
+      else res(false, `${cmd}: fine`);
+      results.push({ cmd, status: how === 'refused' ? 'refused' : 'allowed', exit: how === 'refused' ? null : how === 'claims-allowed' ? 0 : code });
     }
     const block = process.env.FAKE_HEALTH_NOBLOCK ? 'done' : `Checked.\n\n\`\`\`relay-health\n${JSON.stringify({ results })}\n\`\`\``;
     out({ type: 'assistant', message: { content: [{ type: 'text', text: block }] } });

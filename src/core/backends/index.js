@@ -16,7 +16,7 @@
 //   parseEvent(ev, acct)     one parsed stdout JSON line -> transcript items for the UI:
 //                            { kind: 'init'|'text'|'tool'|'tool_result'|'notice'|'result'|'context', account, ... }
 //                            (tool: name, summary, and `input` { file_path, path, pattern, glob, command } when known;
-//                            tool_result: id, error, text: a tool call that failed or was refused, and why;
+//                            tool_result: id, error, text (a call that failed or was refused: why), tail (last lines of its output);
 //                            context: tokens (input of the last model call) and/or window (the model's context size))
 //   sessionIdFrom(ev)        the session id an event announces, or null
 //   limitFromEvent(ev)       structured "this account is out of quota" info carried by an event, or null

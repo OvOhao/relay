@@ -57,6 +57,9 @@ const carrySession = (acct, sessionId, { cwd } = {}) => {
 };
 
 const resultText = (c) => String(typeof c === 'string' ? c : Array.isArray(c) ? c.map((x) => (x && x.text) || '').join(' ') : '').slice(0, 300);
+// The last ~10 lines of a tool result (at most 2000 characters).
+const resultTail = (c, lines = 10) => String(typeof c === 'string' ? c : Array.isArray(c) ? c.map((x) => (x && x.text) || '').join('\n') : '')
+  .replace(/\s+$/, '').split('\n').slice(-lines).join('\n').slice(-2000);
 
 function toolSummary(input = {}) {
   const v = input.command || input.file_path || input.path || input.pattern || input.url || input.description || '';
@@ -107,10 +110,11 @@ function parseEvent(ev, acct) {
       return [];
     }));
   }
-  // A tool call that failed or was refused (e.g. by a deny rule): its tool_result says is_error, and the start of its
-  // text says why (health checks tell "refused" from "ran and failed" by it).
+  // A tool call's result. error: it failed or was refused (e.g. by a deny rule), and the start of `text` says why
+  // (health checks tell "refused" from "ran and failed" by it). `tail`: the last lines of its output (health checks
+  // keep them, so a failure's stderr survives).
   if (ev.type === 'user' && Array.isArray(ev.message?.content)) {
-    return ev.message.content.filter((b) => b && b.type === 'tool_result' && b.is_error).map((b) => ({ kind: 'tool_result', account, id: b.tool_use_id || null, error: true, text: resultText(b.content) }));
+    return ev.message.content.filter((b) => b && b.type === 'tool_result').map((b) => ({ kind: 'tool_result', account, id: b.tool_use_id || null, error: !!b.is_error, text: b.is_error ? resultText(b.content) : '', tail: resultTail(b.content) }));
   }
   if (ev.type === 'rate_limit_event' && ev.rate_limit_info?.status === 'allowed_warning') {
     const i = ev.rate_limit_info;

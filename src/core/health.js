@@ -6,7 +6,13 @@
 // permissions a real job there gets, no file edits) that runs each listed command and reports, in a strict JSON block,
 // whether it was allowed or refused and its exit code. It also reads the account's workspace trust for the project
 // (<config dir>/.claude.json: projects[<path>].hasTrustDialogAccepted; nothing else is used, no credentials are read).
-// Results: <home>/health.json, one record per account + project root. Checked at most every 6 h per account and
+// Results: <home>/health.json, the latest record per account + project root, and <home>/health-history.json, the last
+// 20 records per account + project root (a later check never hides an earlier failure). Each command's result keeps
+// its exit code, the last ~10 lines of its output (stderr and stdout as the Bash tool returned them) and the run mode
+// (workspace trusted or not, sandboxed or not, permission mode). A network command that fails the way a dropped
+// connection does (ssh exit 255, "Connection timed out", "Could not resolve hostname", …) is tried once more about
+// 10 s later before it counts as failed. In a workspace the account has not trusted, network commands are not run:
+// they are reported "skipped (untrusted)", next to the untrusted workspace itself. Checked at most every 6 h per account and
 // project (the tray app), and on demand (relay_health, the panel). Relay never changes an account's trust or
 // permissions: a problem comes with the exact fix for the user.
 // When a job's text names a command that a worker refused at its last check (or the worker has not trusted the
@@ -26,6 +32,16 @@ const key = (account, root) => `${account}|${path.resolve(root)}`;
 const isClaudeWorker = (a) => store.isWorker(a) && !a.needsLogin && providerOf(a) === 'claude'; // the leader too while it takes jobs
 const EDIT_TOOLS = ['Write', 'Edit', 'MultiEdit', 'NotebookEdit'];
 const REFUSED_RE = /(permission|denied|not allowed|requires approval|was blocked|haven't granted|has not been granted|refused)/i;
+const RAN_RE = /^\s*Exit code (\d+)/; // a Bash result for a command that ran and exited non-zero ("Permission denied (publickey)" is not a refusal)
+const HISTORY_MAX = 20;
+const RETRY_MS = () => Number(process.env.RELAY_HEALTH_RETRY_MS || 10e3);
+// Commands that reach the network, and what a dropped or unreachable connection prints.
+const NET_CMDS = new Set(['ssh', 'scp', 'sftp', 'rsync', 'curl', 'wget', 'ping', 'nc', 'mosh', 'telnet', 'ftp']);
+const NET_RE = /(connection (timed out|refused|reset|closed)|operation timed out|timed out|could not resolve|name or service not known|nodename nor servname|temporary failure in name resolution|network is unreachable|no route to host|host is down|kex_exchange_identification|ssh_exchange_identification|connection closed by|broken pipe|closed by remote host|couldn't connect)/i;
+const isNetworkCheck = (c) => NET_CMDS.has(c.name) || (c.name === 'git' && /\b(fetch|pull|push|ls-remote|clone)\b/.test(c.cmd));
+// A failure worth one retry: ssh's own exit 255 (no connection / transport error), or output that reads like the network.
+const networkFailure = (c, r) => r.status === 'allowed' && r.exit != null && r.exit !== 0
+  && ((['ssh', 'scp', 'sftp'].includes(c.name) && r.exit === 255) || NET_RE.test(r.output || ''));
 
 // The program a command runs, as a short name: "bin/researchctl status" → researchctl, "FOO=1 ssh -o … host true" → ssh.
 function commandName(cmd) {
@@ -76,6 +92,7 @@ function prompt(checks) {
 // The worker's report + its tool calls → one result per listed command:
 //   { name, cmd, status: 'allowed' | 'refused' | 'not_run', exit: number | null }
 // The JSON block is what the worker says; a refusal seen in the tool calls themselves wins over it.
+//   + output: the last lines of what the command printed (from its tool result), when the tool calls are known
 function parseReport(text, checks, tools = null) {
   let claimed = null;
   let error = '';
@@ -93,29 +110,46 @@ function parseReport(text, checks, tools = null) {
     const r = byCmd || (claimed && claimed[i]) || null;
     let status = r && ['allowed', 'refused', 'not_run'].includes(r.status) ? r.status : null;
     let exit = r && Number.isInteger(r.exit) ? r.exit : null;
+    let output = '';
     if (tools) {
       const calls = tools.filter((t) => t.name === 'Bash' && t.input && typeof t.input.command === 'string' && t.input.command.trim() === c.cmd);
-      if (calls.some((t) => t.error && REFUSED_RE.test(t.errorText || ''))) { status = 'refused'; exit = null; }
-      else if (!status) status = calls.length ? 'allowed' : 'not_run';
+      const last = calls[calls.length - 1];
+      if (last && typeof last.output === 'string') output = last.output;
+      const ran = (t) => RAN_RE.exec(t.errorText || t.output || '');
+      if (calls.some((t) => t.error && !ran(t) && REFUSED_RE.test(t.errorText || ''))) { status = 'refused'; exit = null; }
+      else {
+        if (!status) status = calls.length ? 'allowed' : 'not_run';
+        // the tool result is the evidence for the exit code: "Exit code N" on a failed call, 0 on a clean one
+        if (last && status === 'allowed') { const m = ran(last); if (m) exit = Number(m[1]); else if (exit == null && last.done && !last.error) exit = 0; }
+      }
     }
     if (!status) status = 'not_run';
     if (status !== 'allowed') exit = null;
-    return { name: c.name, cmd: c.cmd, status, exit };
+    return { name: c.name, cmd: c.cmd, status, exit, output };
   });
   return { results, error };
 }
 
 // ---- records ----
 const readAll = () => { try { return fslock.readJson(file(), {}) || {}; } catch { return {}; } };
+const historyFile = () => path.join(store.home(), 'health-history.json');
+const readHistory = () => { try { return fslock.readJson(historyFile(), {}) || {}; } catch { return {}; } };
 function save(rec) {
   fs.mkdirSync(store.home(), { recursive: true });
   fslock.withFileLock(file(), () => {
     const all = readAll();
     all[key(rec.account, rec.root)] = rec;
     fslock.writeJson(file(), all);
+    // every record also goes to the history (newest last, the last 20 per account + project)
+    const hist = readHistory();
+    const k = key(rec.account, rec.root);
+    hist[k] = [...(Array.isArray(hist[k]) ? hist[k] : []), rec].slice(-HISTORY_MAX);
+    fslock.writeJson(historyFile(), hist);
   });
 }
 const latest = (account, root) => readAll()[key(account, root)] || null;
+// The last records (newest first) for one account and project root.
+const history = (account, root, n = HISTORY_MAX) => ((readHistory()[key(account, root)] || []).slice(-n).reverse());
 const rootOf = (cwd, config) => path.resolve((config && config.root) || cwd);
 
 // What a record says, in one line: "ok" or "2 refused (ssh, latexmk), untrusted".
@@ -125,14 +159,17 @@ function problems(rec) {
   const refused = (rec.results || []).filter((r) => r.status === 'refused');
   const failed = (rec.results || []).filter((r) => r.status === 'allowed' && r.exit !== 0 && r.exit != null);
   const notRun = (rec.results || []).filter((r) => r.status === 'not_run');
+  const skipped = (rec.results || []).filter((r) => r.status === 'skipped');
   if (refused.length) out.push(`${refused.length} refused (${refused.map((r) => r.name).join(', ')})`);
-  if (failed.length) out.push(`${failed.length} failed (${failed.map((r) => `${r.name} exit ${r.exit}`).join(', ')})`);
+  if (failed.length) out.push(`${failed.length} failed (${failed.map((r) => `${r.name} exit ${r.exit}${r.retried ? ' twice' : ''}`).join(', ')})`);
   if (notRun.length) out.push(`${notRun.length} not run (${notRun.map((r) => r.name).join(', ')})`);
+  if (skipped.length) out.push(`${skipped.length} skipped (untrusted: ${skipped.map((r) => r.name).join(', ')})`);
   if (rec.trust && !rec.trust.trusted) out.push('untrusted');
   if (rec.error) out.push(`check failed: ${rec.error}`);
   return out;
 }
 const hhmm = (ms) => new Date(ms).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hour12: false });
+const modeText = (m) => [m.trusted == null ? 'trust unknown' : m.trusted ? 'trusted' : 'untrusted', m.sandboxed ? 'sandboxed' : 'not sandboxed', `permission mode ${m.permissionMode || 'default'}`].join(', ');
 const summary = (rec) => (rec ? `health: ${problems(rec).join(', ') || 'ok'}, checked ${hhmm(rec.at)}` : 'health: not checked');
 
 // The exact fixes for a record's problems (Relay never applies them itself).
@@ -148,13 +185,15 @@ function fixes(rec, acct) {
   return out;
 }
 
-// Runs the check job for one account and one project; saves and returns the record.
-async function checkOne(acct, cwd, config, { signal = null } = {}) {
+// Whether the account's Claude Code runs Bash in its sandbox (its settings.json sandbox.enabled; Relay's check job
+// passes no sandbox of its own).
+function sandboxedOf(acct) {
+  try { const j = JSON.parse(fs.readFileSync(path.join(acct.configDir || '', 'settings.json'), 'utf8')); return !!(j && j.sandbox && j.sandbox.enabled); } catch { return false; }
+}
+
+// One check job: runs `checks` on the account, returns { results, error, extraCalls }.
+async function runJob(acct, root, checks, permissionMode, { signal = null } = {}) {
   const { Engine } = require('./engine');
-  const root = rootOf(cwd, config);
-  const checks = checksOf(config);
-  const rec = { account: acct.name, email: acct.email || '', root, cwd: path.resolve(cwd), at: Date.now(), trust: trustOf(acct, root), results: [], error: '' };
-  if (!checks.length) { save(rec); return rec; }
   const runId = `health-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
   memory.writeRun(runId, { kind: 'health', status: 'running', account: acct.name, project: path.basename(root), cwd: root, title: 'Health check', thread: '', startedAt: Date.now(), updatedAt: Date.now() });
   const engine = new Engine();
@@ -167,7 +206,9 @@ async function checkOne(acct, cwd, config, { signal = null } = {}) {
   const byId = new Map();
   engine.on('item', (it) => {
     if (it.kind === 'tool') { const t = { name: it.name, id: it.id || null, input: it.input || {} }; tools.push(t); if (t.id) byId.set(t.id, t); }
-    if (it.kind === 'tool_result' && it.error && it.id && byId.has(it.id)) Object.assign(byId.get(it.id), { error: true, errorText: it.text || '' });
+    if (it.kind === 'tool_result' && it.id && byId.has(it.id)) {
+      Object.assign(byId.get(it.id), { done: true, output: String(it.tail || it.text || '') }, it.error ? { error: true, errorText: it.text || '' } : {});
+    }
   });
   const onAbort = () => engine.stop();
   if (signal) signal.addEventListener('abort', onAbort);
@@ -176,27 +217,70 @@ async function checkOne(acct, cwd, config, { signal = null } = {}) {
     const settings = store.loadSettings();
     const deniedTools = [...store.cleanAllowedTools(settings.deniedTools).rules, ...EDIT_TOOLS,
       ...['projects', 'jobs', '.relay-handoff'].map((d) => project.absRule('Read', path.join(store.home(), d, '**')))];
-    await engine.send({ prompt: prompt(checks), cwd: root, permissionMode: settings.permissionMode === 'plan' ? 'default' : settings.permissionMode, deniedTools, hidden: true });
+    await engine.send({ prompt: prompt(checks), cwd: root, permissionMode, deniedTools, hidden: true });
   } finally {
     if (signal) signal.removeEventListener('abort', onAbort);
     memory.removeRun(runId);
   }
+  const notRun = () => checks.map((c) => ({ name: c.name, cmd: c.cmd, status: 'not_run', exit: null, output: '' }));
   if (engine.status === 'error') {
     const e = engine.lastError || {};
-    rec.error = e.code === 'workers_limited' ? 'the account is at its usage limit' : e.code === 'no_account' ? 'the account is not usable (signed out or limited)' : String(e.message || 'the check job failed').slice(0, 200);
-    rec.results = checks.map((c) => ({ name: c.name, cmd: c.cmd, status: 'not_run', exit: null }));
-  } else if (engine.stopped) {
-    rec.error = 'cancelled';
-    rec.results = checks.map((c) => ({ name: c.name, cmd: c.cmd, status: 'not_run', exit: null }));
-  } else {
-    const report = [...engine.items].reverse().find((i) => i.kind === 'text')?.text || '';
-    const parsed = parseReport(report, checks, tools);
-    rec.results = parsed.results;
-    if (parsed.error && parsed.results.every((r) => r.status === 'not_run')) rec.error = parsed.error;
-    // Only the listed commands may run: anything else it ran is recorded.
-    const extra = tools.filter((t) => !(t.name === 'Bash' && checks.some((c) => c.cmd === String(t.input.command || '').trim())));
-    if (extra.length) rec.extraCalls = extra.slice(0, 10).map((t) => `${t.name} ${String(t.input.command || t.input.file_path || '').slice(0, 120)}`);
+    return { results: notRun(), error: e.code === 'workers_limited' ? 'the account is at its usage limit' : e.code === 'no_account' ? 'the account is not usable (signed out or limited)' : String(e.message || 'the check job failed').slice(0, 200) };
   }
+  if (engine.stopped) return { results: notRun(), error: 'cancelled' };
+  const report = [...engine.items].reverse().find((i) => i.kind === 'text')?.text || '';
+  const parsed = parseReport(report, checks, tools);
+  const out = { results: parsed.results, error: parsed.error && parsed.results.every((r) => r.status === 'not_run') ? parsed.error : '' };
+  // Only the listed commands may run: anything else it ran is recorded.
+  const extra = tools.filter((t) => !(t.name === 'Bash' && checks.some((c) => c.cmd === String(t.input.command || '').trim())));
+  if (extra.length) out.extraCalls = extra.slice(0, 10).map((t) => `${t.name} ${String(t.input.command || t.input.file_path || '').slice(0, 120)}`);
+  return out;
+}
+
+const sleep = (ms, signal) => new Promise((resolve) => {
+  const t = setTimeout(resolve, ms);
+  if (signal) signal.addEventListener('abort', () => { clearTimeout(t); resolve(); }, { once: true });
+});
+
+// Runs the check job for one account and one project; saves and returns the record (also in the history).
+async function checkOne(acct, cwd, config, { signal = null } = {}) {
+  const root = rootOf(cwd, config);
+  const checks = checksOf(config);
+  const settings = store.loadSettings();
+  const permissionMode = settings.permissionMode === 'plan' ? 'default' : settings.permissionMode;
+  const trust = trustOf(acct, root);
+  // How the commands ran: workspace trust, sandbox, permission mode (the same for every command of one check).
+  const mode = { trusted: trust.known ? trust.trusted : null, sandboxed: sandboxedOf(acct), permissionMode: permissionMode || 'default' };
+  const rec = { account: acct.name, email: acct.email || '', root, cwd: path.resolve(cwd), at: Date.now(), trust, mode, results: [], error: '' };
+  if (!checks.length) { save(rec); return rec; }
+  // An untrusted workspace: network commands are not run, and are reported as skipped for that reason.
+  const untrusted = trust.known && !trust.trusted;
+  const skip = new Set(untrusted ? checks.filter(isNetworkCheck).map((c) => c.cmd) : []);
+  const toRun = checks.filter((c) => !skip.has(c.cmd));
+  const byCmd = new Map();
+  if (toRun.length) {
+    const first = await runJob(acct, root, toRun, permissionMode, { signal });
+    rec.error = first.error;
+    if (first.extraCalls) rec.extraCalls = first.extraCalls;
+    for (const r of first.results) byCmd.set(r.cmd, r);
+    // A network command that failed like a dropped connection: once more, about 10 s later.
+    const again = toRun.filter((c) => networkFailure(c, byCmd.get(c.cmd)));
+    if (again.length && !(signal && signal.aborted)) {
+      await sleep(RETRY_MS(), signal);
+      if (!(signal && signal.aborted)) {
+        const second = await runJob(acct, root, again, permissionMode, { signal });
+        if (second.extraCalls) rec.extraCalls = [...(rec.extraCalls || []), ...second.extraCalls].slice(0, 10);
+        for (const r of second.results) {
+          const prev = byCmd.get(r.cmd);
+          byCmd.set(r.cmd, { ...(r.status === 'not_run' ? prev : r), retried: true, firstAttempt: { status: prev.status, exit: prev.exit, output: prev.output || '' } });
+        }
+      }
+    }
+  }
+  rec.results = checks.map((c) => ({
+    ...(skip.has(c.cmd) ? { name: c.name, cmd: c.cmd, status: 'skipped', reason: 'untrusted', exit: null, output: '' } : byCmd.get(c.cmd) || { name: c.name, cmd: c.cmd, status: 'not_run', exit: null, output: '' }),
+    mode,
+  }));
   rec.at = Date.now();
   save(rec);
   return rec;
@@ -218,7 +302,11 @@ async function run({ cwd, account = '', force = true, onProgress = () => {}, sig
   if (!workers.length) return { ok: false, text: 'No signed-in Claude worker accounts to check.', isError: true };
   const due = workers.filter((w) => force || !latest(w.name, root) || Date.now() - latest(w.name, root).at >= EVERY_MS());
   if (due.length) onProgress(`Checking ${due.map((w) => w.email || w.name).join(', ')}…`);
-  const recs = await Promise.all(due.map((w) => checkOne(w, cwd, config, { signal }).catch((e) => ({ account: w.name, root, at: Date.now(), results: [], trust: trustOf(w, root), error: e.message }))));
+  const recs = await Promise.all(due.map((w) => checkOne(w, cwd, config, { signal }).catch((e) => {
+    const rec = { account: w.name, email: w.email || '', root, cwd: path.resolve(cwd), at: Date.now(), results: [], trust: trustOf(w, root), error: e.message };
+    try { save(rec); } catch { /* reported below anyway */ }
+    return rec;
+  })));
   const all = workers.map((w) => recs.find((r) => r.account === w.name) || latest(w.name, root));
   const checks = checksOf(config);
   const lines = [
@@ -228,8 +316,18 @@ async function run({ cwd, account = '', force = true, onProgress = () => {}, sig
   for (const [i, w] of workers.entries()) {
     const rec = all[i];
     lines.push(`  - ${w.email || w.name}: ${summary(rec)}`);
-    for (const r of (rec && rec.results) || []) lines.push(`      ${r.status === 'allowed' ? (r.exit === 0 ? 'ok     ' : 'FAILED ') : r.status === 'refused' ? 'REFUSED' : 'NOT RUN'} ${r.cmd}${r.status === 'allowed' ? ` (exit ${r.exit == null ? '?' : r.exit})` : ''}`);
+    if (rec && rec.mode) lines.push(`      run mode: ${modeText(rec.mode)}`);
+    for (const r of (rec && rec.results) || []) {
+      const label = r.status === 'allowed' ? (r.exit === 0 ? 'ok     ' : 'FAILED ') : r.status === 'refused' ? 'REFUSED' : r.status === 'skipped' ? 'SKIPPED' : 'NOT RUN';
+      const how = r.status === 'allowed' ? ` (exit ${r.exit == null ? '?' : r.exit})` : r.status === 'skipped' ? ' (untrusted: a network check is not run in a workspace the account has not trusted)' : '';
+      const retry = r.retried && r.firstAttempt ? `; first try exit ${r.firstAttempt.exit == null ? '?' : r.firstAttempt.exit}, tried again ~${Math.round(RETRY_MS() / 1000)} s later` : '';
+      lines.push(`      ${label} ${r.cmd}${how}${retry}`);
+      // what a failed or refused command printed (the last lines), so the reason is in the report itself
+      if ((r.status === 'refused' || (r.status === 'allowed' && r.exit !== 0)) && r.output) lines.push(...r.output.split('\n').slice(-5).map((l) => `          | ${l.slice(0, 200)}`));
+    }
     if (rec && rec.extraCalls) lines.push(`      note: the check job also ran ${rec.extraCalls.join('; ')}`);
+    const earlier = history(w.name, root, 4).filter((h) => !rec || h.at !== rec.at).slice(0, 3);
+    if (earlier.length) lines.push(`      earlier: ${earlier.map((h) => `${hhmm(h.at)} ${problems(h).join(', ') || 'ok'}`).join('; ')} (relay_health history: ${path.join(store.home(), 'health-history.json')})`);
     if (rec) fixLines.push(...fixes(rec, w));
   }
   if (fixLines.length) lines.push('', 'To fix (Relay does not change trust or permissions itself; tell the user):', ...fixLines.map((f) => `  - ${f}`));
@@ -295,4 +393,4 @@ function forAccount(account, root = null) {
   return all.sort((a, b) => b.at - a.at)[0] || null;
 }
 
-module.exports = { commandName, checksOf, trustOf, prompt, parseReport, problems, summary, fixes, checkOne, run, runDue, choose, latest, forAccount, rootOf, file, EVERY_MS };
+module.exports = { commandName, checksOf, trustOf, prompt, parseReport, problems, summary, fixes, checkOne, run, runDue, choose, latest, history, forAccount, rootOf, file, historyFile, isNetworkCheck, networkFailure, EVERY_MS, HISTORY_MAX };
