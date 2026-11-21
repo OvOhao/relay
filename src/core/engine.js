@@ -37,8 +37,9 @@ const BUSY = Symbol('every ready worker is busy');
 const ticketsDir = () => path.join(store.home(), 'pickq');
 const TICKET_STALE_MS = 30000;
 const rankOf = (p) => (Object.prototype.hasOwnProperty.call(store.PRIORITY_RANK, p) ? store.PRIORITY_RANK[p] : store.PRIORITY_RANK.normal);
-// Does ticket a come before ticket b? Higher priority first, then the one waiting longer, then by token.
-const before = (a, b) => (rankOf(b.priority) - rankOf(a.priority)) || (a.at - b.at) || (a.token < b.token ? -1 : a.token > b.token ? 1 : 0);
+// Does ticket a come before ticket b? Higher priority first; at the same priority a parked job's wake (a check whose
+// work is already running somewhere) before a new job; then the one waiting longer, then by token.
+const before = (a, b) => (rankOf(b.priority) - rankOf(a.priority)) || ((b.wake ? 1 : 0) - (a.wake ? 1 : 0)) || (a.at - b.at) || (a.token < b.token ? -1 : a.token > b.token ? 1 : 0);
 function liveTickets() {
   const dir = ticketsDir();
   let names = [];
@@ -296,7 +297,7 @@ class Engine extends EventEmitter {
   _unreserve() { activeHere.delete(this); this._dropTicket(); }
 
   // This run's place in the queue for a free worker (called under the pick lock).
-  _me() { return this.ticket || { priority: this.priority, at: Date.now(), token: '~' }; }
+  _me() { return this.ticket || { priority: this.priority, wake: !!this.wakeAffinity, at: Date.now(), token: '~' }; }
   _aheadTickets() {
     const me = this._me();
     return liveTickets().filter((t) => t.token !== me.token && t.provider === this.provider && before(t, me) < 0);
@@ -304,7 +305,7 @@ class Engine extends EventEmitter {
   _ahead() { return this._aheadTickets().length; }
   // No slot for this run now: take or refresh its ticket, note its position, answer BUSY.
   _wait(ahead) {
-    if (!this.ticket) this.ticket = { pid: process.pid, token: newToken(), priority: this.priority, provider: this.provider, at: Date.now() };
+    if (!this.ticket) this.ticket = { pid: process.pid, token: newToken(), priority: this.priority, wake: !!this.wakeAffinity, provider: this.provider, at: Date.now() };
     try {
       fs.mkdirSync(ticketsDir(), { recursive: true });
       fs.writeFileSync(path.join(ticketsDir(), `${this.ticket.token}.json`), JSON.stringify({ ...this.ticket, accepts: this.accepts || null, pinned: this.pinnedWait || null, beat: Date.now() }));

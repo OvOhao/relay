@@ -3,7 +3,9 @@
 // really runs can end its turn with one final line
 //     RELAY_PARK: <minutes> | <what to check on wake>
 // The job is then "parked": nothing runs, no account is held, and at the given time the same session is resumed with
-// a scheduled-check prompt. This module only reads that line and words the prompts; the job runner (src/job-runner.js)
+// a scheduled-check prompt. Optional segments after the check name the runs it watches and a read-only status command
+// (a watch probe, core/probe.js) the runner runs without any model call, waking the job as soon as its output changes:
+//     RELAY_PARK: <minutes> | <what to check on wake> | runs: <id> <id> | watch: <read-only status command> This module only reads that line and words the prompts; the job runner (src/job-runner.js)
 // and core/jobs.js do the parking itself.
 
 const MIN_MINUTES = 5;
@@ -20,22 +22,36 @@ const INSTRUCTIONS = [
   '  Once you have launched it AND verified it is actually running, and nothing else useful remains until it finishes, you may park this job:',
   '  first write in your report what you launched, where its logs and results are, and exactly how to check its status;',
   '  then end your reply with this one final line and nothing after it:',
-  '  RELAY_PARK: <minutes> | <what to check on wake>',
+  '  RELAY_PARK: <minutes> | <what to check on wake> | runs: <run ids> | watch: <status command>',
   `  <minutes> is your estimate of the time until the work is done or worth checking (${MIN_MINUTES} to ${MAX_MINUTES}). Relay frees your account meanwhile and resumes this same session at that time with a scheduled check.`,
+  '  When you watch runs or jobs, add `runs:` (their ids, space-separated) and `watch:` with ONE cheap, read-only shell command that prints their status (e.g. a scheduler or run-status query; JSON with a state field per run is best). Relay runs it every few minutes WITHOUT waking you and resumes you as soon as a run starts or ends or its output changes; your minutes then only set a long fallback timer. `watch: project` uses this project\'s own status probe (when it has one; `runs:` fills in its run ids). The command must not write, delete, submit or cancel anything (Relay refuses such commands). Leave both out when there is nothing to watch.',
   '  Never park while work you could still do is pending, and never park without having verified the launched work is running.',
 ].join('\n');
 
 // manual: the user asked for a progress check now (the panel's "Check progress", or relay_wake), before the
 // scheduled time; the report then starts with one "Progress:" line Relay shows in a notification.
-const wakePrompt = (n, { manual = false } = {}) => [
+// why: what woke it ("run r1 ended (running → done)", "fallback timer"); probeOut: the watch probe's latest output;
+// lockFree: the check starts without the folder lock and with read-only permissions (RELAY_NEED_WRITE asks for both).
+const wakePrompt = (n, { manual = false, why = '', probeOut = '', lockFree = false } = {}) => [
   manual
     ? `Progress check requested by the user now (wake ${n} of the job), before the scheduled time. Check the status of what you launched.\nStart your reply with one line "Progress: <one or two sentences: where it stands, what is done, what is left>": Relay shows that line in a notification.`
     : `Scheduled check (wake ${n} of the job). Check the status of what you launched.`,
+  ...(why && !manual ? [`Woken because: ${why}.`] : []),
+  ...(probeOut ? ['The watch probe\'s latest output (Relay ran it without you):', '```', probeOut, '```'] : []),
   'If it has finished: collect and verify the results and write the final report (ending with the relay-summary block, as before).',
   'If it will finish within about 15 minutes: stay and monitor until it finishes.',
-  'Otherwise: report progress and park again with a new RELAY_PARK estimate.',
-  `(Park line format, as the very last line: RELAY_PARK: <minutes> | <what to check on wake>; minutes ${MIN_MINUTES} to ${MAX_MINUTES}.)`,
+  'Otherwise: report progress and park again with a new RELAY_PARK estimate (keep the runs: and watch: segments while you still watch runs).',
+  ...(lockFree ? [`This check starts read-only and without the folder lock, so it does not wait for other jobs: file edits are refused for now. If you need to change files (collect results, write the report files), end your reply with the single line ${NEED_WRITE} and nothing after it: Relay then waits for the folder and resumes you with write access.`] : []),
+  `(Park line format, as the very last line: RELAY_PARK: <minutes> | <what to check on wake> | runs: <run ids> | watch: <read-only status command>; minutes ${MIN_MINUTES} to ${MAX_MINUTES}; runs and watch are optional.)`,
 ].join('\n');
+// The prompt that resumes a lock-free check once Relay holds the folder lock for it.
+const WRITE_GRANTED = 'Relay now holds the folder lock for this job, and you have write access. Continue: make the changes you need, then finish with the final report (ending with the relay-summary block) or park again as before.';
+// The last line a lock-free wake check ends with when it needs to change files (see wakePrompt).
+const NEED_WRITE = 'RELAY_NEED_WRITE';
+const needsWrite = (report) => {
+  const lines = String(report || '').split('\n').map((l) => l.trim()).filter(Boolean);
+  return /^[\s>*_`]*RELAY_NEED_WRITE[\s*_`.]*$/.test(lines[lines.length - 1] || '');
+};
 
 // Reads the last non-empty line of a worker's final report.
 //   null                                   no park line: the job ends as usual
@@ -50,10 +66,19 @@ function parseParkLine(report) {
   const m = STRICT.exec(last);
   if (!m) return { malformed: last };
   const asked = Number(m[1]);
-  const check = m[2].trim();
+  // optional segments: "| runs: <ids>" and "| watch: <command>" (the command is everything after "watch:", pipes too)
+  let rest = m[2];
+  let watch = null;
+  let runs = [];
+  const w = /\|\s*watch\s*:\s*/i.exec(rest);
+  if (w) { watch = rest.slice(w.index + w[0].length).trim().replace(/^`+|`+$/g, '').trim(); rest = rest.slice(0, w.index); }
+  const r = /\|\s*runs?\s*:\s*([^|]*)/i.exec(rest);
+  if (r) { runs = r[1].split(/[\s,]+/).map((x) => x.replace(/^`|`$/g, '')).filter(Boolean).slice(0, 50); rest = rest.slice(0, r.index) + rest.slice(r.index + r[0].length); }
+  const check = rest.trim().replace(/\|\s*$/, '').trim();
   if (!Number.isFinite(asked) || asked <= 0 || !check) return { malformed: last };
+  if (w && !watch) return { malformed: last };
   const minutes = Math.min(MAX_MINUTES, Math.max(MIN_MINUTES, Math.round(asked)));
-  return { park: { minutes, asked, check: check.slice(0, 500), line: last } };
+  return { park: { minutes, asked, check: check.slice(0, 500), line: last, ...(watch ? { watch: watch.slice(0, 2000) } : {}), ...(runs.length ? { runs } : {}) } };
 }
 
 // The report without its park line (what the leader reads as "the latest report").
@@ -65,4 +90,4 @@ function stripParkLine(report) {
 
 const localTime = (ms) => new Date(ms).toLocaleString([], { weekday: 'short', month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
 
-module.exports = { parseParkLine, stripParkLine, wakePrompt, INSTRUCTIONS, MIN_MINUTES, MAX_MINUTES, RETRY_MINUTES, maxWakes, minuteMs, localTime };
+module.exports = { NEED_WRITE, WRITE_GRANTED, needsWrite, parseParkLine, stripParkLine, wakePrompt, INSTRUCTIONS, MIN_MINUTES, MAX_MINUTES, RETRY_MINUTES, maxWakes, minuteMs, localTime };

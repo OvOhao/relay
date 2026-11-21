@@ -56,6 +56,8 @@ const MSG = {
       return isZh() ? [`进度检查 · ${n.title || n.project}`, `${n.check.short || '（没有报告）'}${how ? `（${how}）` : ''}`]
         : [`Progress check · ${n.title || n.project}`, `${n.check.short || '(no report)'}${how ? ` (${how})` : ''}`];
     }
+    // a parked job that needs action (its wakes keep finding nothing new)
+    if (n.alert) return isZh() ? [n.title || n.project, `需要处理：${n.alert}（连续多次唤醒没有进展，计时已拉长）`] : [n.title || n.project, `Needs action: ${n.alert}; its timer grows`];
     const at = n.wakeAt ? new Date(n.wakeAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : '';
     if (n.state === 'parked') {
       return isZh() ? [n.title || n.project, `已挂起，${at} 回来检查${n.account ? ` · ${n.account} 已空出` : ''}`] : [n.title || n.project, `Parked · wakes ${at}${n.account ? ` · ${n.account} is free meanwhile` : ''}`];

@@ -8,12 +8,18 @@ it may end its reply with this as the very last line:
 
 ```
 RELAY_PARK: <minutes> | <what to check on wake>
+RELAY_PARK: <minutes> | <what to check on wake> | runs: <run ids> | watch: <read-only status command>
 ```
 
 Before that line, its report must say what it launched, where the logs and results are, and how to check the status.
+The optional `runs:` and `watch:` segments turn on a [watch probe](#watch-probes-waking-on-a-change): Relay runs the
+status command itself, without the model, and wakes the job as soon as what it reports changes.
 
 **Parsing.** Only the last non-empty line counts (`parseParkLine`).
 - Minutes are rounded and clamped to [5, 1440].
+- `| runs: a b c` lists the watched run ids (space or comma separated). `| watch: <command>` must come last: everything
+  after `watch:` is the command, pipes included. `watch: project` uses the project's `watch_probe`; `watch: none` turns
+  it off. An empty `watch:` makes the line malformed.
 - A line that starts like `RELAY_PARK` but cannot be read is ignored. The job then ends normally, and its report says the line was ignored.
 - A park without a known session id cannot be woken, so that job also ends normally.
 
@@ -24,7 +30,8 @@ entries start with `PARKED until …`.
 The detached runner (`src/job-runner.js`) loops as follows:
 
 1. On a park, the record becomes `state: parked` with `wakeAt`, `parkCheck`, `parkedAt`, `sessionId` and `account`.
-   The segment's report goes into `history`. The tray app gets a notification with the wake time.
+   The wake time comes from the [park plan](#the-park-plan) (`parkMinutes`, `parkAsked`, `parkNote`), not always the
+   worker's minutes. The segment's report goes into `history`. The tray app gets a notification with the wake time.
 2. Nothing runs and no run file exists, so the job counts as no load on any account.
 3. The runner sleeps in 30 s steps against the wall clock, so a Mac that slept or a wake time that already passed
    wakes at once.
@@ -40,6 +47,113 @@ The detached runner (`src/job-runner.js`) loops as follows:
 6. If every worker is busy or limited at a wake, the job parks again for 5 minutes (or until the limit resets).
    This does not count as a wake.
 7. After 48 wakes (`RELAY_MAX_WAKES`), one more park ends the job as `failed`, with code `too_many_wakes`.
+
+### Watch probes: waking on a change
+
+A park's minutes are a guess. In practice wakes come on time, but the guess costs time both ways: a run that ended is
+found only at the next wake (often tens of minutes later, hours for jobs that waited in a cluster queue), and many wakes
+that watch runs find nothing new. A watch probe replaces the guess with the event.
+
+**Which probe.** At each park (`jobs.parkedRecord` → `core/probe.js` `resolve`):
+- the worker's own `watch: <command>`, with `{run_ids}` / `{run_ids_csv}` filled in when it uses them;
+- else the project's [`watch_probe`](project-config.md#watch_probe) (`.relay/project.json`), with the run ids from
+  the park line's `runs:` and the worker's relay-summary `run_ids`. A `watch_probe` whose command uses `{run_ids}` is
+  only used when there are run ids;
+- else none: the timer alone wakes the job, as before.
+
+**What may run.** A probe only reads. A command is refused (and the job parks on the timer, saying why in its
+`parkNote`) when it holds output redirection (`>`, `>>`; `2>&1` and `>/dev/null` are fine), a command that changes
+files (`rm`, `mv`, `cp`, `touch`, `tee`, `sed -i`, ...), a git command that changes the repository, a scheduler
+command that submits or cancels (`qsub`, `qdel`, `sbatch`, `scancel`, ...), an HTTP request that sends data, a
+package, build or container command, `eval` / `exec` / `source`, or a background `&` (`probe.refusal`). On macOS
+the probe also runs under `sandbox-exec` with a profile that denies every write inside the project and inside
+Relay's home (the project's `watch_probe.write_paths` excepted), so a command that slips past the patterns still
+cannot write there. It runs in the job's folder with `/bin/sh -c`, `RELAY_PROBE=1` and `RELAY_RUN_IDS` set, a timeout
+(60 s; a project may set up to 300 s) and an output cap of 128 KB.
+
+**The loop.** While the job sleeps, its runner runs the probe at once (the baseline) and then every interval (the
+project's `interval_sec`, default 600 s; a worker's own command 300 s unless the project sets `interval_sec`; at
+least 30 s). No model is called. Each run is compared with the previous one:
+
+| Change | Example `why` |
+|---|---|
+| exit code | `probe exit code 1 → 0` (a `test -f done.flag` probe) |
+| a run's state field (JSON `state` / `status` / `phase`, or the project's `state_fields`) | `run r1 started (queued → running)`, `run r1 ended (running → done)` |
+| an end field appears (`ended_at`, `finished_at`, `exit_code`, ...) | `run x ended (weird → ended)` |
+| a run appears or is no longer listed | `run 123.srv no longer listed (was Q)` |
+| text output with run ids: the state word on each run's line (`queued`, `running`, `done`, ... and the scheduler codes `Q`, `R`, `PD`, `CD`, `F`) | `run 123.srv started (Q → R)` |
+| text output without run ids: how often each state word occurs | `"done" count 1 → 2` |
+
+Timestamps, progress counters and other fields do not count, so a probe that prints `updated_at` does not wake the
+job every time. On a change the runner sets `wakeAt` to now with `wakeWhy` and `wakeTrigger: probe` (under the record's
+lock, only while it still owns the parked record) and hands the job over at once, so it wakes within one interval of
+the change (plus up to one 30 s step). The wake prompt says why it woke and carries the probe's latest output (up to
+1.5 KB), so the worker often needs no extra call to see the state.
+
+**Records.** `probe` in the job record holds the command, its source, the interval, status (`active` / `failed`),
+`count`, `failures`, the latest result (`last`: time, exit code, states, counts, output tail) and `queuedSince`.
+`probeLog` keeps the last 50 runs: `{ at, exit, ms, hash, out (output hash), decision, why?, failed? }` with decision
+`baseline`, `unchanged`, `wake`, `failed` or `gave up: the timer wakes the job`. The runner log has one `probe:` line
+per run.
+
+**Failures.** A run that times out, exceeds the output cap, cannot start, exits 126/127 (not found, not executable)
+or is refused is a failure; another non-zero exit code is a reading. After 3 failures in a row the probe stops
+(`status: failed`, `stopWhy`), the wake time goes back to the timer the worker's own estimate gives (`probe.timerAt`,
+or now if that has passed), and the log says so. That wake's `why` is `timer (the watch probe stopped: …)`.
+
+**Why every wake happened.** Every `wakeLog` entry has `trigger` (`probe`, `timer`, `manual`) and `why`: the probe's
+change, `fallback timer (the watch probe saw no change)`, `timer`, the stopped probe, or `manual progress check`. A
+"no free worker" retry keeps the original reason.
+
+### The park plan
+
+`core/probe.js` `planMinutes` turns the worker's minutes into the real wake time, in this order:
+
+1. **Short parks stay under the cache window.** A park of 56 to 60 minutes is cut to 55, so the session's prompt cache
+   is still warm at the wake (a wake after more than 60 minutes rewrites nearly the whole context into the cache).
+2. **With a probe, the minutes are a fallback.** Over 60 minutes they are multiplied by 3 (`watch_probe.fallback_factor`,
+   1 to 10). At 60 minutes or less they stay as they are.
+3. **Wakes without progress back off.** From the 2nd wake in a row without progress the time is multiplied by 1.5 per
+   wake (×1.5, ×2.25, ×3.4, ...). A wake counts as without progress when it parks again and: a probe watched the whole
+   park and saw no change (a fallback-timer wake), or, without a probe, the segment changed no files. A probe-triggered
+   wake is progress; a manual check counts neither way. The count is `noProgress` in the record and the history.
+4. **At most 24 hours.**
+
+Then, while the job sleeps:
+
+5. **Queued runs wait at least the project's usual queue time.** When the baseline probe sees runs queued, the
+   fallback becomes at least the q75 of the queue waits probes observed in this project in the last 7 days (with at
+   least 3 of them). A queue wait is the time from the first probe that saw a run queued to the first that saw it
+   running or ended (per project, `<home>/projects/<project>/queue-waits.json`, last 500). Once the run starts, the
+   probe wakes the job and the worker's next estimate (its run time) applies. `relay_status` and `relay_poll` show
+   the stats: *queue waits seen by watch probes in the last 7 days: 12 runs, median 40 min, q75 95 min, longest 3 h*.
+
+**Needs action.** At the 6th wake in a row without progress the job gets the item `6 wakes without progress`: it
+heads `relay_poll`, `relay_wait` and `relay_status` like the other items (`relay_ack` resolves it), and the tray shows
+a notification. The job keeps sleeping (with the grown timer); the item leaves once a wake makes progress.
+
+The record keeps `parkNote`, one line on the plan (*woken by Thu 15:30 (360 min; the worker asked for 120): fallback
+timer 3× the estimate; watching `bin/runs status 'r1' --json` (the project's watch_probe) every 10 min, no model
+call.*), also added to the stored report and shown by `relay_poll` as *Park plan*.
+
+### Wake checks that do not wait for the folder
+
+A wake of a park declared with a probe is a status check first. When its job would take a folder or scope lock, it
+starts at once, without the lock and with a read-only phase: Claude Code's "default" permission mode with every edit
+tool denied (the project's `health_checks` allowed), as for a read-only job. The wake prompt says so. If the worker only
+looks and parks again (the common case), it never waited for another job's folder. If it needs to change files, it
+ends its reply with the single line `RELAY_NEED_WRITE`; Relay then waits for the folder as any job does and resumes
+the same session (`park.WRITE_GRANTED`) with the job's normal permissions. If the folder stays busy for the whole wait
+limit, the check ends without write access and its report says so.
+
+**Wakes go first.** In the queue for a free worker, a wake goes before new jobs of the same priority (a higher
+priority still wins; `engine.liveTickets` order).
+
+**Another provider when every worker is limited.** At a wake where every worker of the job's provider is at its limit,
+a read-only job (`read_only: true`: it changes nothing, so any worker can check) moves to a ready worker of another
+provider: a new session there starts from a handoff note Relay builds from the job's reports (`sessions[].reason:
+provider`), without the job's model. The job then continues on that provider. Every other job keeps the retry
+below (5 minutes, or until the first limit resets).
 
 ### A fresh process for every wake
 
@@ -88,7 +202,12 @@ another live runner owns the record. Parked jobs are never pruned.
 ### Wake timing, overdue wakes, keeping the Mac awake
 
 - **Every wake is recorded.** It goes into `wakeLog` (and `lastWake`) in the job record, as `{ wake, wakeAt (when it
-  was due), wokeAt, lateMs, runner, revived?, retryAt?, workerAt, waitMs, outcome }`. Every ledger entry of that
+  was due), wokeAt, lateMs, runner, revived?, retryAt?, trigger, why, probe?, workerAt, waitMs, lockWaitMs, snapshotMs,
+  workerWaitMs, lockFree?, needWrite?, writeLockWaitMs?, handoff?, switchedTo?, outcome }`. `waitMs` (woken → a worker
+  took it) splits into `lockWaitMs` (the folder or scope lock; 0 for a lock-free check), `snapshotMs` (the git state
+  and folder snapshot taken before the start) and `workerWaitMs` (asking for a worker until one took it).
+  `writeLockWaitMs` is a lock-free check's wait for the folder after `RELAY_NEED_WRITE`. `handoff` lists the context
+  handoffs this wake caused (`[{ reason, n }]`; the session chain's entries carry `wake` too). Every ledger entry of that
   segment carries the same timing as `wake: { n, wakeAt, wokeAt, lateMs, workerAt, waitMs }`. `workerAt` is when a
   worker account took the check: a check that waited for a free worker shows it in `waitMs`. A "no free worker"
   retry keeps the original due time (`wakeDueAt`), so its lateness counts from the time the park asked for.
@@ -111,13 +230,17 @@ another live runner owns the record. Parked jobs are never pruned.
   stops idle sleep, `-s` stops system sleep on AC power, and `-w` ends it with the runner. **Closing the lid on battery
   still sleeps the Mac.** No process can prevent that, so such a wake runs at the next (dark) wake of the Mac.
 
-**What the logs showed.** In the first days of use almost every logged wake ran within 0.2 s of its due time and
+**What the logs showed (before watch probes).** In the first days of use almost every logged wake ran within 0.2 s of its due time and
 none needed a revive; there were no "no worker at wake" retries and no runner crashes. The one late wake was due while
 the lid was closed (clamshell sleep) and ran a few minutes later, at the Mac's first DarkWake (`pmset -g log`).
 
 **Tools.**
 - `relay_wait` returns a park once as an event (`parkedAt > parkSeenAt`), unless it is called with `include_parked: false`.
-- `relay_poll` shows `PARKED`, the wake time, the number of checks and the latest report. Reporting a park marks it as seen.
+- `relay_poll` shows `PARKED`, the wake time, the number of checks, the park plan, the watch probe (command, interval,
+  runs so far, latest result, failures), wakes without progress, the project's queue waits, and the latest report.
+  Every job shows why its last wake happened. Reporting a park marks it as seen.
+- `relay_status` lists each parked job with *watched by its probe (N probe runs: 1 queued)* and *K wakes in a row
+  without progress*, and the queue waits of the project and of projects with a watched parked job.
 - `relay_cancel` cancels a parked job. Without a live runner, it does so directly in the record.
 - A `relay_run` whose worker parks returns at once, with the report and "PARKED until …, job id …". The job is then
   adopted as a background job (`jobs.adoptParked`).

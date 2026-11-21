@@ -2,7 +2,8 @@
 // Per-project rules Relay enforces around a worker run, and the helpers for them:
 //   - the project config, .relay/project.json in the job folder or a parent up to the git root (docs/project-config.md):
 //     rules_file (appended to every worker's system prompt), protected_paths (no job may change them), post_checks
-//     (commands Relay runs after a job), health_checks (parsed and kept for later);
+//     (commands Relay runs after a job), health_checks (parsed and kept for later), watch_probe (the read-only status
+//     command parked jobs are watched with, core/probe.js);
 //   - path patterns (globs relative to a folder), folder snapshots before / after a run and what changed;
 //   - the worker's structured summary (a ```relay-summary block at the end of its report);
 //   - the isolation breach scan (a job told to stay out of some paths that touched them anyway);
@@ -142,12 +143,13 @@ function configCandidates(cwd) {
   return out.filter((d) => path.join(d, '.relay') !== relayHome);
 }
 
-const empty = () => ({ file: null, root: null, rules: null, protected: [], postChecks: [], healthChecks: [], requireScope: false, isolatedHide: [] });
+const empty = () => ({ file: null, root: null, rules: null, protected: [], postChecks: [], healthChecks: [], requireScope: false, isolatedHide: [], watchProbe: null });
 
 // { config } or { error }. config: { file, root, rules: { file, text, truncated, bytes } | { file, missing } | null,
 // protected: [{ pattern, appendOnly }], postChecks: [{ name, cmd, when, each, timeoutSec }], healthChecks: [...],
 // requireScope: every job that may change files must name a scope (or write_paths / output_file),
-// isolatedHide: patterns added to hide_paths of every isolated job in this project }.
+// isolatedHide: patterns added to hide_paths of every isolated job in this project,
+// watchProbe: the read-only status command parked jobs here are watched with (core/probe.js), or null }.
 // Paths in the file are relative to `root`, the folder that holds .relay/.
 function loadConfig(cwd) {
   const root = configCandidates(cwd).find((d) => fs.existsSync(path.join(d, CONFIG_REL)));
@@ -226,6 +228,10 @@ function loadConfig(cwd) {
     else if (h && typeof h === 'object' && typeof h.cmd === 'string' && h.cmd.trim()) config.healthChecks.push({ name: String(h.name || h.cmd).slice(0, 80), cmd: h.cmd.trim() });
     else return bad(`health_checks[${i}] must be a command (a string) or { "name", "cmd" }.`);
   }
+
+  const wp = require('./probe').cleanProjectProbe(raw.watch_probe);
+  if (wp.error) return bad(wp.error);
+  config.watchProbe = wp.probe;
   return { config };
 }
 

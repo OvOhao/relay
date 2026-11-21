@@ -1,0 +1,250 @@
+'use strict';
+// Watch probes end to end: a parked job's runner runs the worker's (or the project's) read-only status command without
+// any model call and wakes the job as soon as its output changes; the park's minutes are only a fallback. Queue waits
+// the probe sees raise the fallback for queued runs; a failing probe hands back to the timer; wakes without progress
+// back off and end in Needs action; a watched wake starts without the folder lock and takes it only to write; a
+// read-only check moves to another provider when its own is limited; old parked jobs without a probe keep working.
+// Driven through the real tool-call process, the detached job runner and the fake Claude / Codex CLIs.
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+const { spawn } = require('child_process');
+
+const FAKE_CLAUDE = path.join(__dirname, 'fake-claude.js');
+const FAKE_CODEX = path.join(__dirname, 'fake-codex.js');
+const SRC = path.join(__dirname, '..', 'src');
+
+function sandbox(plan, { minuteMs = 200, accounts = [['lead', { desktop: true }], ['w1']], tail = '', settings = {} } = {}) {
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'relay-watch-test-')));
+  Object.assign(process.env, {
+    RELAY_HOME: path.join(root, 'home'), RELAY_HUB: path.join(root, 'hub'), FAKE_STATE: path.join(root, 'state'),
+    FAKE_PLAN: JSON.stringify(plan), RELAY_CLAUDE_CMD: JSON.stringify([process.execPath, FAKE_CLAUDE]), RELAY_CODEX_CMD: JSON.stringify([process.execPath, FAKE_CODEX]),
+    RELAY_TICK: '0.05', RELAY_SLACK: '0', RELAY_PARK_MINUTE_MS: String(minuteMs), RELAY_PARK_STEP_MS: '100', FAKE_PARK_TAIL: tail,
+  });
+  for (const k of ['RELAY_TAKEOVER', 'FAKE_DELAY_MS', 'FAKE_REPORT_CHARS', 'RELAY_MAX_WAKES', 'FAKE_REPORT', 'RELAY_MAX_WAIT']) delete process.env[k];
+  fs.mkdirSync(process.env.FAKE_STATE, { recursive: true });
+  fs.mkdirSync(process.env.RELAY_HUB, { recursive: true });
+  const project = path.join(root, 'project');
+  fs.mkdirSync(path.join(project, 'src'), { recursive: true });
+  const store = require(`${SRC}/core/store`);
+  store.save(accounts.map(([n, extra = {}]) => {
+    const codex = extra.provider === 'codex';
+    const dir = codex ? path.join(root, 'home', 'codex', n) : path.join(root, 'home', 'accounts', n);
+    if (codex) fs.mkdirSync(dir, { recursive: true });
+    return { ...store.newAccount(n, dir, codex ? '' : `${n}@x.com`), ...(codex ? { model: 'gpt-test' } : {}), ...extra };
+  }));
+  store.saveSettings({ jobsPerWorker: 1, ...settings });
+  const invocations = () => {
+    const f = path.join(process.env.FAKE_STATE, 'invocations.jsonl');
+    return fs.existsSync(f) ? fs.readFileSync(f, 'utf8').trim().split('\n').map((l) => JSON.parse(l)) : [];
+  };
+  return { root, project, store, invocations };
+}
+
+function toolCall(name, args) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, [path.join(SRC, 'tool-call.js')], { env: process.env, stdio: ['pipe', 'pipe', 'inherit'] });
+    let buf = '';
+    let result = null;
+    child.stdout.on('data', (d) => {
+      buf += d;
+      let i;
+      while ((i = buf.indexOf('\n')) >= 0) {
+        const m = JSON.parse(buf.slice(0, i));
+        buf = buf.slice(i + 1);
+        if (m.result) result = m.result;
+      }
+    });
+    child.on('error', reject);
+    child.on('close', () => (result ? resolve(result) : reject(new Error('no result'))));
+    child.stdin.write(`${JSON.stringify({ name, args })}\n`);
+  });
+}
+const jobId = (text) => text.match(/(?:Started job|job id) ([a-z0-9-]+)/)[1];
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+async function until(fn, ms = 20000) {
+  const end = Date.now() + ms;
+  for (;;) {
+    const v = await fn();
+    if (v) return v;
+    if (Date.now() > end) throw new Error('timed out waiting');
+    await sleep(50);
+  }
+}
+const jobsMod = () => require(`${SRC}/core/jobs`);
+const rec = (id) => jobsMod().read(id);
+const parkedNo = (id, n) => { const r = rec(id); return r && r.state === 'parked' && (r.wakes || 0) === n ? r : null; };
+
+test('a watch probe that flips wakes the job within one probe interval, long before the fallback timer', async () => {
+  // park 120 min with a probe: fallback 360 min (72 s here); the worker's command is probed every 300 "s" (1 s here)
+  const s = sandbox({ w1: ['park:120', 'ok'] }, { tail: ' | watch: test -f done.flag' });
+  const id = jobId((await toolCall('relay_start', { task: 'launch', cwd: s.project, title: 'Flip' })).text);
+  const p = await until(() => { const r = parkedNo(id, 0); return r && r.probe && r.probe.last ? r : null; });
+  assert.equal(p.parkMinutes, 360);
+  assert.equal(p.probe.source, 'worker');
+  assert.equal(p.probeLog[0].decision, 'baseline');
+  assert.equal(p.probeLog[0].exit, 1);
+  await until(() => (rec(id).probeLog || []).some((e) => e.decision === 'unchanged'));
+  const poll = await toolCall('relay_poll', { job_ids: [id] });
+  assert.match(poll.text, /Watch probe \(watching\): `test -f done\.flag`/);
+  assert.match(poll.text, /Park plan: woken by .*360 min; the worker asked for 120\): fallback timer 3× the estimate; watching/);
+  const flipAt = Date.now();
+  fs.writeFileSync(path.join(s.project, 'done.flag'), '');
+  const done = await until(() => (['done', 'failed'].includes(rec(id).state) ? rec(id) : null));
+  assert.equal(done.state, 'done');
+  const w = done.wakeLog[0];
+  assert.equal(w.trigger, 'probe');
+  assert.match(w.why, /probe exit code 1 → 0/);
+  assert.ok(w.wokeAt - flipAt < 1000 + 600, `woke ${w.wokeAt - flipAt} ms after the flip (interval 1000 ms)`);
+  assert.ok(w.wokeAt < done.parkedAt + 10000, 'nowhere near the 72 s fallback');
+  assert.equal(done.probeLog[done.probeLog.length - 1].decision, 'wake');
+  const inv = s.invocations();
+  assert.match(inv[1].prompt, /Woken because: probe exit code 1 → 0/);
+  assert.match(fs.readFileSync(jobsMod().logFile(id), 'utf8'), /handing over to a fresh runner .*the watch probe saw a change: probe exit code 1 → 0/);
+});
+
+test('queued -> running -> done: the queue raises the fallback while queued, each start and end wakes the job, queue waits are kept', async () => {
+  const s = sandbox({ w1: ['park:20', 'park:20', 'ok'] }, { tail: ' | runs: r1 | watch: cat status.json' });
+  const status = (st) => fs.writeFileSync(path.join(s.project, 'status.json'), JSON.stringify({ runs: [{ id: 'r1', state: st, updated: Date.now() }] }));
+  status('queued');
+  // this project's earlier queue waits: q75 of 90 min
+  require(`${SRC}/core/probe`).recordQueueWaits(s.project, [40, 60, 80, 120].map((m) => ({ run: `old${m}`, waitMs: m * 200 })));
+  const id = jobId((await toolCall('relay_start', { task: 'submit r1', cwd: s.project, title: 'Queue' })).text);
+  const p = await until(() => { const r = parkedNo(id, 0); return r && r.probe && r.probe.last ? r : null; });
+  assert.equal(p.parkMinutes, 20, 'the worker asked for 20 min (under the cache window: no ×3)');
+  assert.equal(p.probe.last.counts.queued, 1);
+  assert.ok(p.wakeAt - p.parkedAt >= 90 * 200 - 50, `queued: the fallback is at least the q75 queue wait (got ${p.wakeAt - p.parkedAt} ms)`);
+  assert.match(p.probeLog[0].why, /runs queued: fallback raised to q75 90 min/);
+  assert.match(p.parkNote, /Runs are queued: the fallback was raised/);
+  await sleep(600);
+  status('running');
+  const second = await until(() => { const r = parkedNo(id, 1); return r && r.probe && r.probe.last ? r : null; });
+  assert.equal(second.lastWake.trigger, 'probe');
+  assert.match(second.lastWake.why, /run r1 started \(queued → running\)/);
+  assert.equal(second.noProgress, 0);
+  assert.equal(second.wakeAt - second.parkedAt <= 20 * 200 + 300, true, 'running: the worker\'s own estimate again');
+  status('done');
+  const done = await until(() => (['done', 'failed'].includes(rec(id).state) ? rec(id) : null));
+  assert.match(done.wakeLog[1].why, /run r1 ended \(running → done\)/);
+  const qs = require(`${SRC}/core/probe`).queueStats(s.project);
+  assert.equal(qs.n, 5, 'the queued -> running wait was recorded');
+  const st = await toolCall('relay_status', { cwd: s.project });
+  assert.match(st.text, /Queue waits \(from watch probes\):\n  - project: queue waits seen by watch probes in the last 7 days: 5 runs/);
+});
+
+test('a probe that keeps failing stops after 3 tries: the timer (the worker\'s own estimate) wakes the job, and the wake says why', async () => {
+  const s = sandbox({ w1: ['park:61', 'ok'] }, { minuteMs: 100, tail: ' | watch: no-such-status-command --json' });
+  const id = jobId((await toolCall('relay_start', { task: 'launch', cwd: s.project, title: 'Failing' })).text);
+  const p = await until(() => parkedNo(id, 0));
+  assert.equal(p.parkMinutes, 183, 'with the probe: 3× 61');
+  const stopped = await until(() => { const r = rec(id); return r.probe && r.probe.status === 'failed' ? r : null; });
+  assert.equal(stopped.probeLog.length, 3);
+  assert.match(stopped.probe.stopWhy, /3 failures in a row, last: the command could not run \(exit 127\)/);
+  assert.ok(Math.abs(stopped.wakeAt - (stopped.parkedAt + 61 * 100)) < 300, 'back to the 61-minute timer');
+  const done = await until(() => (rec(id).state === 'done' ? rec(id) : null));
+  assert.equal(done.wakeLog[0].trigger, 'timer');
+  assert.match(done.wakeLog[0].why, /^timer \(the watch probe stopped: 3 failures in a row/);
+  assert.match(fs.readFileSync(jobsMod().logFile(id), 'utf8'), /the watch probe failed 3 times in a row/);
+});
+
+test('wakes without progress back off from the 2nd and put the job into Needs action at the 6th; progress resets it', async () => {
+  const s = sandbox({ w1: ['park:5', 'park:5', 'park:5', 'park:5', 'park:5', 'park:5', 'park:5', 'ok'] }, { minuteMs: 40 });
+  const id = jobId((await toolCall('relay_start', { task: 'launch', cwd: s.project, title: 'Stuck' })).text);
+  const six = await until(() => parkedNo(id, 6), 40000);
+  assert.deepEqual(six.history.filter((h) => h.state === 'parked').map((h) => h.noProgress), [0, 1, 2, 3, 4, 5, 6]);
+  assert.deepEqual(six.history.filter((h) => h.state === 'parked').map((h) => h.minutes), [5, 5, 8, 11, 17, 25, 38]);
+  assert.deepEqual(jobsMod().needsAction(six), ['6 wakes without progress']);
+  const poll = await toolCall('relay_poll', { job_ids: [id] });
+  assert.match(poll.text, new RegExp(`Needs action: ${id} "Stuck": 6 wakes without progress`));
+  assert.match(poll.text, /Wakes in a row without progress: 6 \(the timer grows 1\.5× per wake from the 2nd\)/);
+  assert.match(fs.readFileSync(jobsMod().logFile(id), 'utf8'), /needs action: 6 wakes without progress/);
+  // the leader can acknowledge it like any other item
+  const ack = await toolCall('relay_ack', { job_ids: [id], resolution: 'the queue is just long', flags: ['6 wakes without progress'] });
+  assert.doesNotMatch(ack.text, /error/i);
+  assert.deepEqual(jobsMod().needsAction(rec(id)), []);
+  await toolCall('relay_cancel', { job_ids: [id] });
+});
+
+test('a watched wake starts without the folder lock and read-only; RELAY_NEED_WRITE waits for the lock and resumes with write access', async () => {
+  const s = sandbox({ w1: ['park:5', 'park:5', 'needwrite', 'ok'] }, { tail: ' | watch: test -f never.flag', settings: { permissionMode: 'auto' } });
+  const memory = require(`${SRC}/core/memory`);
+  const id = jobId((await toolCall('relay_start', { task: 'launch', cwd: s.project, title: 'Scoped', scope: ['src'] })).text);
+  await until(() => parkedNo(id, 0));
+  // another job holds src/ while the parked job wakes
+  const held = memory.acquireScopes(s.project, [path.join(s.project, 'src')], { thread: 'other-writer' }, { legacy: false });
+  assert.ok(held.release, 'the test holds the scope');
+  const again = await until(() => parkedNo(id, 1), 20000);
+  const w1 = again.wakeLog[0];
+  assert.equal(w1.lockFree, true);
+  assert.equal(w1.needWrite, false);
+  assert.ok(w1.lockWaitMs < 500, `no folder wait (${w1.lockWaitMs} ms)`);
+  for (const k of ['snapshotMs', 'workerWaitMs']) assert.equal(typeof w1[k], 'number', k);
+  const inv1 = s.invocations()[1];
+  assert.equal(inv1.permissionMode, 'default', 'read-only phase');
+  assert.ok(inv1.disallowedTools.includes('Edit') && inv1.disallowedTools.includes('Write'));
+  assert.match(inv1.prompt, /starts read-only and without the folder lock/);
+  // the second wake asks to write: it waits for the folder, then the same session continues with write access
+  const waiting = await until(() => { const r = jobsMod().view(rec(id)); return r.state === 'waiting for folder' ? r : null; }, 20000);
+  assert.ok(waiting);
+  await sleep(400);
+  held.release();
+  const done = await until(() => (rec(id).state === 'done' ? rec(id) : null));
+  const w2 = done.wakeLog[1];
+  assert.equal(w2.needWrite, true);
+  assert.ok(w2.writeLockWaitMs >= 300, `waited for the folder (${w2.writeLockWaitMs} ms)`);
+  const inv = s.invocations();
+  assert.equal(inv[3].prompt, require(`${SRC}/core/park`).WRITE_GRANTED);
+  assert.equal(inv[3].resume, inv[2].resume || done.sessionId, 'the same session');
+  assert.equal(inv[3].permissionMode, 'auto', 'write access: the Settings permission mode');
+  assert.ok(!(inv[3].disallowedTools || []).includes('Edit'));
+});
+
+test('a read-only job whose provider is at its limit at a wake: the check moves to another provider\'s worker (new session, handoff note)', async () => {
+  const s = sandbox({ w1: ['park:5', 'limit:7200'], cx1: ['ok'] }, { accounts: [['lead', { desktop: true }], ['w1'], ['cx1', { provider: 'codex' }]] });
+  process.env.RELAY_MAX_WAIT = '1';
+  const id = jobId((await toolCall('relay_start', { task: 'audit the logs', cwd: s.project, title: 'RO', read_only: true })).text);
+  await until(() => parkedNo(id, 0));
+  const done = await until(() => (['done', 'failed'].includes(rec(id).state) && rec(id).wakes ? rec(id) : null), 30000);
+  delete process.env.RELAY_MAX_WAIT;
+  assert.equal(done.state, 'done', done.report);
+  assert.equal(done.provider, 'codex');
+  assert.equal(done.wakeLog[0].switchedTo, 'codex');
+  assert.deepEqual(done.wakeLog[0].handoff, [{ reason: 'provider', n: 1 }]);
+  assert.match(fs.readFileSync(jobsMod().logFile(id), 'utf8'), /this read-only check moves to a codex worker/);
+  const execs = s.invocations().filter((i) => i.kind === 'exec');
+  assert.equal(execs.length, 1);
+});
+
+test('a job that may write keeps the usual retry when every worker is limited (no provider switch)', async () => {
+  const s = sandbox({ w1: ['park:5', 'limit:7200'], cx1: ['ok'] }, { accounts: [['lead', { desktop: true }], ['w1'], ['cx1', { provider: 'codex' }]] });
+  process.env.RELAY_MAX_WAIT = '1';
+  const id = jobId((await toolCall('relay_start', { task: 'change things', cwd: s.project, title: 'RW' })).text);
+  await until(() => parkedNo(id, 0));
+  const retry = await until(() => { const r = rec(id); return r.state === 'parked' && /No free worker at the scheduled check/.test(r.lastLine || '') ? r : null; }, 30000);
+  delete process.env.RELAY_MAX_WAIT;
+  assert.equal(retry.provider, 'claude');
+  assert.equal(s.invocations().filter((i) => i.kind === 'exec').length, 0);
+  await toolCall('relay_cancel', { job_ids: [id] });
+});
+
+test('an old parked job without a probe still wakes on its timer (why: timer) and parks again with the new plan', async () => {
+  const s = sandbox({ w1: ['park:5', 'ok'] });
+  const jobs = jobsMod();
+  // a record as code from before watch probes left it: no probe, no noProgress, no parkNote
+  const id = `old${Math.random().toString(36).slice(2, 8)}`;
+  fs.mkdirSync(jobs.dir(), { recursive: true });
+  fs.writeFileSync(jobs.jobFile(id), JSON.stringify({
+    id, state: 'parked', request: { task: 't', cwd: s.project, thread: '' }, cwd: s.project, project: 'project', title: 'Old', provider: 'claude',
+    createdAt: Date.now() - 3600e3, pid: null, log: jobs.logFile(id), wakes: 0, wakeAt: Date.now() + 500, parkedAt: Date.now() - 1000, sessionId: 'sess-old', account: 'w1', report: 'launched',
+  }));
+  jobs.reviveParked(process.env);
+  const again = await until(() => parkedNo(id, 1));
+  assert.equal(again.wakeLog[0].why, 'timer');
+  assert.equal(again.wakeLog[0].trigger, 'timer');
+  assert.equal(again.probe, null);
+  assert.equal(again.noProgress, 1, 'a timer wake that changed no files');
+  const done = await until(() => (rec(id).state === 'done' ? rec(id) : null));
+  assert.equal(done.wakes, 2);
+});

@@ -17,6 +17,12 @@
 // time passed and wakes the job. It also hands over as soon as the code under src/ changes while it sleeps (checked
 // every sleep step). A runner wakes a job itself only if it did not sleep for it and its code is still the code on
 // disk, or if a fresh runner cannot be started.
+//
+// Watch probes (core/probe.js): while a job parked with a probe sleeps, this runner runs the probe every interval
+// (a plain subprocess, no model call), keeps each result in the record (probeLog) and wakes the job early, through the
+// same handover, as soon as the probe's output changes (a run started or ended, a state field or the exit code
+// changed). The park's wake time is then only a fallback. After FAIL_LIMIT failures in a row the probe stops and the
+// timer (the worker's own estimate) wakes the job. Every wake records why it happened (wakeLog[].why).
 
 const fs = require('fs');
 delete process.env.ELECTRON_RUN_AS_NODE; // set only so the tray app's binary runs this file as Node; workers must not inherit it
@@ -24,6 +30,7 @@ const jobs = require('./core/jobs');
 const memory = require('./core/memory');
 const park = require('./core/park');
 const awake = require('./core/awake');
+const probe = require('./core/probe');
 const { runWorker } = require('./core/workers');
 
 const id = process.argv[2];
@@ -48,17 +55,115 @@ const pause = (ms, signal) => new Promise((resolve) => {
 // A step that took JUMP_MS longer than asked: the computer slept (timers do not run then) or the clock was moved. It is
 // logged and kept in the record (sleepGaps), so a late wake can be told apart from a runner that was not there.
 const JUMP_MS = Number(process.env.RELAY_CLOCK_JUMP_MS || 60000);
-async function sleepUntil(atMs, signal, stop = async () => false, onStep = () => {}) {
-  while (!signal.aborted && Date.now() < atMs) {
-    const ask = Math.max(10, Math.min(STEP_MS, atMs - Date.now()));
+// `at` may be a function (the wake time can move while it sleeps: a probe raised or lowered it); `nextAt()` (the next
+// probe) shortens a step. stop() may return a reason ('probe', 'gone', ...), returned as is; true = 'stop'.
+async function sleepUntil(at, signal, stop = async () => false, onStep = () => {}, nextAt = null) {
+  const target = () => (typeof at === 'function' ? at() : at);
+  while (!signal.aborted && Date.now() < target()) {
+    let ask = Math.max(10, Math.min(STEP_MS, target() - Date.now()));
+    if (nextAt) ask = Math.max(10, Math.min(ask, nextAt() - Date.now()));
     const t0 = Date.now();
     await pause(ask, signal);
     const took = Date.now() - t0;
     if (!signal.aborted && took > ask + JUMP_MS) noteGap(t0, took - ask);
     if (!signal.aborted) { try { onStep(); } catch { /* never stops the sleep */ } }
-    if (!signal.aborted && Date.now() < atMs && await stop()) return 'stop';
+    if (!signal.aborted && Date.now() < target()) {
+      const r = await stop();
+      if (r) return r === true ? 'stop' : r;
+    }
   }
   return signal.aborted ? 'cancelled' : 'time';
+}
+
+// ---- the watch probe while parked ----
+// step() runs the probe when it is due and returns null (nothing to do), { wake: why }, { target: new wake time } or
+// { gone: true } (the record is not this runner's parked job any more).
+function makeProber(start) {
+  let nextAt = start.probe.last ? start.probe.last.at + start.probe.intervalMs : Date.now();
+  let off = false;
+  const root = (() => { try { const pc = require('./core/project').loadConfig(start.cwd); return (pc.config && pc.config.root) || start.cwd; } catch { return start.cwd; } })();
+  return {
+    nextAt: () => (off ? Infinity : nextAt),
+    async step() {
+      if (off || Date.now() < nextAt) return null;
+      const cur = jobs.read(id);
+      if (!cur || cur.state !== 'parked' || cur.pid !== process.pid) return { gone: true };
+      const spec = cur.probe;
+      if (!spec || spec.status !== 'active') { off = true; return null; }
+      const res = await probe.run(spec, { cwd: cur.cwd, root, signal: controller.signal });
+      if (controller.signal.aborted) return null;
+      const at = Date.now();
+      nextAt = at + spec.intervalMs;
+      const sig = res.failed ? null : probe.signature(res, spec);
+      const cmp = sig && spec.last ? probe.compare(spec.last.sig, sig) : null;
+      // queue waits: first seen queued -> first seen running or ended (per run key; counts are no runs)
+      const since = { ...(spec.queuedSince || {}) };
+      const samples = [];
+      if (sig) {
+        for (const [k, v] of Object.entries(sig.states)) {
+          if (k.startsWith('#') || k === '$') continue;
+          const kind = sig.ends[k] ? 'ended' : probe.kindOf(v);
+          if (kind === 'queued' && !since[k]) since[k] = at;
+          else if ((kind === 'running' || kind === 'ended') && since[k]) { samples.push({ run: k, waitMs: at - since[k], job: id }); delete since[k]; }
+        }
+      }
+      let result = null;
+      let entry = null;
+      const done = jobs.update(id, (c) => {
+        if (c.state !== 'parked' || c.pid !== process.pid || !c.probe) return null;
+        const pr = { ...c.probe, count: (c.probe.count || 0) + 1, queuedSince: since };
+        const patch = {};
+        entry = { at, exit: res.exit, ms: res.ms, hash: sig ? sig.hash : null, out: sig ? sig.outHash : null };
+        if (res.failed) {
+          pr.failures = (pr.failures || 0) + 1;
+          pr.lastFailure = res.failed;
+          entry.failed = res.failed;
+          entry.decision = 'failed';
+          if (pr.failures >= probe.FAIL_LIMIT) {
+            pr.status = 'failed';
+            pr.stopWhy = `${pr.failures} failures in a row, last: ${res.failed}`;
+            const timerAt = Math.max(at, Math.min(c.wakeAt, pr.timerAt || c.wakeAt));
+            patch.wakeAt = timerAt;
+            entry.decision = 'gave up: the timer wakes the job';
+            result = { target: timerAt, note: `the watch probe failed ${pr.failures} times in a row (${res.failed}); the timer wakes the job at ${new Date(timerAt).toISOString()}` };
+          }
+        } else {
+          pr.failures = 0;
+          pr.last = { at, exit: res.exit, sig: { exit: sig.exit, states: sig.states, ends: sig.ends }, counts: sig.counts, hash: sig.hash, out: String(res.out || '').slice(-2000) };
+          if (!pr.first) pr.first = { at, hash: sig.hash, counts: sig.counts };
+          if (cmp && cmp.changed) {
+            entry.decision = 'wake';
+            entry.why = cmp.why;
+            pr.changes = (pr.changes || 0) + 1;
+            Object.assign(patch, { wakeAt: at, wakeWhy: cmp.why, wakeTrigger: 'probe' });
+            result = { wake: cmp.why };
+          } else if (!cmp) {
+            entry.decision = 'baseline';
+            // runs still queued at the park: the project's recent queue waits (q75, last 7 days) are the minimum
+            // fallback, so a worker that estimated only the run time does not wake again and again in the queue
+            const qs = sig.counts.queued > 0 ? probe.queueStats(c.cwd) : { n: 0 };
+            if (qs.n >= probe.QUEUE_MIN_SAMPLES && qs.q75Min > 0) {
+              const minAt = Math.min((c.parkedAt || at) + qs.q75Min * park.minuteMs(), (c.parkedAt || at) + probe.MAX_PARK_MIN * park.minuteMs());
+              if (minAt > c.wakeAt) {
+                patch.wakeAt = minAt;
+                patch.parkNote = `${c.parkNote || ''} Runs are queued: the fallback was raised to the project's recent queue wait (q75 ${qs.q75Min} min over ${qs.n} runs).`.trim();
+                entry.why = `runs queued: fallback raised to q75 ${qs.q75Min} min`;
+                result = { target: minAt, note: entry.why };
+              }
+            }
+          } else {
+            entry.decision = 'unchanged';
+          }
+        }
+        return { ...c, ...patch, probe: pr, probeLog: [...(c.probeLog || []), entry].slice(-probe.LOG_KEEP) };
+      });
+      if (!done) return { gone: true };
+      try { probe.recordQueueWaits(cur.cwd, samples); } catch (e) { log('could not keep the queue waits:', e.message); }
+      log(`probe: exit ${res.exit}${res.failed ? ` FAILED (${res.failed})` : ''}, ${res.ms} ms, ${entry.decision}${entry.why ? `: ${entry.why}` : ''}`);
+      if (result && result.note) log(result.note);
+      return result;
+    },
+  };
 }
 function noteGap(from, gapMs) {
   log(`the computer slept or the clock jumped: ${Math.round(gapMs / 1000)} s passed with no timer running (from ${new Date(from).toISOString()})`);
@@ -106,15 +211,25 @@ function handOver(why) {
   }
 }
 
-async function notify(job, check = null) {
-  try { await jobs.notifyFinished(job, { check }); } catch { /* the app is not running: nothing to tell */ }
+async function notify(job, check = null, alert = null) {
+  try { await jobs.notifyFinished(job, { check, alert }); } catch { /* the app is not running: nothing to tell */ }
+}
+
+// A ready worker of another provider than the job's (for a read-only job's check when its own provider is limited).
+function otherProvider(cur) {
+  const store = require('./core/store');
+  const { providerOf } = require('./core/backends');
+  const mine = cur.provider || 'claude';
+  const now = store.nowSec();
+  const a = store.load().find((x) => store.isWorker(x) && !x.needsLogin && providerOf(x) !== mine && store.isReady(x, now));
+  return a ? providerOf(a) : null;
 }
 
 function finish(out, extra = {}) {
   const state = out.ok ? 'done' : out.code === 'cancelled' ? 'cancelled' : 'failed';
   return jobs.update(id, (cur) => ({
     ...jobs.withMeta(cur, out), state, code: out.code, isError: jobs.isErrorResult(out), report: out.text, finishedAt: Date.now(),
-    account: out.accountName || cur.account || null, model: out.model || cur.model || null,
+    account: out.accountName || cur.account || null, model: out.model || cur.model || null, provider: out.provider || cur.provider,
     files: [...new Set([...(cur.files || []), ...(out.files || [])])], commands: out.commands || [], sessionId: out.sessionId || cur.sessionId || null,
     wakeAt: null, ...(cur.wakes || cur.history ? { history: [...(cur.history || []), { at: Date.now(), state, wake: cur.wakes || 0, account: out.accountName || null, report: out.text }] } : {}),
     ...extra,
@@ -141,11 +256,25 @@ async function main() {
       if (cur.state === 'parked') {
         if (Date.now() < cur.wakeAt) {
           log('parked until', new Date(cur.wakeAt).toISOString());
-          const wakeAt = cur.wakeAt;
-          keepAwakeFor(wakeAt);
-          const slept = await sleepUntil(wakeAt, controller.signal, codeChanged, () => keepAwakeFor(wakeAt));
+          let target = cur.wakeAt;
+          // a probe watches the park (not during a "no free worker" retry: that wake is already decided)
+          const prober = cur.probe && cur.probe.status === 'active' && !cur.wakeDueAt ? makeProber(cur) : null;
+          if (prober) log(`watching with the probe every ${Math.round(cur.probe.intervalMs / 1000)} s (fallback wake ${new Date(target).toISOString()}): ${cur.probe.cmd}`);
+          keepAwakeFor(target);
+          let probeWhy = '';
+          const slept = await sleepUntil(() => target, controller.signal, async () => {
+            if (prober) {
+              let r = null;
+              try { r = await prober.step(); } catch (e) { log('probe step failed:', (e && e.message) || e); }
+              if (r && r.gone) return 'gone';
+              if (r && r.wake) { probeWhy = r.wake; return 'probe'; }
+              if (r && r.target != null) target = r.target;
+            }
+            return (await codeChanged()) ? 'stop' : false;
+          }, () => keepAwakeFor(target), prober ? prober.nextAt : null);
           if (slept === 'cancelled') { const c = jobs.cancelParked(id); log('cancelled while parked'); if (!c) log('(record was not parked any more)'); return; }
-          if (handOver(slept === 'stop' ? 'the code on disk changed while parked' : 'wake time')) return;
+          if (slept === 'gone') { const c = jobs.read(id); log('not waking: the job is', c ? `${c.state}, runner pid ${c.pid}` : 'gone', '; leaving'); return; }
+          if (handOver(slept === 'stop' ? 'the code on disk changed while parked' : slept === 'probe' ? `the watch probe saw a change: ${probeWhy}` : 'wake time')) return;
           cur = jobs.read(id); // no fresh runner: this one wakes the job
           if (!cur || cur.state !== 'parked') { log('the record is', cur ? cur.state : 'gone', '; leaving'); return; }
         } else if (jobs.codeHash() !== BOOT_CODE && handOver('the code on disk changed since this runner started')) {
@@ -167,19 +296,29 @@ async function main() {
           owned = true;
           manual = c.manualWake || null;
           const dueAt = c.wakeDueAt || c.wakeAt;
+          // why it wakes: a manual check, the watch probe's change, the timer (a fallback when a probe watched)
+          const pr = c.probe;
+          const trigger = manual ? 'manual' : c.wakeTrigger === 'probe' ? 'probe' : 'timer';
+          const why = manual ? 'manual progress check' : c.wakeTrigger === 'probe' && c.wakeWhy ? c.wakeWhy
+            : pr && pr.status === 'active' ? 'fallback timer (the watch probe saw no change)'
+              : pr && pr.status === 'failed' ? `timer (the watch probe stopped: ${pr.stopWhy || 'failed'})` : 'timer';
           const entry = {
             wake: n, wakeAt: dueAt, wokeAt, lateMs: wokeAt - dueAt, ...(c.wakeDueAt && c.wakeDueAt !== c.wakeAt ? { retryAt: c.wakeAt } : {}), runner: process.pid, ...(c.revivedAt && c.revivedAt > (c.parkedAt || 0) ? { revived: true } : {}),
+            trigger, why, ...(pr ? { probe: { count: pr.count || 0, status: pr.status } } : {}),
             ...(manual ? { manual: true, kind: 'manual check', by: manual.by || null, askedAt: manual.at, scheduledAt: manual.scheduledAt || null } : {}),
           };
           const checks = Array.isArray(c.manualChecks) ? c.manualChecks.map((m) => (manual && m.at === manual.at ? { ...m, state: 'running', wake: n, wokeAt } : m)) : c.manualChecks;
           const { manualWake, ...rest } = c;
-          return { ...rest, ...(checks ? { manualChecks: checks } : {}), state: 'queued', wakes: n, wokenAt: wokeAt, wokeOnCode: BOOT_CODE, lastLine: `${manual ? 'Progress check' : 'Scheduled check'} ${n}…`, lastWake: entry, wakeDueAt: null, wakeLog: [...(c.wakeLog || []), entry].slice(-100) };
+          return { ...rest, ...(checks ? { manualChecks: checks } : {}), state: 'queued', wakes: n, wokenAt: wokeAt, wokeOnCode: BOOT_CODE, lastLine: `${manual ? 'Progress check' : 'Scheduled check'} ${n}…`, lastWake: entry, wakeDueAt: null, wakeWhy: null, wakeTrigger: null, wakeLog: [...(c.wakeLog || []), entry].slice(-100) };
         });
         if (!owned) { log('not waking: the job is', cur ? `${cur.state}, runner pid ${cur.pid}` : 'gone'); return; }
         // the wake keeps the job's priority (it is in the request) and its context state, for a handoff if it is full
         // final: a park at this check ends the job (too_many_wakes), so its changes are checked now
-        wake = { manual: !!manual, manualReq: manual, sessionId: cur.sessionId, account: cur.account, provider: cur.provider, n, final: n >= park.maxWakes(), files: cur.files || [], jobId: id, report: cur.report || '', context: cur.context || null, handoffs: cur.handoffs || 0, sessions: cur.sessions || [], dueAt: cur.lastWake.wakeAt, wokeAt, lateMs: cur.lastWake.lateMs };
-        log(manual ? `waking (manual progress check${manual.by ? ` asked for by ${manual.by}` : ''}):` : 'waking:', n, 'on', cur.account || '?', 'code', BOOT_CODE, `due ${new Date(cur.lastWake.wakeAt).toISOString()}, late ${Math.round(cur.lastWake.lateMs / 1000)} s`);
+        // watch: the park was declared with a watch probe, so this check is a status check first (core/workers.js runs
+        // it without the folder lock until it asks to write); why / probeOut go into the wake prompt
+        const lastOut = cur.probe && cur.probe.last && cur.probe.last.out ? String(cur.probe.last.out).trim().slice(-1500) : '';
+        wake = { manual: !!manual, manualReq: manual, sessionId: cur.sessionId, account: cur.account, provider: cur.provider, n, final: n >= park.maxWakes(), files: cur.files || [], jobId: id, report: cur.report || '', context: cur.context || null, handoffs: cur.handoffs || 0, sessions: cur.sessions || [], dueAt: cur.lastWake.wakeAt, wokeAt, lateMs: cur.lastWake.lateMs, why: cur.lastWake.why, watch: !!cur.probe, probeOut: lastOut };
+        log(manual ? `waking (manual progress check${manual.by ? ` asked for by ${manual.by}` : ''}):` : 'waking:', n, 'on', cur.account || '?', 'code', BOOT_CODE, `due ${new Date(cur.lastWake.wakeAt).toISOString()}, late ${Math.round(cur.lastWake.lateMs / 1000)} s; why: ${cur.lastWake.why}`);
         releaseAwake();
         // the check itself: kept awake until it ends (the runner may park again and sleep in this same process)
         keepAwake = awake.hold({});
@@ -188,23 +327,37 @@ async function main() {
           try { jobs.update(id, (c) => ({ ...c, keepAwake: { pid: keepAwake.pid, since: keepAwake.since, until: null, phase: 'check' } })); } catch { /* only a note */ }
         }
       }
-      let out;
-      try {
-        out = await runWorker({
-          ...cur.request,
-          jobId: id,
-          wake,
-          background: true, // waits for a worker and its folder as long as it takes (Settings: backgroundMaxWaitMin)
-          signal: controller.signal,
-          onProgress: (line) => {
-            if (Date.now() - lastSave < 2000) return; // the live line is in the run file; the record keeps a recent one
-            lastSave = Date.now();
-            try { jobs.update(id, (c) => ({ ...c, lastLine: line, beat: Date.now() })); } catch { /* next one */ }
-          },
-        });
-      } catch (e) {
-        out = { ok: false, code: 'failed', text: `Relay error: ${(e && e.message) || e}` };
-        log('runWorker threw:', (e && e.stack) || e);
+      const runOnce = async (w, extra = {}) => {
+        try {
+          return await runWorker({
+            ...cur.request,
+            ...extra,
+            jobId: id,
+            wake: w,
+            background: true, // waits for a worker and its folder as long as it takes (Settings: backgroundMaxWaitMin)
+            signal: controller.signal,
+            onProgress: (line) => {
+              if (Date.now() - lastSave < 2000) return; // the live line is in the run file; the record keeps a recent one
+              lastSave = Date.now();
+              try { jobs.update(id, (c) => ({ ...c, lastLine: line, beat: Date.now() })); } catch { /* next one */ }
+            },
+          });
+        } catch (e) {
+          log('runWorker threw:', (e && e.stack) || e);
+          return { ok: false, code: 'failed', text: `Relay error: ${(e && e.message) || e}` };
+        }
+      };
+      let out = await runOnce(wake);
+      // Every worker of the job's provider is at its limit at a check: a read-only job (it changes nothing, so a new
+      // session on another provider can do its check) moves to a ready worker of another provider; any other job keeps
+      // the usual retry below.
+      if (wake && out.code === 'workers_limited' && !controller.signal.aborted && cur.request.readOnly && !wake.switchProvider) {
+        const other = otherProvider(cur);
+        if (other) {
+          log(`every ${cur.provider || 'claude'} worker is at its limit: this read-only check moves to a ${other} worker (new session with a handoff note)`);
+          wake = { ...wake, switchProvider: other };
+          out = await runOnce(wake, { model: '', agent: other });
+        }
       }
       releaseAwake();
       if (wake) {
@@ -213,7 +366,10 @@ async function main() {
         try {
           jobs.update(id, (c) => {
             const h = [...(c.wakeLog || [])];
-            for (let k = h.length - 1; k >= 0; k--) if (h[k].wake === wake.n && h[k].wokeAt === wake.wokeAt) { h[k] = { ...h[k], workerAt: t ? t.workerAt : null, waitMs: t ? t.waitMs : null, outcome: out.park ? 'parked' : out.code || (out.ok ? 'done' : 'failed') }; break; }
+            // the wait split into its parts (folder lock, pre-start snapshot, worker), and a handoff this wake caused
+            const parts = {};
+            if (t) for (const k of ['lockWaitMs', 'snapshotMs', 'workerWaitMs', 'writeLockWaitMs', 'lockFree', 'needWrite', 'handoff', 'switchedTo']) if (t[k] != null) parts[k] = t[k];
+            for (let k = h.length - 1; k >= 0; k--) if (h[k].wake === wake.n && h[k].wokeAt === wake.wokeAt) { h[k] = { ...h[k], workerAt: t ? t.workerAt : null, waitMs: t ? t.waitMs : null, ...parts, outcome: out.park ? 'parked' : out.code || (out.ok ? 'done' : 'failed') }; break; }
             return { ...c, wakeLog: h, ...(c.lastWake && c.lastWake.wokeAt === wake.wokeAt ? { lastWake: h[h.length - 1] && h[h.length - 1].wokeAt === wake.wokeAt ? h[h.length - 1] : c.lastWake } : {}), keepAwake: null };
           });
         } catch { /* only a note */ }
@@ -251,8 +407,11 @@ async function main() {
           return;
         }
         const p = jobs.update(id, (c) => jobs.parkedRecord(c, out));
-        log('parked:', out.park.minutes, 'min, until', new Date(out.park.wakeAt).toISOString());
-        await notify(p, check);
+        log('parked:', p.parkMinutes, 'min (the worker asked for', `${out.park.minutes}), until`, new Date(p.wakeAt).toISOString(), '-', p.parkNote || '');
+        // the 6th wake in a row without progress: the job goes into Needs action and the tray says so
+        const alert = Number(p.noProgress) === probe.NO_PROGRESS_FLAG ? probe.NO_PROGRESS_ITEM : null;
+        if (alert) log(`needs action: ${alert}`);
+        await notify(p, check, alert);
         continue;
       }
       // At a scheduled check every worker was busy or limited: try again a little later (this does not count as a wake).
@@ -261,7 +420,7 @@ async function main() {
         if (wake.manual) {
           try { jobs.update(id, (c) => ({ ...c, manualChecks: (c.manualChecks || []).map((m) => (m.wake === wake.n && m.wokeAt === wake.wokeAt ? { ...m, state: 'waiting', note: `no free worker (${out.code}); trying again at ${park.localTime(at)}` } : m)) })); } catch { /* only a note */ }
         }
-        jobs.update(id, (c) => ({ ...c, ...(wake.manualReq ? { manualWake: wake.manualReq } : {}), state: 'parked', wakes: Math.max(0, (c.wakes || 1) - 1), wakeAt: at, wakeDueAt: (c.lastWake && c.lastWake.wakeAt) || c.wakeAt, parkedAt: c.parkedAt || Date.now(), lastLine: `No free worker at the scheduled check (${out.code}); trying again at ${park.localTime(at)}.` }));
+        jobs.update(id, (c) => ({ ...c, ...(wake.manualReq ? { manualWake: wake.manualReq } : {}), state: 'parked', wakes: Math.max(0, (c.wakes || 1) - 1), wakeAt: at, wakeDueAt: (c.lastWake && c.lastWake.wakeAt) || c.wakeAt, parkedAt: c.parkedAt || Date.now(), wakeWhy: (c.lastWake && c.lastWake.why) || null, wakeTrigger: c.lastWake && c.lastWake.trigger === 'probe' ? 'probe' : null, lastLine: `No free worker at the scheduled check (${out.code}); trying again at ${park.localTime(at)}.` }));
         log('no worker at wake:', out.code, '; retry at', new Date(at).toISOString());
         continue;
       }

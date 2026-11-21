@@ -106,6 +106,7 @@ const T = {
     check_outcome: { 'parked again': 'parked again', finished: 'finished' },
     wake_overdue: 'WAKE OVERDUE', wake_overdue_tip: (m) => `The wake was due ${m} min ago. Relay starts a new runner for it at its next minute check, or press Check progress.`,
     n_check: (p) => `Progress check · ${p.title || p.project}: ${(p.check && p.check.short) || '(no report)'}`,
+    n_alert: (p) => `Needs action · ${p.title || p.project}: ${p.alert}`,
     dispatch: 'Dispatch', dispatch_title: 'Dispatch a job', dispatch_sub: 'Runs in the background like relay_start. Collect it from any Claude window with relay_poll (cwd).',
     f_task: 'Task', f_task_ph: 'What to do, what “done” looks like, how to check it. The worker sees only this.',
     f_cwd: 'Project folder', f_choose: 'Choose…', f_recent: 'Recent folders', f_thread: 'Thread (optional)', f_thread_hint: 'Reuse a name to continue that line of work; leave empty for a one-off.',
@@ -213,6 +214,7 @@ const T = {
     check_outcome: { 'parked again': '已再次挂起', finished: '已完成' },
     wake_overdue: '唤醒超时', wake_overdue_tip: (m) => `本该在 ${m} 分钟前唤醒。Relay 每分钟检查一次，会为它重新启动；也可以点“检查进度”。`,
     n_check: (p) => `进度检查 · ${p.title || p.project}：${(p.check && p.check.short) || '（没有报告）'}`,
+    n_alert: (p) => `需要处理 · ${p.title || p.project}：连续多次唤醒没有进展（${p.alert}）`,
     dispatch: '派任务', dispatch_title: '派任务', dispatch_sub: '像 relay_start 一样在后台运行。在任何 Claude 窗口里用 relay_poll（cwd）都能取回结果。',
     f_task: '任务内容', f_task_ph: '要做什么、做到什么程度算完成、怎么验证。worker 只看得到这里写的内容。',
     f_cwd: '项目文件夹', f_choose: '选择…', f_recent: '最近的文件夹', f_thread: '线程名（可选）', f_thread_hint: '用同一个名字可以接着之前那条线的工作；一次性任务留空。',
@@ -1437,6 +1439,7 @@ async function boot() {
     else if (ev.type === 'notify') {
       const n = ev.notice;
       if (n.kind === 'job' && n.check) { toast(t('n_check', n)); return; } // a manual progress check ended
+      if (n.kind === 'job' && n.alert) { toast(t('n_alert', n)); return; } // a parked job needs action
       if (NOTICES.includes(n.kind)) toast(t(`n_${n.kind.replace('-', '_')}`, { ...n, job: n.job && { ...n.job, account: n.job.account && labelOf(n.job.account) }, origin: n.origin ? labelOf(n.origin) : '', to: labelOf(n.to), account: labelOf(n.account) }));
       return;
     } else return;

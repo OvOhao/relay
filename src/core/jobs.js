@@ -174,14 +174,17 @@ function reportView(v) {
 }
 
 // What in a job needs the leader's action: its flags (CHECKS_FAILED, CHECKS_INCOMPLETE, ISOLATION BREACH, PROTECTED
-// PATH CHANGED, WRITE_PATHS_VIOLATED, OUTPUT_NOT_SAVED, too_many_wakes), a Codex guard_violation, and changes by
-// others in protected paths during the job ("K in protected paths", K > 0). flagItems: all of them; needsAction: those
+// PATH CHANGED, WRITE_PATHS_VIOLATED, OUTPUT_NOT_SAVED, too_many_wakes), a Codex guard_violation, changes by
+// others in protected paths during the job ("K in protected paths", K > 0), and a parked job's "6 wakes without
+// progress". flagItems: all of them; needsAction: those
 // not acknowledged with relay_ack (an ack older than the segment that last raised the item does not count).
 function flagItems(v) {
   if (!v) return [];
   const out = [...(v.flags || [])];
   for (const code of ['guard_violation', 'too_many_wakes']) if (v.code === code && !out.includes(code)) out.push(code);
   if (Number(v.concurrentProtected) > 0) out.push(`${v.concurrentProtected} in protected paths`);
+  // a parked job whose last wakes found nothing new (core/probe.js): it keeps sleeping, with a longer timer
+  if (!FINISHED.has(v.state) && Number(v.noProgress) >= require('./probe').NO_PROGRESS_FLAG) out.push(require('./probe').NO_PROGRESS_ITEM);
   return out;
 }
 // The acknowledgement that resolves `item` in job `v` (the newest one), or null.
@@ -244,15 +247,39 @@ function describe(v, { withReport = true } = {}) {
   if (v.keepAwake && v.keepAwake.pid) lines.push(`Keeping the Mac awake for this job's wake (caffeinate pid ${v.keepAwake.pid}, ${v.keepAwake.phase || ''}; Settings › preventSleepForWakes).`);
   if (v.state === 'parked') {
     lines.push(`${v.wakeAt < Date.now() ? 'Parked, wake was due' : 'Parked until'} ${park.localTime(v.wakeAt)} (${v.wakeAt < Date.now() ? `${dur(Date.now() - v.wakeAt)} ago` : `in ${dur(v.wakeAt - Date.now())}`}); scheduled checks so far: ${v.wakes || 0} of at most ${park.maxWakes()}. On wake it checks: ${v.parkCheck || '?'}`);
+    lines.push(...watchLines(v));
     lines.push('No worker is held while it is parked. relay_wait returns again when it finishes or parks again; relay_cancel stops it.');
     if (withReport) lines.push('', 'Latest report:', reportView(v));
     return lines.join('\n');
   }
+  if (v.lastWake && v.lastWake.why) lines.push(`Last wake ${v.lastWake.wake}: ${v.lastWake.why}.`);
   if (!FINISHED.has(v.state) && v.wakes) lines.push(`Scheduled check ${v.wakes} in progress (the job parked before; its earlier reports are kept in the job record).`);
   if (!FINISHED.has(v.state) && v.lastLine) lines.push(`Last progress: ${v.lastLine}`);
   if (FINISHED.has(v.state) && v.wakes) lines.push(`Finished after ${v.wakes} scheduled check${v.wakes > 1 ? 's' : ''}.`);
   if (FINISHED.has(v.state) && withReport) lines.push('', reportView(v));
   return lines.join('\n');
+}
+
+// A parked job's watch probe and park plan, for relay_poll (and the queue waits its project's probes saw).
+function watchLines(v) {
+  const out = [];
+  const p = v.probe;
+  if (v.parkNote) out.push(`Park plan: ${v.parkNote}`);
+  if (p) {
+    const last = p.last;
+    const state = p.status === 'active' ? 'watching' : `stopped (${p.stopWhy || p.status}); the timer wakes it`;
+    out.push(`Watch probe (${state}): \`${String(p.cmd).slice(0, 200)}\`, every ${dur(p.intervalMs)}; ${p.count || 0} run${p.count === 1 ? '' : 's'} so far${last ? `, last ${park.localTime(last.at)}: exit ${last.exit}${last.counts ? `, ${['queued', 'running', 'ended'].filter((k) => last.counts[k]).map((k) => `${last.counts[k]} ${k}`).join(', ') || 'no run states read'}` : ''}${p.failures ? `, ${p.failures} failure${p.failures === 1 ? '' : 's'} in a row` : ''}` : ''}.`);
+    // a non-zero exit is a reading, not a failure: its last output line shows whether the probe itself is broken
+    const tail = last && last.exit !== 0 ? String(last.out || '').trim().split('\n').pop() : '';
+    if (tail) out.push(`Probe output (exit ${last.exit}), last line: ${clipText(tail, 200)}`);
+    if (p.lastFailure && p.failures) out.push(`Last probe failure: ${clipText(p.lastFailure, 200)}`);
+  }
+  if (Number(v.noProgress) > 0) out.push(`Wakes in a row without progress: ${v.noProgress}${Number(v.noProgress) >= require('./probe').BACKOFF_FROM ? ' (the timer grows 1.5× per wake from the 2nd)' : ''}.`);
+  try {
+    const qs = require('./probe').queueStats(v.cwd);
+    if (qs.n) out.push(`Project ${require('./probe').queueLine(qs)}.`);
+  } catch { /* no stats */ }
+  return out;
 }
 
 // The detached runner for one job: its own log file, no stdin from the caller, so it outlives whoever started it.
@@ -370,15 +397,52 @@ function handOver(id, fromPid = process.pid, env = process.env) {
   return { child, job };
 }
 
+// How a park really sleeps (core/probe.js): the watch probe it uses, the fallback timer, the 55-minute cache cap, the
+// backoff after wakes without progress. cur: the record before this segment's result; merged: with its meta.
+function planPark(cur, merged, out, now = Date.now()) {
+  const probeMod = require('./probe');
+  // wakes in a row without progress: only a segment that was a wake counts (manual checks count neither way)
+  const wasWake = (cur.wakes || 0) > 0 && cur.lastWake && cur.lastWake.wake === cur.wakes;
+  const progress = wasWake ? probeMod.madeProgress(cur, out) : true;
+  const noProgress = progress === null ? Number(cur.noProgress) || 0 : progress ? 0 : (Number(cur.noProgress) || 0) + 1;
+  let config = null;
+  let configNote = '';
+  try { const pc = require('./project').loadConfig(merged.cwd || cur.cwd); if (pc.error) configNote = pc.error; else config = pc.config; } catch (e) { configNote = e.message; }
+  const ids = merged.relaySummary && Array.isArray(merged.relaySummary.run_ids) ? merged.relaySummary.run_ids : [];
+  const r = probeMod.resolve({ park: out.park, config, summaryRunIds: ids, cwd: merged.cwd });
+  const spec = r.probe || null;
+  const plan = probeMod.planMinutes({ declared: out.park.minutes, probe: spec, noProgress });
+  const timer = probeMod.planMinutes({ declared: out.park.minutes, probe: null, noProgress }); // if the probe gives up
+  const wakeAt = now + plan.minutes * park.minuteMs();
+  const probe = spec ? {
+    ...spec, status: 'active', since: now, intervalMs: probeMod.secMs(spec.intervalSec), timeoutMs: spec.timeoutSec * 1000,
+    timerAt: now + timer.minutes * park.minuteMs(), last: null, first: null, failures: 0, count: 0, queuedSince: {},
+  } : null;
+  const notes = [...plan.notes];
+  if (spec) notes.push(`watching with \`${spec.cmd.length > 120 ? `${spec.cmd.slice(0, 119)}…` : spec.cmd}\` (${spec.source === 'project' ? 'the project\'s watch_probe' : 'the worker\'s watch: command'}) every ${Math.round(spec.intervalSec / 60 * 10) / 10} min, no model call`);
+  else if (r.refused) notes.push(`not watching: ${r.why}`);
+  else if (out.park.watch || out.park.runs) notes.push(`not watching: ${r.why}`);
+  if (configNote && (out.park.watch || out.park.runs)) notes.push(`project config not usable: ${configNote.slice(0, 200)}`);
+  if (noProgress >= probeMod.NO_PROGRESS_FLAG) notes.push(`${noProgress} wakes in a row without progress: needs action`);
+  const note = `woken by ${park.localTime(wakeAt)} (${plan.minutes} min; the worker asked for ${out.park.minutes})${notes.length ? `: ${notes.join('; ')}` : ''}.`;
+  return { wakeAt, minutes: plan.minutes, probe, noProgress, note, raised: noProgress >= probeMod.NO_PROGRESS_FLAG && (Number(cur.noProgress) || 0) < probeMod.NO_PROGRESS_FLAG };
+}
+
 // The job record after a segment that ended with a valid RELAY_PARK line.
 function parkedRecord(cur, out) {
   const now = Date.now();
+  const merged = withMeta(cur, out);
+  const plan = planPark(cur, merged, out, now);
+  const item = require('./probe').NO_PROGRESS_ITEM;
+  const report = `${out.text}\n\n[relay] Park: ${plan.note}`;
   return {
-    ...withMeta(cur, out), state: 'parked', wakeAt: out.park.wakeAt, wakeDueAt: null, parkCheck: out.park.check, parkMinutes: out.park.minutes, parkedAt: now,
+    ...merged, state: 'parked', wakeAt: plan.wakeAt, wakeDueAt: null, parkCheck: out.park.check, parkMinutes: plan.minutes, parkAsked: out.park.minutes, parkedAt: now,
     sessionId: out.sessionId || cur.sessionId || null, account: out.accountName || cur.account || null, model: out.model || cur.model || null,
-    provider: out.provider || cur.provider, report: out.text, code: 'parked', lastLine: '',
+    provider: out.provider || cur.provider, report, code: 'parked', lastLine: '',
     files: [...new Set([...(cur.files || []), ...(out.files || [])])],
-    history: [...(cur.history || []), { at: now, state: 'parked', wake: cur.wakes || 0, account: out.accountName || null, wakeAt: out.park.wakeAt, report: out.text }],
+    probe: plan.probe, wakeWhy: null, wakeTrigger: null, noProgress: plan.noProgress, parkNote: plan.note,
+    ...(plan.raised ? { flagAt: { ...(merged.flagAt || {}), [item]: now } } : {}),
+    history: [...(cur.history || []), { at: now, state: 'parked', wake: cur.wakes || 0, account: out.accountName || null, wakeAt: plan.wakeAt, minutes: plan.minutes, asked: out.park.minutes, ...(plan.probe ? { probe: plan.probe.cmd } : {}), noProgress: plan.noProgress, report }],
   };
 }
 
@@ -391,6 +455,7 @@ function adoptParked(req, out, { env = process.env } = {}) {
     provider: out.provider || 'claude', priority: (out.meta && out.meta.priority) || 'normal', createdAt: Date.now(), pid: null, log: logFile(id), wakes: 0, fromRun: true,
   };
   const job = { ...parkedRecord(base, out), parkSeenAt: Date.now() + 1 }; // the leader reads this park right now
+  out = { ...out, park: { ...out.park, wakeAt: job.wakeAt } };
   write(job);
   let note = '';
   try {
@@ -402,7 +467,7 @@ function adoptParked(req, out, { env = process.env } = {}) {
   notifyFinished(job).catch(() => {});
   return {
     id,
-    text: `${out.text}\n\nPARKED until ${park.localTime(out.park.wakeAt)}, job id ${id}; collect with relay_poll/relay_wait (job_ids: ["${id}"])${note}. ` +
+    text: `${out.text}\n\n[relay] Park: ${job.parkNote}\nPARKED until ${park.localTime(out.park.wakeAt)}, job id ${id}; collect with relay_poll/relay_wait (job_ids: ["${id}"])${note}. ` +
       'It continues as a background job: at that time the worker resumes this session by itself, and the results also land in the project ledger (relay_ledger) and relay_status.',
   };
 }
@@ -729,7 +794,7 @@ function cancelParked(id) {
 
 // ---- the tray app's notification ----
 // Tells the running Relay app a job finished (it shows a system notification). Silent when the app is not running.
-function notifyFinished(job, { timeoutMs = 3000, check = null } = {}) {
+function notifyFinished(job, { timeoutMs = 3000, check = null, alert = null } = {}) {
   return new Promise((resolve) => {
     let conn;
     try { conn = JSON.parse(fs.readFileSync(path.join(store.home(), 'connect.json'), 'utf8')); } catch { return resolve(false); }
@@ -738,6 +803,8 @@ function notifyFinished(job, { timeoutMs = 3000, check = null } = {}) {
       wakeAt: job.state === 'parked' ? job.wakeAt || null : null, wakes: job.wakes || 0,
       // a manual progress check ended: its short report goes into the notification
       ...(check ? { check: { short: String(check.short || '').slice(0, 300), outcome: check.outcome || '' } } : {}),
+      // a parked job needs the leader's attention (e.g. "6 wakes without progress")
+      ...(alert ? { alert: String(alert).slice(0, 200) } : {}),
     });
     const req = http.request({ host: '127.0.0.1', port: conn.port, path: '/job', method: 'POST', timeout: timeoutMs, headers: { 'x-relay-token': conn.token, 'content-type': 'application/json' } }, (res) => {
       res.resume();
@@ -753,5 +820,5 @@ module.exports = {
   wakeNow, wake, parkedOn, shortReport, lastManual, manualLine,
   workerRequest, withMeta, needsAction, needsActionLine, flagItems, flagStates, flagsLabel, ackOf, ack, ackStamp, callerIdentity, isErrorResult, start, poll, wait, cancel, notifyFinished, prune, read, update, list, view, describe,
   jobFile, cancelFile, logFile, dir, FINISHED, KEEP_MS, priorityOf,
-  spawnRunner, runnerAlive, reviveOne, reviveParked, overdueMs, isOverdue, overdueGraceMs, logLine, codeHash, handOver, parkedRecord, adoptParked, cancelParked, newPark,
+  spawnRunner, runnerAlive, reviveOne, reviveParked, overdueMs, isOverdue, overdueGraceMs, logLine, codeHash, handOver, parkedRecord, planPark, adoptParked, cancelParked, newPark, watchLines,
 };

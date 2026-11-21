@@ -3,7 +3,7 @@
 // failover logic can be tested without burning real quota.
 //   FAKE_STATE : dir for counters + invocation log
 //   FAKE_PLAN  : JSON { "<accountDirName>": ["ok", "limit:3600", ...] }  (one entry per invocation)
-// Behaviours: ok | limit:<secs> | limit-text:<secs> | context-limit | too-long | auth | hang | crash
+// Behaviours: ok | park:<min> | parkbad | needwrite | limit:<secs> | limit-text:<secs> | context-limit | too-long | auth | hang | crash
 // Prompts Relay sends by itself use no plan entry:
 //   RELAY_HANDOFF…       a handoff note ("FAKE HANDOFF NOTE …"), or the context-limit error with FAKE_HANDOFF_FAIL=1
 //   RELAY_HEALTH_CHECK…  runs the numbered commands as Bash calls; FAKE_HEALTH { "<account>": { "<cmd>": "allowed:<exit>" | "refused"
@@ -200,11 +200,16 @@ Next I will run the tests.` }, { type: 'tool_use', name: 'Edit', input: { file_p
     result(false, `done by ${account}`);
   } else if (kind === 'park' || kind === 'parkbad') {
     // a worker that launched long-running work and parks: its report ends with RELAY_PARK (or a malformed one)
-    const last = kind === 'park' ? `RELAY_PARK: ${arg || 5} | check whether out.txt says done` : 'RELAY_PARK: soon-ish, check later';
+    // FAKE_PARK_TAIL: appended to the park line (e.g. " | runs: r1 | watch: cat status.json")
+    const last = kind === 'park' ? `RELAY_PARK: ${arg || 5} | check whether out.txt says done${process.env.FAKE_PARK_TAIL || ''}` : 'RELAY_PARK: soon-ish, check later';
     out({ type: 'assistant', message: { content: [{ type: 'tool_use', name: 'Bash', input: { command: 'nohup ./experiment.sh &' } }] } });
     await sleep(DELAY);
     out({ type: 'assistant', message: { content: [{ type: 'text', text: `Launched the experiment (pid 4242), verified it runs. Logs: /tmp/exp.log. Status: tail /tmp/exp.log.\n\n${last}` }] } });
     result(false, `parked by ${account}`);
+  } else if (kind === 'needwrite') {
+    // a lock-free wake check that found finished results and asks for write access (core/park.js RELAY_NEED_WRITE)
+    out({ type: 'assistant', message: { content: [{ type: 'text', text: 'The run finished; I need to write the results.\n\nRELAY_NEED_WRITE' }] } });
+    result(false, 'needs write');
   } else if (kind === 'limit') {
     out({ type: 'rate_limit_event', rate_limit_info: { status: 'rejected', resetsAt: Date.now() / 1000 + Number(arg), rateLimitType: 'five_hour' } });
     result(true, "You've hit your session limit · resets 3pm");

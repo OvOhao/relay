@@ -335,7 +335,8 @@ async function runWorker({
   // on the agent asked for, Claude by default.
   const prior = thread ? memory.getThread(cwd, thread) : null;
   // A scheduled wake of a parked job continues its own session, on the provider it ran on.
-  const provider = wake && wake.provider ? wake.provider : prior ? providerOf(prior) : wantAgent || DEFAULT_PROVIDER;
+  // (A read-only job's check whose provider had every worker at its limit moves to another one: wake.switchProvider.)
+  const provider = wake && wake.switchProvider ? wake.switchProvider : wake && wake.provider ? wake.provider : prior ? providerOf(prior) : wantAgent || DEFAULT_PROVIDER;
   if (prior && wantAgent && wantAgent !== provider && !wake) {
     return { ok: false, code: 'bad_request', text: `Thread "${thread}" runs on ${provider}; it cannot continue on ${wantAgent}. Use another thread name for a ${wantAgent} job.` };
   }
@@ -453,26 +454,36 @@ async function runWorker({
   const folderLock = settings.folderLock === true;
   let reported = 0;
   const needsLock = !readOnly && (folderLock || !!scopes);
+  // A wake whose park watched something (a watch probe) is a status check first: it starts at once, without the folder
+  // lock and with read-only permissions, and takes the lock only when the worker asks to change files (it ends its
+  // reply with RELAY_NEED_WRITE; see core/park.js).
+  const lockFree = !!(wake && wake.watch) && needsLock;
   // A background job (relay_start, a parked job's wake, a job from the panel) waits for its folder and for a worker as
   // long as it takes, or Settings' backgroundMaxWaitMin; relay_run blocks its window, so it gives up after 30 minutes.
   const waitSec = background ? store.backgroundWaitSec(settings) : queueWaitSec();
-  const got = !needsLock ? { lock: { release: () => {} } } : await waitForFolder(cwd, thread || '(one-off)', {
-    signal, scopes, legacy: folderLock, waitSec,
-    onWait: (holder, ahead) => {
-      run.status = 'waiting';
-      run.lastLine = `Waiting for another worker changing the same files (thread ${holder.thread || '?'})…${ahead ? ` #${ahead + 1} in line for this folder.` : ''}`;
-      run.folderPos = ahead + 1;
-      tick();
-      if (Date.now() - reported >= WAIT_REPORT_MS) { reported = Date.now(); onProgress(run.lastLine); }
-    },
+  const folderOnWait = (holder, ahead) => {
+    run.status = 'waiting';
+    run.lastLine = `Waiting for another worker changing the same files (thread ${holder.thread || '?'})…${ahead ? ` #${ahead + 1} in line for this folder.` : ''}`;
+    run.folderPos = ahead + 1;
+    tick();
+    if (Date.now() - reported >= WAIT_REPORT_MS) { reported = Date.now(); onProgress(run.lastLine); }
+  };
+  const lockT0 = Date.now();
+  const got = !needsLock || lockFree ? { lock: { release: () => {} } } : await waitForFolder(cwd, thread || '(one-off)', {
+    signal, scopes, legacy: folderLock, waitSec, onWait: folderOnWait,
   });
+  const lockWaitMs = Date.now() - lockT0; // a wake's diagnostics: the folder wait, the snapshot, the worker wait
   if (!got.lock) {
     memory.removeRun(runId);
     if (got.cancelled) return { ok: false, code: 'cancelled', text: 'Cancelled while waiting for the folder; nothing was started.' };
     const sec = waitSec;
     return { ok: false, code: 'busy', text: `BUSY: another Relay worker (thread "${got.busy.thread || '?'}") is still changing the same files after waiting ${sec >= 60 ? `${Math.round(sec / 60)} min` : `${sec} s`}. Wait for it, work on something else, or give jobs on different parts of the project their own \`scope\`.` };
   }
-  const lock = got.lock;
+  let lock = got.lock;
+  let roPhase = lockFree; // the lock-free check's read-only phase
+  let needWrite = false;
+  let writeLockWaitMs = null;
+  let writeNote = '';
   run.status = 'running';
   run.lastLine = '';
   // The job's own area (scope folders, write_paths, the output_file's folder): what changes there, or in a file its own
@@ -523,6 +534,8 @@ async function runWorker({
   const carriedLog = []; // sessions Relay copied to the account that resumed them (core/sessions.js)
   let lostWhy = '';
   let firstReserveAt = null; // when the engine first got a worker account (a wake's wait for a worker)
+  let snapshotMs = null; // the git state / folder snapshot before the worker starts
+  let engineAt = null; // when the job started asking for a worker
   const onAbort = () => { if (engine) engine.stop(); };
   if (signal) signal.addEventListener('abort', onAbort);
   try {
@@ -543,7 +556,12 @@ async function runWorker({
     engine.effort = effort; // asked for in this call; '' leaves it to the project's or account's own settings
     // a pinned account wins over the account the thread last ran on (the session is carried there)
     if (existing?.sessionId) { engine.sessionId = existing.sessionId; engine.account = pinned ? pinned.name : existing.account || null; }
-    if (wake) {
+    if (wake && wake.switchProvider) {
+      // a read-only check moved to another provider: a new session there (it starts with a handoff note, below)
+      engine.sessionId = null;
+      engine.account = null;
+      engine.wakeAffinity = true;
+    } else if (wake) {
       // A parked job's scheduled check: the same session, preferably on the account it ran on: while it is under its
       // cap and not 2 or more jobs (running + parked) busier than the least loaded worker it could go to; otherwise
       // the normal pick chooses another ready one and the session is carried there. A Codex session cannot move
@@ -559,7 +577,8 @@ async function runWorker({
       isolated: isolatedJob, readOnly: !!readOnly, claudeDefault: !!readOnly && !codex, hidePaths: hide, writePaths: writeOnly, outputFile: out ? out.rel : '',
       protectedPaths: readOnly ? null : config.protected.map((p) => `${p.pattern}${p.appendOnly ? ' (new files may be added)' : ''}`),
     };
-    const prompt = wake ? park.wakePrompt(wake.n || 1, { manual: !!wake.manual }) : buildPrompt({
+    const wakeOpts = wake ? { manual: !!wake.manual, why: wake.why || '', probeOut: wake.probeOut || '', lockFree } : null;
+    const prompt = wake ? park.wakePrompt(wake.n || 1, wakeOpts) : buildPrompt({
       ...promptBase, task: String(task), resumed: !!existing?.sessionId,
       // an isolated job gets no ledger at all: not even what other threads did meanwhile
       ledger: isolatedJob ? '' : memory.ledgerText(cwd, existing ? { sinceMs: existing.updatedAt, excludeThread: thread } : {}),
@@ -568,7 +587,7 @@ async function runWorker({
     // scheduled check, with the job's original task for reference).
     freshPrompt = (h) => buildPrompt({
       ...promptBase, resumed: false, handoff: h,
-      task: wake ? `${park.wakePrompt(wake.n || 1, { manual: !!wake.manual })}\n\nThe job's original task, for reference:\n${task}` : String(task),
+      task: wake ? `${park.wakePrompt(wake.n || 1, wakeOpts)}\n\nThe job's original task, for reference:\n${task}` : String(task),
       ledger: isolatedJob ? '' : memory.ledgerText(cwd, {}),
     });
     // Context handoff: how full the session it continues was at the end of its last run.
@@ -582,11 +601,13 @@ async function runWorker({
     noteShared();
     shareTimer = setInterval(noteShared, shareSampleMs());
     if (shareTimer.unref) shareTimer.unref();
+    const snapT0 = Date.now();
     gitBefore = await gitState(cwd);
     if (codex) fpBefore = await folderFingerprint(cwd, { log: fpLog });
     // What changed is needed for write_paths, protected paths (write jobs) and the post checks.
     // A read-only Claude job: to see whether it changed the folder anyway (an allowed shell command can write).
     if (writeOnly.length || (!readOnly && config.protected.length) || (config.postChecks.length && (!readOnly || out)) || (readOnly && !codex)) snapBefore = await project.snapshot(cwd, config, { log: fpLog });
+    snapshotMs = Date.now() - snapT0;
     engine.on('preflight', (p) => { preflight = p; });
     engine.on('carried', (c) => { if (carriedLog.length < 20) carriedLog.push(c); });
     tick();
@@ -671,7 +692,10 @@ async function runWorker({
     // read-only: Codex needs 'plan' (its read-only profile); Claude runs in 'default' with every edit tool denied.
     const permissionMode = readOnly ? (codex ? 'plan' : 'default') : writeOnly.length ? 'default' : now.permissionMode;
     const systemText = [...usedPresets.map((p) => p.text), project.rulesPrompt(config)].filter(Boolean).join('\n\n---\n\n');
-    const sendWork = (p) => { runItems = []; return engine.send({ prompt: p, cwd, permissionMode, allowedTools, deniedTools, appendSystemPrompt: systemText, hidePaths: hiddenAbs, isolated: isolatedJob, hidden: true }); };
+    // The lock-free check's read-only phase: Claude Code's "default" mode with every edit tool denied (as a read-only
+    // job: the project's health_checks stay allowed); write access only once the folder lock is held.
+    const roTools = { permissionMode: 'default', allowedTools: [...allowedTools, ...(config.healthChecks || []).filter((c) => c && c.cmd).map((c) => `Bash(${String(c.cmd).trim()})`)], deniedTools: [...new Set([...deniedTools, ...EDIT_TOOLS])] };
+    const sendWork = (p) => { runItems = []; const perms = roPhase ? roTools : { permissionMode, allowedTools, deniedTools }; return engine.send({ prompt: p, cwd, ...perms, appendSystemPrompt: systemText, hidePaths: hiddenAbs, isolated: isolatedJob, hidden: true }); };
     // Hands the thread to a new session: asks the old one for a handoff note (or builds one from what Relay kept),
     // saves it under Relay's home, and clears the session so the next send starts a new one.
     const handOff = async (reason, at) => {
@@ -685,17 +709,18 @@ async function runWorker({
       onProgress(run.lastLine);
       let note = '';
       // a lost session (nowhere to resume it) cannot write a note: Relay builds one from the thread's reports and ledger
-      if (oldSid && reason !== 'lost' && !(signal && signal.aborted)) {
+      // (so does a check that moved to another provider: the old session lives on the limited one)
+      if (oldSid && reason !== 'lost' && reason !== 'provider' && !(signal && signal.aborted)) {
         await engine.send({ prompt: HANDOFF_PROMPT, cwd, permissionMode: codex ? permissionMode : 'default', allowedTools: [], deniedTools: [...new Set([...deniedTools, ...EDIT_TOOLS])], appendSystemPrompt: systemText, hidePaths: hiddenAbs, isolated: isolatedJob, hidden: true });
         if (engine.status !== 'error' && !engine.stopped) note = String(noteText || '').trim();
       }
       phase = 'work';
       if (signal && signal.aborted) return false;
       const built = !note;
-      if (built) note = fallbackNote({ cwd, thread, task, existing, wake, items: engine.items, files, commands, sid: oldSid, why: reason === 'lost' ? 'the previous session could not be found on any account, so it could not be resumed' : '' });
+      if (built) note = fallbackNote({ cwd, thread, task, existing, wake, items: engine.items, files, commands, sid: oldSid, why: reason === 'lost' ? 'the previous session could not be found on any account, so it could not be resumed' : reason === 'provider' ? `every worker of the job's provider (${wake && wake.provider}) was at its limit, so this read-only check continues on ${provider}` : '' });
       handoffs += 1;
       const noteFile = saveHandoffNote(cwd, thread || (wake && wake.jobId ? `job-${wake.jobId}` : `one-off-${runId}`), handoffs, note);
-      sessions.push({ id: oldSid || null, account: oldAccount || null, endedAt: Date.now(), reason, ...(at && at.tokens ? { tokens: at.tokens, window: at.window || ctxDefaultWindow } : {}), note: noteFile, noteBy: built ? 'relay' : 'worker' });
+      sessions.push({ id: oldSid || null, account: oldAccount || null, endedAt: Date.now(), reason, ...(wake ? { wake: wake.n || 1 } : {}), ...(at && at.tokens ? { tokens: at.tokens, window: at.window || ctxDefaultWindow } : {}), note: noteFile, noteBy: built ? 'relay' : 'worker' });
       handed.push({ reason, n: handoffs, file: noteFile, built, from: oldSid, at });
       engine.sessionId = null; // the next send starts a new session (on the same account when it is free)
       ctx = { tokens: null, window: null };
@@ -707,7 +732,13 @@ async function runWorker({
     };
     if (!(signal && signal.aborted)) {
       let first = prompt;
-      if (handoffDue && await handOff('proactive', handoffDue)) first = freshPrompt(handoffNote);
+      engineAt = Date.now();
+      if (wake && wake.switchProvider) {
+        // the old session is on another provider: start here from a note Relay builds from the job's reports
+        engine.sessionId = wake.sessionId;
+        if (await handOff('provider', null)) first = freshPrompt(handoffNote);
+        engine.sessionId = null;
+      } else if (handoffDue && await handOff('proactive', handoffDue)) first = freshPrompt(handoffNote);
       if (!(signal && signal.aborted)) {
         const sending = sendWork(first);
         if (signal && signal.aborted) engine.stop(); // aborted while the first attempt was being set up
@@ -723,6 +754,27 @@ async function runWorker({
       if (!engine.stopped && !(signal && signal.aborted) && engine.status === 'error' && engine.lastError && engine.lastError.code === 'session_missing' && handed.length < 3) {
         lostWhy = engine.lastError.message;
         if (await handOff('lost', null)) await sendWork(freshPrompt(handoffNote));
+      }
+      // A lock-free wake check that needs to change files: wait for the folder (its scopes), then resume the same
+      // session with write access.
+      if (roPhase && !engine.stopped && !(signal && signal.aborted) && engine.status !== 'error' && park.needsWrite(pickReport(runItems).text)) {
+        needWrite = true;
+        run.lastLine = 'The check asks to change files: waiting for the folder…';
+        tick();
+        onProgress(run.lastLine);
+        const w0 = Date.now();
+        const got2 = await waitForFolder(cwd, thread || '(one-off)', { signal, scopes, legacy: folderLock, waitSec, onWait: folderOnWait });
+        writeLockWaitMs = Date.now() - w0;
+        run.status = 'running';
+        if (got2.lock) {
+          lock = got2.lock;
+          roPhase = false;
+          run.lastLine = 'Folder lock held: the check continues with write access…';
+          tick();
+          await sendWork(park.WRITE_GRANTED);
+        } else if (got2.busy) {
+          writeNote = `Note: the check asked to change files (${park.NEED_WRITE}), but another job (thread "${got2.busy.thread || '?'}") kept the folder for the whole wait, so it ended without write access.`;
+        }
       }
     }
   } finally {
@@ -866,6 +918,11 @@ async function runWorker({
   const wakeInfo = wake && wake.wokeAt ? {
     n: wake.n || 1, wakeAt: wake.dueAt || null, wokeAt: wake.wokeAt, lateMs: wake.lateMs != null ? wake.lateMs : null, ...(wake.manual ? { manual: true } : {}),
     workerAt: firstReserveAt, waitMs: firstReserveAt ? Math.max(0, firstReserveAt - wake.wokeAt) : null,
+    // the wait in parts: the folder lock (0 for a lock-free check), the snapshot before the start, the worker wait
+    lockWaitMs, snapshotMs, workerWaitMs: firstReserveAt && engineAt ? Math.max(0, firstReserveAt - engineAt) : null,
+    ...(lockFree ? { lockFree: true, needWrite, ...(writeLockWaitMs != null ? { writeLockWaitMs } : {}) } : {}),
+    ...(handed.length ? { handoff: handed.map((h) => ({ reason: h.reason, n: h.n })) } : {}),
+    ...(wake.switchProvider ? { switchedTo: wake.switchProvider } : {}),
   } : null;
   const ledger = (entry) => memory.appendLedger(cwd, { ...entry, ...rulesMeta, ...(jobId || (wake && wake.jobId) ? { jobId: jobId || wake.jobId } : {}), ...(wakeInfo ? { wake: wakeInfo } : {}) });
   const resumeHint = thread && engine.sessionId ? ` Call again with thread "${thread}" to continue where it stopped.` : '';
@@ -1092,6 +1149,7 @@ async function runWorker({
       shown || '(the worker returned no text)',
       parkLine ? `\n${parkLine}` : '',
       parkNote ? `\n${parkNote}` : '',
+      writeNote ? `\n${writeNote}` : '',
       relayReport ? `\nNote: the worker wrote ${outputSaved} itself (its own tool calls), so Relay kept that file and saved its report to ${relayReport} next to it (in ${cwd}).`
         : outputSaved ? `\nReport saved by Relay to ${outputSaved} (in ${cwd}).` : out && !parked ? `\nReport NOT saved to ${out.rel}: ${outputError}.` : out ? `\nRelay saves the report to ${out.rel} when the job finishes.` : '',
       checks.length ? `\n${project.checksText(checks)}` : '',
@@ -1179,7 +1237,8 @@ function statusText(cwd) {
       const who = j.account ? ` on ${label(store.get(j.account) || { name: j.account })}` : '';
       const fl = jobsMod.flagItems(j).length ? ` [${jobsMod.flagsLabel(j, { reasonChars: 0 })}]` : '';
       const pr = jobsMod.priorityOf(j);
-      const st = j.state === 'parked' ? `PARKED${who}, wakes ${when(j.wakeAt / 1000)}${jobsMod.isOverdue(j) ? ` (WAKE OVERDUE by ${Math.round(jobsMod.overdueMs(j) / 60000)} min)` : ''}, checks so far ${j.wakes || 0}`
+      const watching = j.probe ? `, ${j.probe.status === 'active' ? 'watched by its probe' : 'probe stopped, timer only'} (${j.probe.count || 0} probe run${j.probe.count === 1 ? '' : 's'}${j.probe.last && j.probe.last.counts ? `: ${['queued', 'running', 'ended'].filter((k) => j.probe.last.counts[k]).map((k) => `${j.probe.last.counts[k]} ${k}`).join(', ') || 'no run states'}` : ''})` : '';
+      const st = j.state === 'parked' ? `PARKED${who}, wakes ${when(j.wakeAt / 1000)}${j.probe && j.probe.status === 'active' ? ' at the latest' : ''}${jobsMod.isOverdue(j) ? ` (WAKE OVERDUE by ${Math.round(jobsMod.overdueMs(j) / 60000)} min)` : ''}, checks so far ${j.wakes || 0}${watching}${j.noProgress ? `, ${j.noProgress} wake${j.noProgress === 1 ? '' : 's'} in a row without progress` : ''}`
         : `${j.state}${j.state === 'waiting for worker' && j.queuePos ? ` (#${j.queuePos} in line)` : ''}${who}`;
       lines.push(`  - ${j.id} "${j.title || ''}" (${j.project || ''}): ${st} · priority ${pr}${j.handoffs ? ` · handed off (${j.handoffs})` : ''}${fl}`);
     }
@@ -1196,6 +1255,14 @@ function statusText(cwd) {
     lines.push('', 'Flagged jobs (last 24 h; details with relay_poll):');
     for (const j of flagged) lines.push(`  - ${j.id} "${j.title || ''}" (${j.project || ''}): ${j.state}, ${jobsMod.flagsLabel(j)}${jobsMod.needsAction(j).length ? '' : ' [resolved]'}`);
   }
+  // Queue waits that watch probes saw (queued -> running, last 7 days): this project's, and those of projects with a
+  // watched parked job. The queue-aware park length uses their q75.
+  const qProjects = [...new Set([...(cwd && path.isAbsolute(cwd) ? [path.resolve(cwd)] : []), ...parkedJobs.filter((j) => j.probe).map((j) => j.cwd)])].filter(Boolean);
+  const qLines = [];
+  for (const c of qProjects.slice(0, 10)) {
+    try { const qs = require('./probe').queueStats(c); if (qs.n) qLines.push(`  - ${path.basename(c)}: ${require('./probe').queueLine(qs)}`); } catch { /* none */ }
+  }
+  if (qLines.length) lines.push('', 'Queue waits (from watch probes):', ...qLines);
   // Worker health (core/health.js): for this project when cwd is given, else each worker's latest check anywhere.
   const pc = cwd && path.isAbsolute(cwd) && fs.existsSync(cwd) ? project.loadConfig(cwd) : null;
   const hRoot = pc && !pc.error ? health.rootOf(cwd, pc.config) : null;

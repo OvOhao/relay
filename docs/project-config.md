@@ -282,6 +282,55 @@ A job that works across several folders lists each of them. Read-only jobs are n
 scheduled wake continues without the check (it passed it when it started). Any other value than `true` / `false` is a
 config error.
 
+### `watch_probe`
+
+The read-only status command parked jobs in this project are watched with
+([park-wake.md › Watch probes](park-wake.md#watch-probes-waking-on-a-change)). While a job is parked, its runner runs
+this command every `interval_sec` without any model call and wakes the job as soon as a watched run starts or ends,
+a run's state field changes or the exit code changes. The worker's park minutes then only set a long fallback timer
+(×`fallback_factor` for parks over 60 minutes).
+
+```json
+"watch_probe": { "cmd": "bin/researchctl runs status {run_ids} --json", "interval_sec": 600 }
+```
+
+| Key | Default | Meaning |
+|---|---|---|
+| `cmd` | (required) | A read-only shell command, run with `/bin/sh -c` in the job's folder. `{run_ids}` becomes the watched run ids, each shell-quoted and space-separated; `{run_ids_csv}` the same comma-separated. A plain string is the same as `{ "cmd": … }`. |
+| `interval_sec` | 600 | Seconds between runs (30 to 3600). Also paces a worker's own `watch:` command (else 300). |
+| `timeout_sec` | 60 | A run that takes longer is stopped and counts as a failure (up to 300). |
+| `fallback_factor` | 3 | With a probe, a park over 60 minutes sleeps this many times the worker's estimate at most (1 to 10). |
+| `state_fields` | `["state", "status", "phase"]` | The JSON fields that hold a run's state. Each object with one of them (keyed by its `run_id`, `id`, `job_id` or `name`) is one run. |
+| `write_paths` | `[]` | Folders (relative to the project root) the probe may write to under the macOS sandbox, e.g. a cache. Everything else in the project and in Relay's home is read-only for it. |
+
+**When it is used.** A park line with `watch: project`, or a park line without its own `watch:` command, uses it. If
+`cmd` contains `{run_ids}`, it needs run ids: from the park line's `runs:` segment or the worker's relay-summary
+`run_ids`; without any the job parks on the timer and its `parkNote` says why. `watch: none` in a park line turns it off.
+
+**Best output.** JSON with one object per run and a state field, e.g.
+`{"runs": [{"id": "r1", "state": "queued"}, {"id": "r2", "state": "running", "ended_at": null}]}`. Plain text works
+too: with run ids, the state word on each run's line (`queued`, `running`, `done`, ..., or a scheduler's `Q` / `R` /
+`PD` / `CD`); without, how often each state word occurs. Timestamps and other fields never wake a job.
+
+**Refused commands.** The config is refused when `cmd` could write: output redirection (`>`, `>>`, except to
+`/dev/null` and `2>&1`), commands that change files, a git command that changes the repository, scheduler commands
+that submit or cancel, HTTP requests that send data, package, build or container commands, `eval` / `exec` /
+`source`, or a background `&`. On macOS each run also goes through `sandbox-exec` with writes denied inside the project
+(except `write_paths`) and Relay's home.
+
+**Failures.** After 3 failures in a row (timeout, output over 128 KB, exit 126/127, refused) the probe stops for that
+park and the worker's own estimate wakes the job; the job record and log say so. Any other non-zero exit code is a reading
+(a `test -f` probe exits 1 until the file exists), so a probe that fails for its own reasons (a database it cannot
+open, a login that expired) looks like a steady state: `relay_poll` shows its exit code and last output line.
+
+**Try it first.** A tool that opens a SQLite database read-write (journal or WAL files next to it) or keeps a cache
+in the project cannot write there under the sandbox: open the database read-only, or list its folder in `write_paths`.
+Run the probe the way Relay does before relying on it (from the project root, in the Relay folder's `src/core`):
+
+```bash
+node -e "require('<relay>/src/core/probe').run({ cmd: process.argv[1], timeoutSec: 60 }, { cwd: process.cwd() }).then((r) => console.log(r.exit, r.failed, r.out.slice(-500)))" "bin/researchctl runs status 'alpha-r12' --json"
+```
+
 ## Example: a research repository
 
 ```
@@ -317,7 +366,8 @@ research-repo/
   "health_checks": [
     { "name": "cli", "cmd": "bin/researchctl --version" },
     "nvidia-smi --query-gpu=name --format=csv"
-  ]
+  ],
+  "watch_probe": { "cmd": "bin/researchctl runs status {run_ids} --json", "interval_sec": 600 }
 }
 ```
 
@@ -340,6 +390,11 @@ relay_start  task: "Independent venue review of alpha ...", cwd: ".../research-r
 gets the rules in its instructions, no ledger and no other reviews; Relay saves its report to
 `ideas/alpha/reviews/venue-b.md`, then runs `freeze check` and `audit numbers` on that file with `--idea alpha`,
 and flags the job if either fails.
+
+A worker that launched runs through `bin/researchctl run ...` parks with
+`RELAY_PARK: 240 | collect the results | runs: alpha-r12 alpha-r13`: Relay runs
+`bin/researchctl runs status 'alpha-r12' 'alpha-r13' --json` every 10 minutes and resumes the worker when either run
+starts or ends; the 240 minutes become a 12-hour fallback.
 
 ## Related request parameters
 

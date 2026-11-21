@@ -644,6 +644,7 @@ function createServer({ shell = {}, takeovers = new Takeovers() } = {}) {
         const n = {
           kind: 'job', id: String(body.id || ''), title: String(body.title || ''), project: String(body.project || ''), account: String(body.account || ''), ok: !!body.ok, state: String(body.state || ''), wakeAt: Number(body.wakeAt) || null,
           ...(body.check ? { check: { short: String(body.check.short || '').slice(0, 300), outcome: String(body.check.outcome || '') } } : {}),
+          ...(body.alert ? { alert: String(body.alert).slice(0, 200) } : {}),
         };
         if (n.check) pushAccounts(); // the card shows the check's short report
         broadcast('notify', { notice: n });
