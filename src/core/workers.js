@@ -453,7 +453,7 @@ async function runWorker({
   const runId = `${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
   const given = clip(String(title || '').replace(/\s+/g, ' ').trim(), 60);
   const ledgerTitle = given || clip(task, 120);
-  const run = { provider, priority: prio, preset: usedPresets.length ? usedPresets.map((p) => p.name).join(', ') : null, project: path.basename(cwd) || cwd, cwd, scopes: scopes ? scopes.map((s) => path.relative(cwd, s)) : null, thread: thread || '', title: given || deriveTitle(task), kind: 'worker', status: 'running', account: null, lastLine: '', startedAt: Date.now(), writes: !readOnly || !!out };
+  const run = { provider, priority: prio, preset: usedPresets.length ? usedPresets.map((p) => p.name).join(', ') : null, project: path.basename(cwd) || cwd, cwd, scopes: scopes ? scopes.map((s) => path.relative(cwd, s)) : null, thread: thread || '', title: given || deriveTitle(task), kind: 'worker', status: 'running', account: null, lastLine: '', startedAt: Date.now(), writes: !readOnly || !!out, jobId: jobId || (wake && wake.jobId) || null, workerPid: null };
   const tick = () => memory.writeRun(runId, { ...run, updatedAt: Date.now() });
 
   // Several jobs share one project folder: a job only waits for another when both named the files they change
@@ -624,6 +624,8 @@ async function runWorker({
     snapshotMs = Date.now() - snapT0;
     engine.on('preflight', (p) => { preflight = p; });
     engine.on('carried', (c) => { if (carriedLog.length < 20) carriedLog.push(c); });
+    // the model client's pid: the tray's local-compute sampler counts the processes below it (core/localcompute.js)
+    engine.on('child', (pid) => { run.workerPid = pid; tick(); });
     tick();
     // Recorded while the account is chosen (under the cross-process pick lock), so other windows choosing at the
     // same moment already count this run against that account.
@@ -713,7 +715,7 @@ async function runWorker({
     }
     // read-only: Codex needs 'plan' (its read-only profile); Claude runs in 'default' with every edit tool denied.
     const permissionMode = readOnly ? (codex ? 'plan' : 'default') : writeOnly.length ? 'default' : now.permissionMode;
-    const systemText = [...usedPresets.map((p) => p.text), project.rulesPrompt(config)].filter(Boolean).join('\n\n---\n\n');
+    const systemText = [...usedPresets.map((p) => p.text), project.rulesPrompt(config), config.localCompute && !codex ? require('./localcompute').PROMPT_LINE : ''].filter(Boolean).join('\n\n---\n\n');
     // The lock-free check's read-only phase: Claude Code's "default" mode with every edit tool denied (as a read-only
     // job: the project's health_checks stay allowed); write access only once the folder lock is held.
     const roTools = { permissionMode: 'default', allowedTools: [...new Set([...allowedTools, ...(config.healthChecks || []).filter((c) => c && c.cmd).map((c) => `Bash(${String(c.cmd).trim()})`), ...wakeCmds.map((c) => `Bash(${c.trim()})`)])], deniedTools: [...new Set([...deniedTools, ...EDIT_TOOLS])] };

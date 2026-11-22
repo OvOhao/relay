@@ -526,7 +526,7 @@ class Engine extends EventEmitter {
         acct,
         { prompt: next, cwd, sessionId: this.sessionId, extraArgs, allowedTools, deniedTools, appendSystemPrompt, permissionMode, model, effort: this.effort || '', hidePaths, isolated },
         onEvent,
-        (c) => (this.child = c),
+        (c) => { this.child = c; if (c && c.pid) this.emit('child', c.pid); }, // the model client's pid: core/localcompute.js
       );
       this.sessionId = out.sid || this.sessionId;
       if (this.stopped) return;

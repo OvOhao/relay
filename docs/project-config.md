@@ -337,6 +337,39 @@ Run the probe the way Relay does before relying on it (from the project root, in
 node -e "require('<relay>/src/core/probe').run({ cmd: process.argv[1], timeoutSec: 60 }, { cwd: process.cwd() }).then((r) => console.log(r.exit, r.failed, r.out.slice(-500)))" "bin/researchctl runs status 'alpha-r12' --json"
 ```
 
+### `local_compute`
+
+```json
+"local_compute": { "max_cores": 1.0, "window_sec": 180, "action": "flag" }
+```
+
+Experiments belong on servers, not on the computer Relay runs on. The tray app samples the processes of every job
+about every 30 s, while the job runs, while it is parked, and for a day after it ended. It flags
+**`LOCAL_HEAVY_COMPUTE`** on a job whose processes on this computer use more than `max_cores` cores averaged over
+`window_sec` seconds. It also flags a job with 3 or more python, R or julia processes at once, each above 50% of a
+core. The defaults (1.0 core over 180 s) apply to every project. This field only changes the limit.
+
+- **A job's processes** are everything below its worker's model client (Claude Code or Codex). The model client
+  itself and Relay's own processes (the runner, post checks, the MCP server) are not counted. A job's processes
+  also include those re-parented to launchd after their parent exited (`nohup`, a killed parent of multiprocessing
+  workers). Relay finds them by the process groups it saw below the worker, or, for a busy process started while the
+  job ran, by a command line or working folder inside the job's folder.
+- **What it records**: the job record keeps `localCompute`: peak cores, process count, minutes over the limit and the
+  busiest commands (shortened, anything that looks like a token hidden; never the environment). The flag shows in
+  `relay_poll` / `relay_wait` (with these details), in the "Needs action:" line of `relay_poll`, `relay_wait` and
+  `relay_status`, as a badge in the panel, and as a note in the project's ledger. `relay_ack` resolves it like any
+  other flag.
+- **Processes left behind**: after the job ended, its processes still running are listed as **`LOCAL_ORPHANS`**
+  (pids and commands), so the leader can ask the user to stop them. The item leaves the "Needs action:" line when
+  they are gone or once it is acknowledged.
+- **`action`**: `"flag"` is the only action. Relay never stops a process.
+- **Workers are told**: when a project sets `local_compute`, every Claude worker there gets one more line in its
+  instructions: "Run experiments and heavy computation on servers, not on this machine; Relay flags sustained local
+  compute."
+
+`max_cores` is a number above 0, and `window_sec` is a whole number from 60 to 3600. Any other key or action is a
+config error. `RELAY_LOCAL_COMPUTE=off` in the tray app's environment turns the sampler off.
+
 ## Example: a research repository
 
 ```

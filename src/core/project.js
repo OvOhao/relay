@@ -143,7 +143,7 @@ function configCandidates(cwd) {
   return out.filter((d) => path.join(d, '.relay') !== relayHome);
 }
 
-const empty = () => ({ file: null, root: null, rules: null, protected: [], postChecks: [], healthChecks: [], requireScope: false, isolatedHide: [], watchProbe: null });
+const empty = () => ({ file: null, root: null, rules: null, protected: [], postChecks: [], healthChecks: [], requireScope: false, isolatedHide: [], watchProbe: null, localCompute: null });
 
 // { config } or { error }. config: { file, root, rules: { file, text, truncated, bytes } | { file, missing } | null,
 // protected: [{ pattern, appendOnly }], postChecks: [{ name, cmd, when, each, timeoutSec }], healthChecks: [...],
@@ -232,6 +232,24 @@ function loadConfig(cwd) {
   const wp = require('./probe').cleanProjectProbe(raw.watch_probe);
   if (wp.error) return bad(wp.error);
   config.watchProbe = wp.probe;
+
+  // local_compute: { max_cores, window_sec, action } for the LOCAL_HEAVY_COMPUTE flag (core/localcompute.js). Set, it
+  // also tells every Claude worker here to run experiments on servers. "flag" is the only action: Relay never stops a
+  // process.
+  if (raw.local_compute != null) {
+    const lc = raw.local_compute;
+    if (typeof lc !== 'object' || Array.isArray(lc)) return bad('local_compute must be an object: { "max_cores": 1.0, "window_sec": 180, "action": "flag" }.');
+    const unknown = Object.keys(lc).filter((k) => !['max_cores', 'window_sec', 'action'].includes(k));
+    if (unknown.length) return bad(`local_compute has unknown keys: ${unknown.join(', ')} (it takes max_cores, window_sec and action).`);
+    const { DEFAULTS } = require('./localcompute');
+    const maxCores = lc.max_cores == null ? DEFAULTS.maxCores : Number(lc.max_cores);
+    if (typeof lc.max_cores !== 'undefined' && (typeof lc.max_cores !== 'number' || !(maxCores > 0) || maxCores > 256)) return bad('local_compute.max_cores must be a number of cores above 0 (for example 1.0).');
+    const windowSec = lc.window_sec == null ? DEFAULTS.windowSec : Number(lc.window_sec);
+    if (typeof lc.window_sec !== 'undefined' && (!Number.isInteger(lc.window_sec) || windowSec < 60 || windowSec > 3600)) return bad('local_compute.window_sec must be whole seconds from 60 to 3600.');
+    const action = lc.action == null ? 'flag' : lc.action;
+    if (action !== 'flag') return bad('local_compute.action must be "flag" (Relay flags the job; it never stops processes).');
+    config.localCompute = { maxCores, windowSec, action };
+  }
   return { config };
 }
 

@@ -17,6 +17,8 @@ const T = {
     stop: 'Stop', starting: 'Starting…', continuing_on: (x) => `Continuing on ${x}`, takeover_tag: 'Takeover',
     waiting_until: (x) => `All accounts are recharging · continues ${x} ·`,
     finished: 'Finished', failed: 'Could not finish', stopped: 'Stopped', flagged: (f) => `Flagged: ${f} (resolve with relay_ack once checked)`,
+    local_tag: 'Local compute',
+    local_tip: (l) => `${l.flags.join(', ')}: this job ran heavy computation on this Mac${l.peakCores ? ` (up to ${l.peakCores} cores)` : ''}${l.orphans ? `; ${l.orphans} process${l.orphans === 1 ? '' : 'es'} still running after it ended` : ''}. Experiments belong on servers. Details in relay_poll; resolve with relay_ack.`,
     v_read: (x) => `Reading ${x}`, v_edit: (x) => `Editing ${x}`, v_write: (x) => `Writing ${x}`, v_run: (x) => `Running ${x}`,
     v_search: (x) => `Searching ${x}`, v_find: (x) => `Finding ${x}`, v_list: (x) => `Listing ${x}`, v_fetch: (x) => `Fetching ${x}`,
     v_web: (x) => `Searching the web for ${x}`, v_plan: () => 'Updating the plan', v_agent: (x) => `Delegating ${x}`, v_use: (x) => `Using ${x}`,
@@ -130,6 +132,8 @@ const T = {
     stop: '停止', starting: '正在启动…', continuing_on: (x) => `正在 ${x} 上继续`, takeover_tag: '接管',
     waiting_until: (x) => `所有账号都在恢复额度 · ${x} 自动继续 ·`,
     finished: '已完成', failed: '未能完成', stopped: '已停止', flagged: (f) => `有标记：${f}（核查后用 relay_ack 标为已处理）`,
+    local_tag: '本机计算',
+    local_tip: (l) => `${l.flags.join('、')}：这个任务在本机跑了大量计算${l.peakCores ? `（最高 ${l.peakCores} 个核）` : ''}${l.orphans ? `；结束后还有 ${l.orphans} 个进程在跑` : ''}。实验应放在服务器上。详情见 relay_poll，核查后用 relay_ack 标为已处理。`,
     v_read: (x) => `正在读取 ${x}`, v_edit: (x) => `正在编辑 ${x}`, v_write: (x) => `正在写入 ${x}`, v_run: (x) => `正在运行 ${x}`,
     v_search: (x) => `正在搜索 ${x}`, v_find: (x) => `正在查找 ${x}`, v_list: (x) => `正在列出 ${x}`, v_fetch: (x) => `正在获取 ${x}`,
     v_web: (x) => `正在网上搜索 ${x}`, v_plan: () => '正在更新计划', v_agent: (x) => `正在委派 ${x}`, v_use: (x) => `正在使用 ${x}`,
@@ -586,7 +590,7 @@ function acctJobs(a) {
     work.length > SHOWN_JOBS ? h('li', { class: 'aj more', 'data-key': 'aw-more' }, t('more_jobs', work.length - SHOWN_JOBS)) : null,
     // parked jobs; one whose wake is overdue gets a WAKE OVERDUE badge
     ...parked.map((j) => h('li', { class: `aj parked ${j.overdueMin ? 'overdue' : ''}`.trim(), 'data-key': `ap-${j.id}`, title: j.overdueMin ? t('wake_overdue_tip', j.overdueMin) : t('parked_tip') },
-      icon('clock', 'ic xs'), j.overdueMin ? h('span', { class: 'badge warn' }, t('wake_overdue')) : null,
+      icon('clock', 'ic xs'), j.overdueMin ? h('span', { class: 'badge warn' }, t('wake_overdue')) : null, localTag(j.local),
       h('span', { class: 'aj-s' }, t('parked_wakes', j.wakeAt ? fmtTime(j.wakeAt / 1000) : '?')), h('span', { class: 'aj-t' }, j.title || j.project))),
     // manual progress checks ("Check progress"): running, or their short report (opens the full one)
     ...checks.map((c) => (c.state === 'done'
@@ -686,11 +690,13 @@ function workerLine(account, model) {
   if (!account) return h('div', { class: 'job-who' }, h('span', { class: 'who' }, t('starting')));
   return h('div', { class: 'job-who' }, h('span', { class: 'who selectable', title: labelOf(account) }, labelOf(account)), model ? h('span', { class: 'model', title: model }, `\u00a0· ${model}`) : null); // a flex item drops a plain leading space
 }
+// A job's open LOCAL_HEAVY_COMPUTE / LOCAL_ORPHANS (the tray's sampler): a warning badge.
+const localTag = (l) => (l ? h('span', { class: 'badge warn', title: t('local_tip', l) }, t('local_tag')) : null);
 function runCard(r) {
   const waiting = r.status === 'waiting';
   return h('article', { class: `card job ${waiting ? 'waiting' : ''}`, 'data-key': `r-${r.id}` },
     h('div', { class: 'job-top' }, h('span', { class: 'job-proj', title: r.cwd }, r.project), r.thread ? h('span', { class: 'tag', title: r.thread }, r.thread) : null,
-      r.priority && r.priority !== 'normal' ? h('span', { class: `tag prio-${r.priority}`, title: t('prio')[r.priority] }, t('prio')[r.priority]) : null),
+      r.priority && r.priority !== 'normal' ? h('span', { class: `tag prio-${r.priority}`, title: t('prio')[r.priority] }, t('prio')[r.priority]) : null, localTag(r.local)),
     r.title ? h('div', { class: 'job-title selectable', title: r.title }, r.title) : null,
     workerLine(r.account || r.ranOn, r.model || acctOf(r.account || r.ranOn)?.model || ''),
     waiting && r.waitingUntil ? h('div', { class: 'job-meta' }, t('waiting_until', fmtTime(r.waitingUntil)), ' ', h('b', { class: 'num', 'data-cd': r.waitingUntil }, fmtCountdown(r.waitingUntil))) : null,

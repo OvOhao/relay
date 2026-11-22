@@ -25,6 +25,7 @@ const { PERMISSION_MODES } = require('./core/engine');
 const { getBackend } = require('./core/backends');
 const jobs = require('./core/jobs');
 const health = require('./core/health');
+const localcompute = require('./core/localcompute');
 
 const UI_DIR = path.join(__dirname, '..', 'ui');
 const MIME = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.svg': 'image/svg+xml', '.png': 'image/png' };
@@ -80,6 +81,20 @@ function createServer({ shell = {}, takeovers = new Takeovers() } = {}) {
   const every = (ms, fn) => { const t = setInterval(fn, ms); t.unref?.(); timers.add(t); return t; };
   const later = (ms, fn) => { const t = setTimeout(() => { timers.delete(t); if (!closed) fn(); }, ms); t.unref?.(); timers.add(t); return t; };
 
+  // LOCAL_HEAVY_COMPUTE / LOCAL_ORPHANS still open on a job (core/localcompute.js), for the panel's badges.
+  const localOpen = (j) => {
+    if (!j) return null;
+    const open = jobs.needsAction(j).filter((f) => f === localcompute.FLAG || f === localcompute.ORPHANS);
+    return open.length ? { flags: open, peakCores: (j.localCompute && j.localCompute.peakCores) || null, orphans: ((j.localCompute && j.localCompute.orphans) || []).length } : null;
+  };
+  const lightById = () => { try { return new Map(jobs.listLight().map((j) => [j.id, j])); } catch { return new Map(); } };
+  // Worker runs (run files) with their job's open local-compute flags.
+  const runsView = () => {
+    const runs = memory.listRuns();
+    if (!runs.some((r) => r.jobId)) return runs;
+    const byId = lightById();
+    return runs.map((r) => { const l = r.jobId ? localOpen(byId.get(r.jobId)) : null; return l ? { ...r, local: l } : r; });
+  };
   // Parked background jobs (RELAY_PARK): no worker is held, but each card lists the ones that last ran on it.
   // A parked job whose wake is overdue (core/jobs.js isOverdue) is marked, for the card's WAKE OVERDUE badge.
   const parkedJobs = () => {
@@ -87,6 +102,7 @@ function createServer({ shell = {}, takeovers = new Takeovers() } = {}) {
       return jobs.listLight().filter((j) => j.state === 'parked').map((j) => ({
         id: j.id, account: j.account || null, title: j.title || j.project || '', project: j.project || '', wakeAt: j.wakeAt || null, wakes: j.wakes || 0,
         overdueMin: jobs.isOverdue(j) ? Math.round(jobs.overdueMs(j) / 60000) : 0,
+        local: localOpen(j),
       }));
     } catch { return []; }
   };
@@ -110,11 +126,13 @@ function createServer({ shell = {}, takeovers = new Takeovers() } = {}) {
   const recentRuns = () => {
     let light = null;
     return memory.recentRuns().map((r) => {
-    if (!r.flags || !r.jobId) return r;
+    if (!r.jobId) return r;
     let job = null;
     try { light = light || new Map(jobs.listLight().map((j) => [j.id, j])); job = light.get(r.jobId) || null; } catch { /* keep the entry's flags */ }
     if (!job) return r;
-    const open = r.flags.filter((f) => !jobs.ackOf(job, f));
+    // the job's local-compute flags are raised by the tray after the run's ledger entry: shown on the same row
+    const local = (localOpen(job) || { flags: [] }).flags;
+    const open = [...new Set([...(r.flags || []).filter((f) => !jobs.ackOf(job, f)), ...local])];
     return { ...r, flags: open.length ? open : undefined };
     });
   };
@@ -261,7 +279,7 @@ function createServer({ shell = {}, takeovers = new Takeovers() } = {}) {
       connect: connect.status(),
       ...leaderView(),
       cli: { loggedIn: cli.loggedIn, email: cli.email, checked: cli.checkedAt > 0 },
-      runs: memory.listRuns(),
+      runs: runsView(),
       recent: recentRuns(),
       settings: store.loadSettings(),
       login,
@@ -486,7 +504,7 @@ function createServer({ shell = {}, takeovers = new Takeovers() } = {}) {
       for (const k of ['thread', 'title', 'agent', 'model', 'effort', 'priority', 'account']) if (args[k] === '' || args[k] == null) delete args[k];
       const r = await jobs.start(args, { via: 'panel' });
       if (!r.job) throw new Error(r.text);
-      broadcast('runs', () => ({ runs: memory.listRuns(), recent: recentRuns(), accounts: publicAccounts() }));
+      broadcast('runs', () => ({ runs: runsView(), recent: recentRuns(), accounts: publicAccounts() }));
       return { ok: true, id: r.job.id, text: r.text };
     },
     // Recent project folders (ledgers and job records), newest first.
@@ -774,12 +792,14 @@ function createServer({ shell = {}, takeovers = new Takeovers() } = {}) {
       // about a new job, a status or worker change, a park or an ack at once; a job's newest output line alone at
       // most every 6 s.
       let runsSig = '';
+      let localStamp = 0;
+      let orphansKey = '';
       let linesSig = '';
       let linesAt = 0;
       every(2000, () => {
         if (removed) return;
         const runs = memory.listRuns();
-        const sig = JSON.stringify([runs.map((r) => [r.id, r.status, r.account]), parkedJobs().map((j) => [j.id, j.account, j.wakeAt]), jobs.ackStamp()]);
+        const sig = JSON.stringify([runs.map((r) => [r.id, r.status, r.account]), parkedJobs().map((j) => [j.id, j.account, j.wakeAt]), jobs.ackStamp(), localStamp]);
         const lines = JSON.stringify(runs.map((r) => [r.id, r.lastLine]));
         const now = Date.now();
         if (sig !== runsSig) shell.onRuns?.(runs); // the menu-bar count includes jobs handed to workers, not only takeovers
@@ -787,8 +807,22 @@ function createServer({ shell = {}, takeovers = new Takeovers() } = {}) {
         runsSig = sig;
         linesSig = lines;
         linesAt = now;
-        broadcast('runs', () => ({ runs, recent: recentRuns(), accounts: publicAccounts() }));
+        broadcast('runs', () => ({ runs: runsView(), recent: recentRuns(), accounts: publicAccounts() }));
       });
+
+      // LOCAL_HEAVY_COMPUTE: one shared sampler for every job (core/localcompute.js), here in the tray app so it runs
+      // while the panel is hidden. RELAY_LOCAL_COMPUTE=off turns it off (macOS and Linux only: it reads `ps`).
+      if (process.platform !== 'win32' && process.env.RELAY_LOCAL_COMPUTE !== 'off') {
+        const sampler = localcompute.createSampler();
+        every(localcompute.INTERVAL_MS, () => {
+          if (removed) return;
+          sampler.sample().then((r) => {
+            // a flag raised or processes left behind changed: the panel shows it at its next runs event
+            if (r && r.jobs && Object.values(r.jobs).some((x) => x.raised)) localStamp++;
+            if (r && r.jobs) { const key = JSON.stringify(Object.entries(r.jobs).map(([id, x]) => [id, x.orphans])); if (key !== orphansKey) { orphansKey = key; localStamp++; } }
+          }).catch(() => {});
+        });
+      }
 
       // Quitting: every timer stops, open event streams end and the port closes, so nothing keeps the app alive.
       const close = () => {

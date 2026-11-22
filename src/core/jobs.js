@@ -113,7 +113,7 @@ function list() {
 
 // The fields the tray app uses; the heavy ones (report, checks, commands, history, violations, the request) are left out.
 const LIGHT_KEYS = ['id', 'state', 'account', 'title', 'project', 'cwd', 'createdAt', 'finishedAt', 'parkedAt', 'wakeAt', 'wakes', 'pid',
-  'manualChecks', 'acks', 'flags', 'flagAt', 'code', 'concurrentProtected', 'noProgress', 'noRunIds'];
+  'manualChecks', 'acks', 'flags', 'flagAt', 'code', 'concurrentProtected', 'noProgress', 'noRunIds', 'localCompute'];
 const lightOf = (rec) => { const o = {}; for (const k of LIGHT_KEYS) if (rec[k] !== undefined) o[k] = rec[k]; return o; };
 const LIGHT_RESCAN_MS = 60 * 1000; // stat every file at least this often, whatever the folder's mtime says
 const lightCache = { dir: '', dirMtime: -1, at: 0, files: new Map() };
@@ -302,7 +302,8 @@ function reportView(v) {
 }
 
 // What in a job needs the leader's action: its flags (CHECKS_FAILED, CHECKS_INCOMPLETE, ISOLATION BREACH, PROTECTED
-// PATH CHANGED, WRITE_PATHS_VIOLATED, OUTPUT_NOT_SAVED, too_many_wakes), a Codex guard_violation, changes by
+// PATH CHANGED, WRITE_PATHS_VIOLATED, OUTPUT_NOT_SAVED, too_many_wakes, LOCAL_HEAVY_COMPUTE), a Codex guard_violation,
+// processes left running after the job ended (LOCAL_ORPHANS), changes by
 // others in protected paths during the job ("K in protected paths", K > 0), and a parked job's "6 wakes without
 // progress". flagItems: all of them; needsAction: those
 // not acknowledged with relay_ack (an ack older than the segment that last raised the item does not count).
@@ -315,6 +316,9 @@ function flagItems(v) {
   if (!FINISHED.has(v.state) && Number(v.noProgress) >= require('./probe').NO_PROGRESS_FLAG) out.push(require('./probe').NO_PROGRESS_ITEM);
   // a park that asked for the project's probe but named no run ids: nothing is watched
   if (v.state === 'parked' && v.noRunIds) out.push(require('./probe').NO_IDS_ITEM);
+  // processes the job left running on this computer after it ended (core/localcompute.js; LOCAL_HEAVY_COMPUTE itself
+  // is one of its flags)
+  if (require('./localcompute').orphansOpen(v)) out.push(require('./localcompute').ORPHANS);
   return out;
 }
 // The acknowledgement that resolves `item` in job `v` (the newest one), or null.
@@ -367,6 +371,7 @@ function describe(v, { withReport = true } = {}) {
   const lines = [`## Job ${v.id} · ${v.state.toUpperCase()}${flags}${v.title ? ` · "${v.title}"` : ''}`, bits];
   for (const { item, ack } of states) if (ack) lines.push(`${item}: resolved: ${clipText(ack.resolution, 500)} (relay_ack by ${ack.by || '?'}, ${park.localTime(ack.at)})`);
   if (v.healthWarning) lines.push(v.healthWarning);
+  lines.push(...require('./localcompute').describeLines(v));
   // The worker's structured summary, compact, before anything else (the full report follows unchanged).
   if ((FINISHED.has(v.state) || v.state === 'parked') && (v.relaySummary || v.summaryNote)) lines.push(require('./project').summaryLine(v.relaySummary, v.summaryNote));
   const mc = lastManual(v);

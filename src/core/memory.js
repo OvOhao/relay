@@ -84,7 +84,7 @@ function recentRuns(limit = 6) {
     for (const line of text.split('\n').filter(Boolean)) {
       let e;
       try { e = JSON.parse(line); } catch { continue; }
-      if (e.kind === 'ack') continue; // a flag resolved with relay_ack: not a run
+      if (e.kind === 'ack' || e.kind === 'note') continue; // a flag resolved with relay_ack, a note Relay added: not a run
       runs.push({
         project: e.project || d.replace(/-[0-9a-f]{10}$/, ''), thread: e.thread || '', title: e.title || '',
         account: e.account || '', ok: e.ok !== false, at: Number(e.at) || 0,
@@ -124,6 +124,9 @@ function ledgerText(cwd, { sinceMs = 0, excludeThread = '', maxChars = 6000 } = 
       `### ${stamp(e.at)} · flags resolved by the leader (relay_ack) · ${e.account || '?'}`,
       `Task: ${e.title}`,
       e.summary ? `Result: ${e.summary}` : '',
+    ] : e.kind === 'note' ? [
+      `### ${stamp(e.at)} · Relay note · ${e.title}${Array.isArray(e.flags) && e.flags.length ? ` · ${e.flags.join(' · ')}` : ''}`,
+      e.summary || '',
     ] : [
       `### ${stamp(e.at)} · thread "${e.thread || '(one-off)'}" · ${e.account || 'worker'}${e.ok === false ? ' · NOT FINISHED' : ''}${e.isolated ? ' · isolated' : ''}${Array.isArray(e.flags) && e.flags.length ? ` · ${e.flags.join(' · ')}` : ''}`,
       `Task: ${e.title}`,
