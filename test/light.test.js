@@ -70,8 +70,13 @@ test('listParked reads 4 KB of each record and parses only the parked ones; a st
   assert.deepEqual(jobs.listParked().map((j) => j.id).sort(), ['park-a', 'park-b']);
   assert.equal(parses(), 3, 'park-b once to learn its state, then both parked records in full');
   assert.deepEqual(jobs.listParked().map((j) => j.id).sort(), ['park-a', 'park-b']);
-  assert.equal(parses(), 2, 'warm: only the parked records');
-  assert.equal(typeof jobs.listParked().find((j) => j.id === 'park-a').report, 'string', 'parked records come back in full');
+  assert.equal(parses(), 0, 'warm: nothing changed, nothing parsed');
+  jobs.write(record('park-a', 'parked', { wakeAt: 1 }));
+  assert.equal(jobs.listParked().find((j) => j.id === 'park-a').wakeAt, 1);
+  assert.equal(parses(), 1, 'only the parked record that changed');
+  jobs.write(record('park-a', 'done', { finishedAt: Date.now() }));
+  assert.deepEqual(jobs.listParked().map((j) => j.id), ['park-b'], 'a record that leaves parked is dropped');
+  assert.equal(jobs.listParked().find((j) => j.id === 'park-b').big.length, 9000, 'parked records come back in full');
 });
 
 test('listRecent: unfinished jobs and jobs finished in the last day, in full; older finished ones are not parsed', () => {

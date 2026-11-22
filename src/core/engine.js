@@ -35,6 +35,13 @@ const BUSY = Symbol('every ready worker is busy');
 // lower-priority or later job never takes the slot a waiting higher or earlier job is entitled to, whichever process
 // happens to try first. A ticket whose process died or that was not refreshed for TICKET_STALE_MS is ignored and removed.
 const ticketsDir = () => path.join(store.home(), 'pickq');
+// The pick lock is tried for PICK_LOCK_TRY_MS at a time (a synchronous wait: short, so the job's process stays
+// responsive); a run that does not get it is not failed but waits a moment and tries again, for as long as it takes.
+const PICK_LOCK_TRY_MS = () => Number(process.env.RELAY_PICK_LOCK_TRY_MS || 5000);
+const PICK_RETRY_MS = () => Number(process.env.RELAY_PICK_RETRY_MS || 250);
+const LOCK_NOTE_MS = 60 * 1000; // a run that keeps finding the pick lock busy says so at most once a minute
+const LOCK_SLOW_MS = 2000; // a pick that waited or held the lock this long is kept in the run's pickLock record
+const LOCK_SLOW_KEEP = 10;
 const TICKET_STALE_MS = 30000;
 const rankOf = (p) => (Object.prototype.hasOwnProperty.call(store.PRIORITY_RANK, p) ? store.PRIORITY_RANK[p] : store.PRIORITY_RANK.normal);
 // Does ticket a come before ticket b? Higher priority first; at the same priority a parked job's wake (a check whose
@@ -229,14 +236,15 @@ class Engine extends EventEmitter {
   // at the same moment, so choosing and reserving (lastUsed + this run's account in its run file, via onReserve) happen
   // under one cross-process lock: the next window to choose already sees this reservation. The caps are worked out
   // again at every pick from the latest usage reading.
-  _pick(preferred) {
+  // What does not need the lock is read before it: the usage readings and the parked jobs per account (job records,
+  // the costly part with hundreds of them) only order the accounts. The registry, the live runs and the tickets,
+  // which other picks change under the lock, are read under it, with the choice and the reservation.
+  _pick(preferred, { parked = parkedLoad(), cache = usageCache(), stats = null, timeoutMs } = {}) {
     return withFileLock(path.join(store.home(), 'pick'), () => {
       activeHere.delete(this); // a failover: the account this run leaves must not count against the others
       const now = store.nowSec();
       const accounts = store.load().filter((x) => this._accepts(x));
       const load = activeRuns();
-      const parked = parkedLoad();
-      const cache = usageCache();
       const max = this.maxPerAccount;
       const ready = accounts.filter((x) => store.isReady(x, now));
       const openIn = (list, l) => (max == null ? list : openAccounts(list, { load: l, cache, now, max }).open);
@@ -284,13 +292,58 @@ class Engine extends EventEmitter {
         if (!a && open.length) a = pickOrder(open, { load: seen, parked, cache, now })[0].x;
       }
       if (!a) return null;
+      store.markUsed(a.name); // first: if the registry's lock times out, the run retries with its ticket (its place) kept
       this._dropTicket();
-      store.markUsed(a.name);
       this.account = a.name;
       activeHere.set(this, a.name);
       if (this.onReserve) { try { this.onReserve(a); } catch { /* reporting must not stop the run */ } }
       return a;
-    });
+    }, { ...(timeoutMs ? { timeoutMs } : {}), stats });
+  }
+
+  // A pick that never fails because other jobs hold the pick lock: on ELOCKTIMEOUT (this lock, or the registry's
+  // under it) the run keeps its ticket fresh (its place in the queue), says at most once a minute that it is still
+  // waiting, and tries again after a short jittered pause. Any other error is the caller's.
+  async _pickPatient(preferred) {
+    for (;;) {
+      const stats = {};
+      try {
+        const a = this._pick(preferred, { stats, timeoutMs: PICK_LOCK_TRY_MS() });
+        this._noteLock(stats, false);
+        return a;
+      } catch (e) {
+        if (e.code !== 'ELOCKTIMEOUT') throw e;
+        this._noteLock(stats, true);
+        this._beatTicket();
+        if (!this.lockBusySince) this.lockBusySince = Date.now();
+        if (Date.now() - (this.lockNotedAt || 0) >= LOCK_NOTE_MS) {
+          this.lockNotedAt = Date.now();
+          this.emit('lockwait', { since: this.lockBusySince, waitedMs: Date.now() - this.lockBusySince });
+        }
+        await sleep(PICK_RETRY_MS() * (1 + 2 * Math.random()), this.abort.signal);
+        if (this.stopped) return BUSY;
+      }
+    }
+  }
+  // Slow picks only (waited or held the lock LOCK_SLOW_MS or more, or timed out), for later forensics: counts, the
+  // longest wait and hold, and the last LOCK_SLOW_KEEP of them. Nothing is kept for the usual quick pick.
+  _noteLock(stats, timedOut) {
+    if (!timedOut) this.lockBusySince = 0;
+    const waitMs = Number(stats.waitMs) || 0;
+    const holdMs = Number(stats.holdMs) || 0;
+    if (!timedOut && waitMs < LOCK_SLOW_MS && holdMs < LOCK_SLOW_MS) return;
+    const r = this.pickLock || (this.pickLock = { slow: 0, timeouts: 0, maxWaitMs: 0, maxHoldMs: 0, last: [] });
+    r.slow++;
+    if (timedOut) r.timeouts++;
+    r.maxWaitMs = Math.max(r.maxWaitMs, waitMs);
+    r.maxHoldMs = Math.max(r.maxHoldMs, holdMs);
+    r.last.push({ at: Date.now(), waitMs, holdMs, ...(timedOut ? { timeout: true } : {}) });
+    if (r.last.length > LOCK_SLOW_KEEP) r.last.splice(0, r.last.length - LOCK_SLOW_KEEP);
+  }
+  // Keep this run's ticket fresh without the pick lock (the ticket file is this run's own).
+  _beatTicket() {
+    if (!this.ticket) return;
+    try { fs.writeFileSync(path.join(ticketsDir(), `${this.ticket.token}.json`), JSON.stringify({ ...this.ticket, accepts: this.accepts || null, pinned: this.pinnedWait || null, beat: Date.now() })); } catch { /* the next pick writes it */ }
   }
 
   // Gives back the account _pick reserved for this engine without running anything (a pick that is not followed by a run).
@@ -306,10 +359,8 @@ class Engine extends EventEmitter {
   // No slot for this run now: take or refresh its ticket, note its position, answer BUSY.
   _wait(ahead) {
     if (!this.ticket) this.ticket = { pid: process.pid, token: newToken(), priority: this.priority, wake: !!this.wakeAffinity, provider: this.provider, at: Date.now() };
-    try {
-      fs.mkdirSync(ticketsDir(), { recursive: true });
-      fs.writeFileSync(path.join(ticketsDir(), `${this.ticket.token}.json`), JSON.stringify({ ...this.ticket, accepts: this.accepts || null, pinned: this.pinnedWait || null, beat: Date.now() }));
-    } catch { /* without a ticket it still waits, only without its place */ }
+    try { fs.mkdirSync(ticketsDir(), { recursive: true }); } catch { /* without a ticket it still waits, only without its place */ }
+    this._beatTicket();
     this.queuePos = (ahead || this._ahead()) + 1;
     return BUSY;
   }
@@ -417,7 +468,8 @@ class Engine extends EventEmitter {
     let preferred = this.account;
     let busySince = 0;
     for (let attempt = 0; attempt < 200 && !this.stopped; attempt++) {
-      const acct = this._pick(preferred);
+      const acct = await this._pickPatient(preferred);
+      if (acct === BUSY && this.stopped) break;
       if (acct === BUSY) { // every ready worker already has its jobs: wait for one to come free
         if (!busySince) busySince = Date.now();
         if (Date.now() - busySince > this.busyWaitSec * 1000) throw Object.assign(new Error('Every worker is busy with other jobs.'), { code: 'workers_busy' });

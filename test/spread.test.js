@@ -9,15 +9,22 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const { spawn } = require('child_process');
+const { killRunners } = require('./helpers/runners');
 
 const FAKE = path.join(__dirname, 'fake-claude.js');
 const SRC = path.join(__dirname, '..', 'src');
 const H = 3600;
 
 let lastRelease = null; // a failed assertion must not leave this process's reservations to the next test
+// A status text views the parked jobs, which revives them: real job runners. Stopped with each sandbox and at the end.
+const homes = [];
+const stopRunners = () => { for (const h of homes) killRunners(h); };
+test.after(stopRunners);
 function sandbox(names = ['a', 'b', 'c'], plan = {}) {
   if (lastRelease) lastRelease();
+  stopRunners();
   const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'relay-spread-test-')));
+  homes.push(path.join(root, 'home'));
   Object.assign(process.env, {
     RELAY_HOME: path.join(root, 'home'), RELAY_HUB: path.join(root, 'hub'), FAKE_STATE: path.join(root, 'state'),
     FAKE_PLAN: JSON.stringify(plan), RELAY_CLAUDE_CMD: JSON.stringify([process.execPath, FAKE]), RELAY_TICK: '0.05', RELAY_SLACK: '0',

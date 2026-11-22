@@ -628,6 +628,13 @@ async function runWorker({
     // Recorded while the account is chosen (under the cross-process pick lock), so other windows choosing at the
     // same moment already count this run against that account.
     engine.onReserve = (a) => { run.account = a.name; if (!firstReserveAt) firstReserveAt = Date.now(); tick(); };
+    // Many jobs choosing a worker at once on a busy computer: the queue's lock is busy. The job keeps its place and
+    // waits; the engine says so at most once a minute.
+    engine.on('lockwait', (w) => {
+      run.lastLine = `Waiting for a free worker: the worker queue is busy (other jobs are choosing a worker), still in line${engine.queuePos ? ` (#${engine.queuePos})` : ''} for ${Math.max(1, Math.round(w.waitedMs / 60000))} min.`;
+      tick();
+      onProgress(run.lastLine);
+    });
     engine.on('state', (st) => {
       run.account = st.status === 'waiting' && st.waitingFor === 'worker' ? null : st.account;
       run.status = st.status === 'waiting' ? 'waiting' : 'running';
@@ -929,6 +936,8 @@ async function runWorker({
     ...(isolatedJob ? { isolated: true } : {}), ...(hide.length ? { hidePaths: hide } : {}), ...(writeOnly.length ? { writePaths: writeOnly } : {}),
     ...(out ? { outputFile: out.rel } : {}),
   };
+  // Slow picks of the worker queue's lock (waited or held 2 s or more), kept in the job record only (not the ledger).
+  const lockMeta = engine && engine.pickLock ? { pickLock: engine.pickLock } : {};
   // A scheduled check: when it was due, when the runner woke it and when a worker took it (every ledger entry of it).
   const wakeInfo = wake && wake.wokeAt ? {
     n: wake.n || 1, wakeAt: wake.dueAt || null, wokeAt: wake.wokeAt, lateMs: wake.lateMs != null ? wake.lateMs : null, ...(wake.manual ? { manual: true } : {}),
@@ -945,23 +954,23 @@ async function runWorker({
   if (cancelled) {
     keepSession('cancelled');
     ledger({ thread, account: who, title: ledgerTitle, summary: `CANCELLED${unfinishedFlags}: stopped from the dispatcher window before it finished.`, files: [...files], ok: false, ...(unfinished.flags.length ? { flags: unfinished.flags } : {}) });
-    return { ok: false, code: 'cancelled', accountName: engine.account || null, files: [...files], meta: { ...rulesMeta, ...unfinished.meta }, text: `Cancelled.${resumeHint}${files.size ? `\nFiles touched before it stopped: ${[...files].join(', ')}` : ''}${unfinishedText}` };
+    return { ok: false, code: 'cancelled', accountName: engine.account || null, files: [...files], meta: { ...rulesMeta, ...lockMeta, ...unfinished.meta }, text: `Cancelled.${resumeHint}${files.size ? `\nFiles touched before it stopped: ${[...files].join(', ')}` : ''}${unfinishedText}` };
   }
   if (engine.status === 'error') {
     const err = engine.lastError;
     if (err && err.code === 'workers_busy') {
       keepSession('every worker was busy');
-      return { ok: false, code: 'busy', meta: { ...rulesMeta, ...unfinished.meta }, text: `BUSY: every worker is still busy with other jobs after waiting ${Math.round(waitSec / 60)} min. Retry later, or do the work yourself.${resumeHint}${unfinishedText}` };
+      return { ok: false, code: 'busy', meta: { ...rulesMeta, ...lockMeta, ...unfinished.meta }, text: `BUSY: every worker is still busy with other jobs after waiting ${Math.round(waitSec / 60)} min. Retry later, or do the work yourself.${resumeHint}${unfinishedText}` };
     }
     if (err && err.code === 'workers_limited') {
       keepSession('every worker account reached its limit');
       ledger({ thread, account: who, title: ledgerTitle, summary: `NOT FINISHED${unfinishedFlags}: every worker account reached its limit (the first is back at ${when(err.until)}).`, files: [...files], ok: false, ...(unfinished.flags.length ? { flags: unfinished.flags } : {}) });
-      return { ok: false, code: 'workers_limited', until: err.until, meta: { ...rulesMeta, ...unfinished.meta }, text: `NO_WORKER_AVAILABLE: every worker account has reached its limit; the first one is back at ${when(err.until)}. Tell the user, then either do the work yourself or retry later.${resumeHint}${unfinishedText}` };
+      return { ok: false, code: 'workers_limited', until: err.until, meta: { ...rulesMeta, ...lockMeta, ...unfinished.meta }, text: `NO_WORKER_AVAILABLE: every worker account has reached its limit; the first one is back at ${when(err.until)}. Tell the user, then either do the work yourself or retry later.${resumeHint}${unfinishedText}` };
     }
     keepSession(clip(err?.message || 'unknown error', 120));
     const guardNote = guard && guard.changes.length ? ` The job folder also changed during this read-only job: ${guard.changes.slice(0, 10).join('; ')}.` : '';
     ledger({ thread, account: who, title: ledgerTitle, summary: `FAILED${err?.code ? ` (${err.code})` : ''}${unfinishedFlags}: ${clip(err?.message || 'unknown error', 300)}${guardNote}`, files: [...files], ok: false, ...(unfinished.flags.length ? { flags: unfinished.flags } : {}) });
-    return { ok: false, code: ['codex_sandbox_unsafe', 'guard_violation'].includes(err?.code) ? err.code : 'failed', accountName: engine.account || null, files: [...files], meta: { ...rulesMeta, ...unfinished.meta }, text: `Worker failed: ${err?.message || 'unknown error'}${guardNote}${files.size ? `\nFiles touched before failing: ${[...files].join(', ')}` : ''}${unfinishedText}` };
+    return { ok: false, code: ['codex_sandbox_unsafe', 'guard_violation'].includes(err?.code) ? err.code : 'failed', accountName: engine.account || null, files: [...files], meta: { ...rulesMeta, ...lockMeta, ...unfinished.meta }, text: `Worker failed: ${err?.message || 'unknown error'}${guardNote}${files.size ? `\nFiles touched before failing: ${[...files].join(', ')}` : ''}${unfinishedText}` };
   }
 
   // The read-only guard. A Codex file-change event is always the job's own and fails it. A folder change fails it too,
@@ -1047,7 +1056,7 @@ async function runWorker({
     ledger({ thread, account: who, title: ledgerTitle, summary: `FAILED (${flags.join(', ')}): ${clip(why, 800)}`, files: [...files], ok: false, flags, ...(failedSummary ? { relaySummary: failedSummary } : {}), ...concurrentMeta });
     return {
       ok: false, code: judged.protectedHits.length ? 'protected_changed' : 'write_violation', account: who, accountName: engine.account || null, files: [...files], sessionId: engine.sessionId,
-      meta: { ...rulesMeta, flags, relaySummary: failedSummary, summaryNote: failedNote, ...concurrentMeta, ...violationsMeta([...judged.protectedHits, ...judged.outside]) },
+      meta: { ...rulesMeta, ...lockMeta, flags, relaySummary: failedSummary, summaryNote: failedNote, ...concurrentMeta, ...violationsMeta([...judged.protectedHits, ...judged.outside]) },
       text: [
         `[relay] worker ${who} FAILED · ${flags.join(' · ')}: ${why}.`,
         area && shared.length
@@ -1129,7 +1138,7 @@ async function runWorker({
     ...(carriedLog.length ? { carried: carriedLog.map((c) => ({ account: c.account, bytes: c.bytes, at: c.at })) } : {}),
   });
   const meta = {
-    ...rulesMeta, flags, relaySummary, summaryNote, presets: usedPresets.map((p) => p.id), ...chain, priority: prio, ...concurrentMeta,
+    ...rulesMeta, ...lockMeta, flags, relaySummary, summaryNote, presets: usedPresets.map((p) => p.id), ...chain, priority: prio, ...concurrentMeta,
     ...(hc.warning ? { healthWarning: hc.warning } : {}),
     ...(carriedLog.length ? { carried: carriedLog } : {}), ...(wakeInfo ? { wakeTiming: wakeInfo } : {}),
     ...(out ? { outputSaved, ...(relayReport ? { relayReport } : {}), ...(outputError ? { outputError } : {}) } : {}),

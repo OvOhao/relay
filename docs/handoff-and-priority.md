@@ -171,6 +171,14 @@ Priority only matters when jobs wait for a free worker (Settings › Jobs per wo
 - A ticket is removed when its job gets a worker, stops or fails; one whose process died or that was not refreshed for
   30 s is ignored and removed.
 - While waiting, the job's progress line says its place: `Waiting for a free worker … #2 in line (priority normal).`
+- **A busy pick lock never fails a waiting job.** With many jobs waiting on a busy computer, the lock may be taken
+  when a job tries. A job tries for 5 s at a time (`RELAY_PICK_LOCK_TRY_MS`), so its process stays responsive. If the
+  lock is still busy, the job refreshes its ticket without the lock (it keeps its place) and tries again after a short
+  random pause. Its progress line says so at most once a minute. Only another error in a pick fails the job.
+- Only the re-check and the reservation happen under the lock: the registry, the live runs and the tickets. The usage
+  readings and the parked jobs per account (from the job records) are read before it.
+- A pick that waited for the lock or held it for 2 s or more is kept in the job record as `pickLock`: counts, the
+  longest wait and hold, and the last ten such picks. Quick picks leave nothing.
 - A parked job keeps its priority when it wakes (it is in the job's request).
 
 The ticket counts only free slots of the job's own provider; a job pinned to one account (or a Codex wake bound to its

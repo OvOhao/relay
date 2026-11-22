@@ -165,13 +165,19 @@ function peekState(file) {
 }
 
 // The state of every record (id, state, file mtime), from 4 KB of each file: a fresh process (every tool call) does
-// not parse hundreds of records to find the few it needs. The tray app also keeps the result per file between calls.
-const stateCache = { dir: '', files: new Map() };
-function scanStates() {
+// not parse hundreds of records to find the few it needs. A long-lived process (a job runner waiting for a worker,
+// the tray app) keeps the result: while the folder's mtime is unchanged (every record write is a rename, which
+// changes it) the scan is one stat, at least once a minute every file is checked again, and a parked record is
+// parsed once per change of its file.
+const stateCache = { dir: '', dirMtime: -1, at: 0, files: new Map(), list: [] };
+function scanStates({ now = Date.now() } = {}) {
   const d = dir();
-  if (stateCache.dir !== d) Object.assign(stateCache, { dir: d, files: new Map() });
+  if (stateCache.dir !== d) Object.assign(stateCache, { dir: d, dirMtime: -1, at: 0, files: new Map(), list: [] });
+  let dirMtime;
+  try { dirMtime = fs.statSync(d).mtimeMs; } catch { stateCache.files.clear(); stateCache.list = []; return []; }
+  if (dirMtime === stateCache.dirMtime && now - stateCache.at < LIGHT_RESCAN_MS) return stateCache.list;
   let names = [];
-  try { names = fs.readdirSync(d).filter((n) => n.endsWith('.json')); } catch { stateCache.files.clear(); return []; }
+  try { names = fs.readdirSync(d).filter((n) => n.endsWith('.json')); } catch { names = []; }
   const out = [];
   const seen = new Set();
   for (const n of names) {
@@ -186,17 +192,27 @@ function scanStates() {
       let state = peekState(f);
       if (state === null) { const rec = read(id); state = rec ? String(rec.state || '') : null; }
       if (state === null) continue;
-      had = { id, mtimeMs: st.mtimeMs, size: st.size, state };
+      had = { id, mtimeMs: st.mtimeMs, size: st.size, state, rec: null };
       stateCache.files.set(id, had);
     }
     out.push(had);
   }
   for (const id of stateCache.files.keys()) if (!seen.has(id)) stateCache.files.delete(id);
+  Object.assign(stateCache, { dirMtime, at: now, list: out });
   return out;
 }
 const readAll = (entries, keep) => entries.map((e) => read(e.id)).filter((r) => r && keep(r));
-// The parked job records, in full.
-const listParked = () => readAll(scanStates().filter((e) => e.state === 'parked'), (r) => r.state === 'parked');
+// The parked job records, in full (shallow copies; write changes through update()). Parsed again only when the
+// record's file changed.
+function listParked() {
+  const out = [];
+  for (const e of scanStates()) {
+    if (e.state !== 'parked') continue;
+    if (!e.rec) e.rec = read(e.id);
+    if (e.rec && e.rec.state === 'parked') out.push({ ...e.rec });
+  }
+  return out;
+}
 // In full: every job not finished, and the finished ones whose record changed in the last `finishedWithinMs` (a job's
 // record is written when it finishes, so this holds every job that finished in that time).
 const listRecent = ({ finishedWithinMs = 86400e3, now = Date.now() } = {}) => readAll(

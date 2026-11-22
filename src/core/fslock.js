@@ -60,8 +60,12 @@ function breakStale(lf, seen, staleMs) {
   }
 }
 
-function withFileLock(lockPath, fn, { timeoutMs = 10000, staleMs = 15000 } = {}) {
+// stats (optional object): filled with waitMs (until the lock was taken, or until the timeout) and holdMs (fn's run
+// time), for callers that record slow locks.
+function withFileLock(lockPath, fn, { timeoutMs = 10000, staleMs = 15000, stats = null } = {}) {
   const lf = `${lockPath}.lock`;
+  const t0 = Date.now();
+  if (stats) Object.assign(stats, { waitMs: 0, holdMs: 0 });
   if (held.has(lf)) {
     held.set(lf, held.get(lf) + 1);
     try { return fn(); } finally { held.set(lf, held.get(lf) - 1); }
@@ -80,15 +84,22 @@ function withFileLock(lockPath, fn, { timeoutMs = 10000, staleMs = 15000 } = {})
         const cur = readLockFile(lf);
         if (isStale(cur, staleMs)) { breakStale(lf, cur, staleMs); continue; }
       }
-      if (Date.now() > deadline) throw Object.assign(new Error(`Timed out waiting for ${lf}`), { code: 'ELOCKTIMEOUT' });
-      sleepSync(delay + Math.random() * delay);
+      if (Date.now() > deadline) {
+        if (stats) stats.waitMs = Date.now() - t0;
+        throw Object.assign(new Error(`Timed out waiting for ${lf}`), { code: 'ELOCKTIMEOUT' });
+      }
+      // jittered around the delay (up to 25 ms): waiters that started together do not retry in step
+      sleepSync(delay * (0.5 + Math.random()));
       delay = Math.min(delay * 2, 25);
     }
   }
+  const t1 = Date.now();
+  if (stats) stats.waitMs = t1 - t0;
   held.set(lf, 1);
   try {
     return fn();
   } finally {
+    if (stats) stats.holdMs = Date.now() - t1;
     held.delete(lf);
     // only remove it while it is still ours: if it was judged stale and taken over, it belongs to someone else now
     try {
