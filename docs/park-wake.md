@@ -61,6 +61,19 @@ that watch runs find nothing new. A watch probe replaces the guess with the even
   only used when there are run ids;
 - else none: the timer alone wakes the job, as before.
 
+**Projects with a probe.** When the project has a `watch_probe`, the worker prompt and every wake prompt say plainly
+how to park while watching runs: `RELAY_PARK: <minutes> | <check> | runs: <run ids> | watch: project`, with the run
+ids the project uses, and no custom ssh / qstat / grep command. If a worker writes its own command anyway and its
+first 2 readings hold no run states (only its exit code could wake the job), the runner switches to the project's
+probe for the park's run ids (from `runs:`, the relay-summary `run_ids`, or the project's `run_id_pattern` applied to
+the report). The record keeps `probeSwitch: { at, from, to, why }`, the park note and `probeLog` say so (`switched to
+the project probe`), and the next wake prompt tells the worker. If no run id can be found, the custom command stays
+and the job gets the Needs action item below.
+
+**No run ids.** A park with `watch: project` whose project probe needs `{run_ids}` and finds none anywhere is not
+probed with an empty list: it parks on the timer, its park note says why, and it shows the Needs action item
+`parked without run ids — probe cannot watch` (`relay_ack` resolves it; it leaves when the job parks with ids).
+
 **What may run.** A probe only reads. A command is refused (and the job parks on the timer, saying why in its
 `parkNote`) when it holds output redirection (`>`, `>>`; `2>&1` and `>/dev/null` are fine), a command that changes
 files (`rm`, `mv`, `cp`, `touch`, `tee`, `sed -i`, ...), a git command that changes the repository, a scheduler
@@ -81,6 +94,9 @@ least 30 s). No model is called. Each run is compared with the previous one:
 | a run's state field (JSON `state` / `status` / `phase`, or the project's `state_fields`) | `run r1 started (queued → running)`, `run r1 ended (running → done)` |
 | an end field appears (`ended_at`, `finished_at`, `exit_code`, ...) | `run x ended (weird → ended)` |
 | a run appears or is no longer listed | `run 123.srv no longer listed (was Q)` |
+| PBS `qstat` / `qstat -x` / `qstat -a` tables (a `Job id` header; the last one-letter column) | `run 4242.srv started (queued → running)` (Q/H/W/T/S queued, R/E/B running, F/X ended) |
+| PBS `qstat -f` / `qstat -x -f` blocks (`Job Id:`, `job_state`, `Exit_status`) | `run 4242.srv ended (running → done)` (F with Exit_status 0 = done, else failed) |
+| `exit_code` file listings (`grep -H . runs/*/exit_code` → `runs/r7/exit_code:0`) | `run r7 appeared (done)` (0 = done, else failed) |
 | text output with run ids: the state word on each run's line (`queued`, `running`, `done`, ... and the scheduler codes `Q`, `R`, `PD`, `CD`, `F`) | `run 123.srv started (Q → R)` |
 | text output without run ids: how often each state word occurs | `"done" count 1 → 2` |
 
@@ -89,6 +105,11 @@ job every time. On a change the runner sets `wakeAt` to now with `wakeWhy` and `
 lock, only while it still owns the parked record) and hands the job over at once, so it wakes within one interval of
 the change (plus up to one 30 s step). The wake prompt says why it woke and carries the probe's latest output (up to
 1.5 KB), so the worker often needs no extra call to see the state.
+
+The wake prompt carries the latest reading as a per-run state table (`- r1: running`, `- r2: done (ended)`) with the
+raw output's tail. A check that runs in "default" mode (a read-only job, or a lock-free wake check) may also run the
+project's probe for the job's run ids itself, exactly as Relay runs it (an allowed `Bash(<command>)` rule, named in
+the prompt), next to the project's `health_checks`.
 
 **Records.** `probe` in the job record holds the command, its source, the interval, status (`active` / `failed`),
 `count`, `failures`, the latest result (`last`: time, exit code, states, counts, output tail) and `queuedSince`.

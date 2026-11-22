@@ -108,7 +108,7 @@ function gitPathAbs(cwd, prefix, rel) {
 const ISOLATED_NOTE = 'This is an ISOLATED job (an independent review or audit): Relay gives you no project ledger and no results or conclusions of other workers, and you must not look for them (not in Relay\'s files either). Form your own judgment from the material itself.';
 // handoff: { note, n } when this is the first prompt of a new session that continues a thread whose context was full.
 // claudeDefault: a Claude job in Claude Code's "default" permission mode (read-only jobs): told what that mode refuses.
-function buildPrompt({ task, context, ledger, resumed, scopes = null, isolated = false, readOnly = false, hidePaths = null, writePaths = null, protectedPaths = null, outputFile = '', handoff = null, claudeDefault = false }) {
+function buildPrompt({ task, context, ledger, resumed, scopes = null, isolated = false, readOnly = false, hidePaths = null, writePaths = null, protectedPaths = null, outputFile = '', handoff = null, claudeDefault = false, watchProject = false }) {
   const limit = readOnly
     ? `This job is READ-ONLY: do not create, change or delete any file in the project, neither with edit tools (they are disabled) nor with shell commands (no redirects, no python or other scripts that write)${outputFile ? '; Relay writes the report file itself' : ''}. ${claudeDefault
       ? 'It runs in Claude Code\'s "default" permission mode, where nobody can approve a request: reading files outside the current folder, writing anywhere (also /tmp), and shell commands that are neither read-only nor in the allowed list (Relay\'s Settings, the project\'s health_checks) are refused. Keep commands simple (one command per call; `cmd; echo $?` counts as two), and when a call you need is refused, say exactly which in your report instead of trying variants.'
@@ -135,6 +135,7 @@ function buildPrompt({ task, context, ledger, resumed, scopes = null, isolated =
       '\nFinish with a short report: what you did, files changed, how you verified, open issues.',
       `\n${project.SUMMARY_INSTRUCTIONS}`,
       `\n${park.INSTRUCTIONS}`,
+      watchProject ? park.PROJECT_WATCH : '',
     ].filter((x) => x !== '').join('\n');
   }
   return [
@@ -165,6 +166,7 @@ function buildPrompt({ task, context, ledger, resumed, scopes = null, isolated =
     '- Finish with a short report the dispatcher will read: what you did, files changed, how you verified, open issues or follow-ups.',
     project.SUMMARY_INSTRUCTIONS,
     park.INSTRUCTIONS,
+    ...(watchProject ? [park.PROJECT_WATCH] : []),
   ].join('\n');
 }
 
@@ -576,8 +578,12 @@ async function runWorker({
       context: String(context || ''), scopes: run.scopes,
       isolated: isolatedJob, readOnly: !!readOnly, claudeDefault: !!readOnly && !codex, hidePaths: hide, writePaths: writeOnly, outputFile: out ? out.rel : '',
       protectedPaths: readOnly ? null : config.protected.map((p) => `${p.pattern}${p.appendOnly ? ' (new files may be added)' : ''}`),
+      watchProject: !!config.watchProbe, // the project has a watch_probe: workers park with `watch: project`
     };
-    const wakeOpts = wake ? { manual: !!wake.manual, why: wake.why || '', probeOut: wake.probeOut || '', lockFree } : null;
+    // the commands a check in "default" mode (read-only or lock-free) may run to see live state: the project's probe
+    // for this job's run ids, exactly as Relay runs it (the health_checks are allowed as well)
+    const wakeCmds = wake && Array.isArray(wake.allowCmds) ? wake.allowCmds.filter((c) => typeof c === 'string' && c.trim()) : [];
+    const wakeOpts = wake ? { manual: !!wake.manual, why: wake.why || '', probeOut: wake.probeOut || '', lockFree, watchProject: !!config.watchProbe, probeSwitch: wake.probeSwitch || null, allowCmds: (readOnly && !codex) || lockFree ? wakeCmds : [] } : null;
     const prompt = wake ? park.wakePrompt(wake.n || 1, wakeOpts) : buildPrompt({
       ...promptBase, task: String(task), resumed: !!existing?.sessionId,
       // an isolated job gets no ledger at all: not even what other threads did meanwhile
@@ -687,6 +693,7 @@ async function runWorker({
       // on every account alike: the project's health_checks are commands its jobs are declared to need, so they are
       // allowed exactly as written (relay_health checks each account can run them).
       if (readOnly || writeOnly.length) for (const c of config.healthChecks || []) if (c && c.cmd) allowedTools.push(`Bash(${String(c.cmd).trim()})`);
+      if (readOnly) for (const c of wakeCmds) allowedTools.push(`Bash(${c.trim()})`);
       if (!readOnly) for (const p of config.protected) if (!p.appendOnly) deniedTools.push(...project.pathRules('Edit', config.root, p.pattern), ...project.pathRules('Write', config.root, p.pattern));
     }
     // read-only: Codex needs 'plan' (its read-only profile); Claude runs in 'default' with every edit tool denied.
@@ -694,7 +701,7 @@ async function runWorker({
     const systemText = [...usedPresets.map((p) => p.text), project.rulesPrompt(config)].filter(Boolean).join('\n\n---\n\n');
     // The lock-free check's read-only phase: Claude Code's "default" mode with every edit tool denied (as a read-only
     // job: the project's health_checks stay allowed); write access only once the folder lock is held.
-    const roTools = { permissionMode: 'default', allowedTools: [...allowedTools, ...(config.healthChecks || []).filter((c) => c && c.cmd).map((c) => `Bash(${String(c.cmd).trim()})`)], deniedTools: [...new Set([...deniedTools, ...EDIT_TOOLS])] };
+    const roTools = { permissionMode: 'default', allowedTools: [...new Set([...allowedTools, ...(config.healthChecks || []).filter((c) => c && c.cmd).map((c) => `Bash(${String(c.cmd).trim()})`), ...wakeCmds.map((c) => `Bash(${c.trim()})`)])], deniedTools: [...new Set([...deniedTools, ...EDIT_TOOLS])] };
     const sendWork = (p) => { runItems = []; const perms = roPhase ? roTools : { permissionMode, allowedTools, deniedTools }; return engine.send({ prompt: p, cwd, ...perms, appendSystemPrompt: systemText, hidePaths: hiddenAbs, isolated: isolatedJob, hidden: true }); };
     // Hands the thread to a new session: asks the old one for a handoff note (or builds one from what Relay kept),
     // saves it under Relay's home, and clears the session so the next send starts a new one.

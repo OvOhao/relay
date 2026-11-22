@@ -28,19 +28,28 @@ const INSTRUCTIONS = [
   '  Never park while work you could still do is pending, and never park without having verified the launched work is running.',
 ].join('\n');
 
+// Added to the worker prompt (new jobs and wakes) in a project with a watch_probe (.relay/project.json).
+const PROJECT_WATCH = '  This project has its own status probe. When you park to watch runs, end with: RELAY_PARK: <minutes> | <what to check> | runs: <run ids> | watch: project. Give the run ids the project uses (as in its run records), not scheduler job ids. Do not write your own ssh / qstat / grep watch command: Relay runs the project\'s probe for those run ids and reads its per-run states.';
+
 // manual: the user asked for a progress check now (the panel's "Check progress", or relay_wake), before the
 // scheduled time; the report then starts with one "Progress:" line Relay shows in a notification.
 // why: what woke it ("run r1 ended (running → done)", "fallback timer"); probeOut: the watch probe's latest output;
 // lockFree: the check starts without the folder lock and with read-only permissions (RELAY_NEED_WRITE asks for both).
-const wakePrompt = (n, { manual = false, why = '', probeOut = '', lockFree = false } = {}) => [
+// watchProject: the project has a watch_probe; probeSwitch: Relay replaced the worker's own watch command with it;
+// allowCmds: commands the check may run although it is read-only (the project's probe for its run ids).
+const wakePrompt = (n, { manual = false, why = '', probeOut = '', lockFree = false, watchProject = false, probeSwitch = null, allowCmds = [] } = {}) => [
   manual
     ? `Progress check requested by the user now (wake ${n} of the job), before the scheduled time. Check the status of what you launched.\nStart your reply with one line "Progress: <one or two sentences: where it stands, what is done, what is left>": Relay shows that line in a notification.`
     : `Scheduled check (wake ${n} of the job). Check the status of what you launched.`,
   ...(why && !manual ? [`Woken because: ${why}.`] : []),
-  ...(probeOut ? ['The watch probe\'s latest output (Relay ran it without you):', '```', probeOut, '```'] : []),
+  ...(probeSwitch ? [`Relay replaced your watch command (\`${probeSwitch.from}\`) with the project's probe (\`${probeSwitch.to}\`): ${probeSwitch.why}. When you park again, use \`| runs: <run ids> | watch: project\`.`] : []),
+  ...(probeOut ? [probeOut] : []),
+  ...(allowCmds.length ? [`To see live state you may run exactly: ${allowCmds.map((c) => `\`${c}\``).join(', ')} (and the project's health_checks); other commands may be refused in this read-only check.`] : []),
   'If it has finished: collect and verify the results and write the final report (ending with the relay-summary block, as before).',
   'If it will finish within about 15 minutes: stay and monitor until it finishes.',
-  'Otherwise: report progress and park again with a new RELAY_PARK estimate (keep the runs: and watch: segments while you still watch runs).',
+  watchProject
+    ? 'Otherwise: report progress and park again with a new RELAY_PARK estimate, ending with `| runs: <run ids> | watch: project` while you still watch runs (no custom ssh / qstat watch command: the project has its own probe).'
+    : 'Otherwise: report progress and park again with a new RELAY_PARK estimate (keep the runs: and watch: segments while you still watch runs).',
   ...(lockFree ? [`This check starts read-only and without the folder lock, so it does not wait for other jobs: file edits are refused for now. If you need to change files (collect results, write the report files), end your reply with the single line ${NEED_WRITE} and nothing after it: Relay then waits for the folder and resumes you with write access.`] : []),
   `(Park line format, as the very last line: RELAY_PARK: <minutes> | <what to check on wake> | runs: <run ids> | watch: <read-only status command>; minutes ${MIN_MINUTES} to ${MAX_MINUTES}; runs and watch are optional.)`,
 ].join('\n');
@@ -90,4 +99,4 @@ function stripParkLine(report) {
 
 const localTime = (ms) => new Date(ms).toLocaleString([], { weekday: 'short', month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
 
-module.exports = { NEED_WRITE, WRITE_GRANTED, needsWrite, parseParkLine, stripParkLine, wakePrompt, INSTRUCTIONS, MIN_MINUTES, MAX_MINUTES, RETRY_MINUTES, maxWakes, minuteMs, localTime };
+module.exports = { PROJECT_WATCH, NEED_WRITE, WRITE_GRANTED, needsWrite, parseParkLine, stripParkLine, wakePrompt, INSTRUCTIONS, MIN_MINUTES, MAX_MINUTES, RETRY_MINUTES, maxWakes, minuteMs, localTime };

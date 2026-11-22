@@ -37,6 +37,11 @@ const BACKOFF_FROM = 2; // consecutive wakes without progress before the fallbac
 const BACKOFF_STEP = 1.5;
 const NO_PROGRESS_FLAG = 6;
 const NO_PROGRESS_ITEM = `${NO_PROGRESS_FLAG} wakes without progress`;
+const NO_IDS_ITEM = 'parked without run ids — probe cannot watch';
+// The output readers' version: a reading kept by other readers is never compared with a new one (a promotion that
+// reads more states from the same output must not look like a change); the first reading after it is a new baseline.
+const PARSER = 2;
+const SWITCH_AFTER = 2; // readings of a worker's own command without run states before the project's probe takes over
 const QUEUE_KEEP_MS = 7 * 86400e3;
 const QUEUE_MIN_SAMPLES = 3;
 
@@ -101,7 +106,13 @@ function cleanProjectProbe(raw) {
   if (fields === 'bad') return { error: 'watch_probe.state_fields must be a list of field names (strings).' };
   const wp = p.write_paths == null ? [] : Array.isArray(p.write_paths) && p.write_paths.every((w) => typeof w === 'string' && w.trim() && !path.isAbsolute(w) && !w.split(/[\\/]/).includes('..')) ? p.write_paths.map((w) => w.trim()) : 'bad';
   if (wp === 'bad') return { error: 'watch_probe.write_paths must be a list of paths relative to the project root (no "..").' };
-  return { probe: { cmd: p.cmd.trim(), intervalSec: iv.v, timeoutSec: to.v, fallbackFactor: ff.v, stateFields: fields, writePaths: wp, intervalSet: p.interval_sec != null } };
+  let pat = null;
+  if (p.run_id_pattern != null && p.run_id_pattern !== '') {
+    if (typeof p.run_id_pattern !== 'string') return { error: 'watch_probe.run_id_pattern must be a regular expression (a string).' };
+    try { new RegExp(p.run_id_pattern); } catch (e) { return { error: `watch_probe.run_id_pattern is not a valid regular expression: ${e.message}` }; }
+    pat = p.run_id_pattern;
+  }
+  return { probe: { runIdPattern: pat, cmd: p.cmd.trim(), intervalSec: iv.v, timeoutSec: to.v, fallbackFactor: ff.v, stateFields: fields, writePaths: wp, intervalSet: p.interval_sec != null } };
 }
 // The probe a park uses, or { off, why } (no probe: the timer alone). park: parseParkLine's park; config: the
 // project's config (core/project.js, with watchProbe); summaryRunIds: the worker's relay-summary run_ids.
@@ -187,7 +198,7 @@ function run(spec, { cwd, root = cwd, signal = null } = {}) {
 // (PBS/Slurm: Q, R, PD, CD...) only as a whole field value or a whole word on a run id's line, in capitals.
 const KIND = {};
 for (const w of ['queued', 'queue', 'pending', 'waiting', 'held', 'hold', 'submitted', 'scheduled', 'starting', 'requeued', 'deferred']) KIND[w] = 'queued';
-for (const w of ['running', 'started', 'active', 'in_progress', 'in-progress', 'executing', 'live', 'training']) KIND[w] = 'running';
+for (const w of ['running', 'started', 'active', 'in_progress', 'in-progress', 'executing', 'exiting', 'live', 'training']) KIND[w] = 'running';
 for (const w of ['done', 'finished', 'complete', 'completed', 'succeeded', 'success', 'failed', 'failure', 'error', 'errored', 'cancelled', 'canceled', 'killed', 'exited', 'timeout', 'timed_out', 'ended', 'stopped', 'aborted', 'crashed', 'oom', 'preempted', 'lost']) KIND[w] = 'ended';
 const CODES = { Q: 'queued', PD: 'queued', H: 'queued', W: 'queued', R: 'running', CG: 'running', CD: 'ended', F: 'ended', CA: 'ended', TO: 'ended', NF: 'ended', OOM: 'ended' };
 const kindOf = (v, { codes = true } = {}) => {
@@ -243,11 +254,60 @@ function fromText(text, runIds) {
   for (const [w, n] of Object.entries(count)) states[`#${w}`] = String(n);
   return { states, ends: {} };
 }
+// ---- scheduler output a custom watch command may print (read without the project's help) ----
+// PBS job state letters: Q/H/W/T/S waiting, R/E/B running (E = exiting), F/X finished (Exit_status 0 = done).
+const PBS = { Q: 'queued', H: 'held', W: 'waiting', T: 'queued', S: 'held', R: 'running', E: 'exiting', B: 'running' };
+const pbsState = (code, exit) => (code === 'F' || code === 'X' ? (exit == null ? 'finished' : exit === 0 ? 'done' : 'failed') : PBS[code] || null);
+// `qstat -f` / `qstat -x -f`: "Job Id: <id>" blocks with job_state (and Exit_status once finished).
+function fromQstatFull(text) {
+  const states = {};
+  for (const b of String(text).split(/^\s*Job Id:\s*/m).slice(1)) {
+    const id = b.split('\n')[0].trim();
+    const st = /^\s*job_state\s*=\s*([A-Z])\b/m.exec(b);
+    if (!id || !st) continue;
+    const ex = /^\s*Exit_status\s*=\s*(-?\d+)/m.exec(b);
+    const v = pbsState(st[1], ex ? Number(ex[1]) : null);
+    if (v) states[id] = v;
+  }
+  return states;
+}
+// `qstat`, `qstat -x`, `qstat -a`: a table under a "Job id" header; the state is the last one-letter column.
+function fromQstatTable(text) {
+  const states = {};
+  const lines = String(text).split('\n');
+  const head = lines.findIndex((l) => /^\s*Job\s+id\b/i.test(l));
+  if (head < 0) return states;
+  for (const l of lines.slice(head + 1)) {
+    if (!l.trim() || /^[-\s]+$/.test(l) || /^\s*Job\s+id\b/i.test(l)) continue;
+    const t = l.trim().split(/\s+/);
+    if (t.length < 3) continue;
+    const code = [...t.slice(1)].reverse().find((x) => /^[QHWTSREBFX]$/.test(x));
+    const v = code ? pbsState(code, null) : null;
+    if (v) states[t[0]] = v;
+  }
+  return states;
+}
+// `grep -H . <run>/exit_code ...` (or `head` of such files): "<path>/<run>/exit_code:<n>": that run ended, 0 = done.
+function fromExitCodes(text) {
+  const states = {};
+  for (const l of String(text).split('\n')) {
+    const m = /^(.*?)\/?exit_code(?:\.txt)?\s*:\s*(-?\d+)\s*$/.exec(l.trim());
+    if (!m) continue;
+    const run = m[1].split('/').filter(Boolean).pop() || m[1] || 'exit_code';
+    states[run] = Number(m[2]) === 0 ? 'done' : 'failed';
+  }
+  return states;
+}
+
 // A probe result as a signature: { exit, states: { key: value }, ends: { key: bool }, counts, hash, outHash }.
 function signature(res, { runIds = [], stateFields = null } = {}) {
   const text = String(res.out || '').trim();
   let parsed = null;
   if (/^[[{]/.test(text)) { try { parsed = fromJson(JSON.parse(text), stateFields); } catch { parsed = null; } }
+  if (!parsed) {
+    const sched = { ...fromQstatTable(text), ...fromQstatFull(text), ...fromExitCodes(text) };
+    if (Object.keys(sched).length) parsed = { states: { ...(runIds.length ? fromText(text, runIds).states : {}), ...sched }, ends: {} };
+  }
   if (!parsed) parsed = fromText(text, runIds);
   const counts = { queued: 0, running: 0, ended: 0, other: 0 };
   for (const [k, v] of Object.entries(parsed.states)) {
@@ -350,7 +410,45 @@ function madeProgress(cur, out) {
   return ((out && out.files) || []).length > 0;
 }
 
+// Did a reading find any run states (a probe that never does can only wake on its exit code)?
+const hasRunStates = (sig) => !!sig && ((sig.counts.queued || 0) + (sig.counts.running || 0) + (sig.counts.ended || 0)) > 0;
+// Run ids a project's pattern finds in a worker's report (watch_probe.run_id_pattern), at most 50.
+function idsFromText(text, pattern) {
+  if (!pattern) return [];
+  let re;
+  try { re = new RegExp(pattern, 'g'); } catch { return []; }
+  return cleanIds([...String(text || '').matchAll(re)].map((m) => m[1] || m[0]));
+}
+// The project probe for a park whose own watch command reads no run states: { probe } or { off, why }.
+function projectFallback({ config, runIds = [], report = '', summaryRunIds = [] }) {
+  const pp = config && config.watchProbe;
+  if (!pp) return { off: true, why: 'the project has no watch_probe' };
+  const ids = cleanIds([...runIds, ...summaryRunIds, ...idsFromText(report, pp.runIdPattern)]);
+  return resolve({ park: { watch: 'project', runs: ids }, config, summaryRunIds: [] });
+}
+
+// The latest probe reading as a per-run state table for the wake prompt (and the raw output's tail below it).
+function stateTable(last, { rows = 30, rawChars = 600 } = {}) {
+  if (!last) return '';
+  const st = (last.sig && last.sig.states) || {};
+  const ends = (last.sig && last.sig.ends) || {};
+  const keys = Object.keys(st).filter((k) => k !== '$');
+  const when = new Date(last.at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+  const out = [`Run states read by the watch probe at ${when} (exit ${last.exit}):`];
+  if (!keys.length) out.push('(no run states in its output)');
+  for (const k of keys.slice(0, rows)) {
+    const kind = ends[k] ? 'ended' : kindOf(st[k]) || '?';
+    out.push(k.startsWith('#') ? `- "${k.slice(1)}" appears ${st[k]}×` : `- ${k}: ${st[k]}${kind !== st[k] ? ` (${kind})` : ''}`);
+  }
+  if (keys.length > rows) out.push(`- … ${keys.length - rows} more`);
+  const raw = String(last.out || '').trim();
+  if (raw) out.push('', 'Raw output (tail):', '```', raw.slice(-rawChars), '```');
+  return out.join('\n');
+}
+
 module.exports = {
+  stateTable, NO_IDS_ITEM, SWITCH_AFTER, PARSER,
+  hasRunStates, idsFromText, projectFallback, fromQstatFull, fromQstatTable, fromExitCodes,
   refusal, cleanProjectProbe, resolve, run, signature, compare, profile, planMinutes, madeProgress,
   recordQueueWaits, queueStats, queueLine, kindOf, secMs,
   DEFAULT_INTERVAL_SEC, WORKER_INTERVAL_SEC, MIN_INTERVAL_SEC, FAIL_LIMIT, LOG_KEEP, FALLBACK_FACTOR, CACHE_WINDOW_MIN, CACHE_CAP_MIN,

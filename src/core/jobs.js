@@ -185,6 +185,8 @@ function flagItems(v) {
   if (Number(v.concurrentProtected) > 0) out.push(`${v.concurrentProtected} in protected paths`);
   // a parked job whose last wakes found nothing new (core/probe.js): it keeps sleeping, with a longer timer
   if (!FINISHED.has(v.state) && Number(v.noProgress) >= require('./probe').NO_PROGRESS_FLAG) out.push(require('./probe').NO_PROGRESS_ITEM);
+  // a park that asked for the project's probe but named no run ids: nothing is watched
+  if (v.state === 'parked' && v.noRunIds) out.push(require('./probe').NO_IDS_ITEM);
   return out;
 }
 // The acknowledgement that resolves `item` in job `v` (the newest one), or null.
@@ -274,6 +276,7 @@ function watchLines(v) {
     if (tail) out.push(`Probe output (exit ${last.exit}), last line: ${clipText(tail, 200)}`);
     if (p.lastFailure && p.failures) out.push(`Last probe failure: ${clipText(p.lastFailure, 200)}`);
   }
+  if (v.probeSwitch) out.push(`Watch command replaced: ${v.probeSwitch.why}; now watching with the project's probe \`${clipText(v.probeSwitch.to, 200)}\`.`);
   if (Number(v.noProgress) > 0) out.push(`Wakes in a row without progress: ${v.noProgress}${Number(v.noProgress) >= require('./probe').BACKOFF_FROM ? ' (the timer grows 1.5× per wake from the 2nd)' : ''}.`);
   try {
     const qs = require('./probe').queueStats(v.cwd);
@@ -408,8 +411,12 @@ function planPark(cur, merged, out, now = Date.now()) {
   let config = null;
   let configNote = '';
   try { const pc = require('./project').loadConfig(merged.cwd || cur.cwd); if (pc.error) configNote = pc.error; else config = pc.config; } catch (e) { configNote = e.message; }
-  const ids = merged.relaySummary && Array.isArray(merged.relaySummary.run_ids) ? merged.relaySummary.run_ids : [];
+  // run ids: the park line's runs:, the relay-summary run_ids, and what the project's run_id_pattern finds in the report
+  const pattern = config && config.watchProbe ? config.watchProbe.runIdPattern : null;
+  const ids = [...(merged.relaySummary && Array.isArray(merged.relaySummary.run_ids) ? merged.relaySummary.run_ids : []), ...probeMod.idsFromText(out.text, pattern)];
   const r = probeMod.resolve({ park: out.park, config, summaryRunIds: ids, cwd: merged.cwd });
+  // watch: project without any run id: nothing to probe; said in the note and as a Needs action item
+  const noRunIds = !!(r.off && /needs run ids/.test(r.why || '') && out.park.watch && /^(project|default)$/i.test(String(out.park.watch).trim()));
   const spec = r.probe || null;
   const plan = probeMod.planMinutes({ declared: out.park.minutes, probe: spec, noProgress });
   const timer = probeMod.planMinutes({ declared: out.park.minutes, probe: null, noProgress }); // if the probe gives up
@@ -425,7 +432,7 @@ function planPark(cur, merged, out, now = Date.now()) {
   if (configNote && (out.park.watch || out.park.runs)) notes.push(`project config not usable: ${configNote.slice(0, 200)}`);
   if (noProgress >= probeMod.NO_PROGRESS_FLAG) notes.push(`${noProgress} wakes in a row without progress: needs action`);
   const note = `woken by ${park.localTime(wakeAt)} (${plan.minutes} min; the worker asked for ${out.park.minutes})${notes.length ? `: ${notes.join('; ')}` : ''}.`;
-  return { wakeAt, minutes: plan.minutes, probe, noProgress, note, raised: noProgress >= probeMod.NO_PROGRESS_FLAG && (Number(cur.noProgress) || 0) < probeMod.NO_PROGRESS_FLAG };
+  return { wakeAt, minutes: plan.minutes, probe, noProgress, note, noRunIds, raised: noProgress >= probeMod.NO_PROGRESS_FLAG && (Number(cur.noProgress) || 0) < probeMod.NO_PROGRESS_FLAG };
 }
 
 // The job record after a segment that ended with a valid RELAY_PARK line.
@@ -440,8 +447,8 @@ function parkedRecord(cur, out) {
     sessionId: out.sessionId || cur.sessionId || null, account: out.accountName || cur.account || null, model: out.model || cur.model || null,
     provider: out.provider || cur.provider, report, code: 'parked', lastLine: '',
     files: [...new Set([...(cur.files || []), ...(out.files || [])])],
-    probe: plan.probe, wakeWhy: null, wakeTrigger: null, noProgress: plan.noProgress, parkNote: plan.note,
-    ...(plan.raised ? { flagAt: { ...(merged.flagAt || {}), [item]: now } } : {}),
+    probe: plan.probe, wakeWhy: null, wakeTrigger: null, noProgress: plan.noProgress, parkNote: plan.note, noRunIds: plan.noRunIds, probeSwitch: null,
+    ...(plan.raised || plan.noRunIds ? { flagAt: { ...(merged.flagAt || {}), ...(plan.raised ? { [item]: now } : {}), ...(plan.noRunIds ? { [require('./probe').NO_IDS_ITEM]: now } : {}) } } : {}),
     history: [...(cur.history || []), { at: now, state: 'parked', wake: cur.wakes || 0, account: out.accountName || null, wakeAt: plan.wakeAt, minutes: plan.minutes, asked: out.park.minutes, ...(plan.probe ? { probe: plan.probe.cmd } : {}), noProgress: plan.noProgress, report }],
   };
 }

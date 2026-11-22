@@ -79,9 +79,11 @@ test('probe output as states: JSON runs queued -> running -> done, text with run
   assert.deepEqual(compare(e1, e2).ended, ['x']);
   // scheduler text: the run id's line, whole-word codes (PBS "Q" / "R")
   const t1 = signature({ exit: 0, out: 'Job id  Name  S\n123.srv  train  Q\n124.srv  eval  R\n' }, { runIds: ['123.srv', '124.srv'] });
-  assert.deepEqual(t1.states, { '123.srv': 'Q', '124.srv': 'R' });
+  assert.deepEqual(t1.states, { '123.srv': 'queued', '124.srv': 'running' }, 'a "Job id" table is read as a qstat table');
   const t2 = signature({ exit: 0, out: '124.srv  eval  R\n' }, { runIds: ['123.srv', '124.srv'] });
   assert.match(compare(t1, t2).why, /run 123\.srv no longer listed/);
+  const t3 = signature({ exit: 0, out: 'r9 state: R (running since 10:00)\n' }, { runIds: ['r9'] });
+  assert.deepEqual(t3.states, { r9: 'R' }, 'without a table: the state word on the run id\'s line');
   // exit code only (a file-existence probe)
   assert.match(compare(signature({ exit: 1, out: '' }), signature({ exit: 0, out: '' })).why, /probe exit code 1 → 0/);
   // project state_fields
@@ -217,5 +219,75 @@ test('parkedRecord: the plan is applied (cache cap, x3 with a probe), the probe 
   assert.equal(jobs.parkedRecord({ ...after5, lastWake: { wake: 6, manual: true } }, out(120)).noProgress, 5);
   // a probe that watched the whole park and saw nothing: no progress even if the timer woke it
   assert.equal(jobs.parkedRecord({ ...after5, noProgress: 0, probe: { status: 'active', last: { at: 1 } } }, { ...out(120), files: ['x'] }).noProgress, 1);
+  delete process.env.RELAY_PARK_MINUTE_MS;
+});
+
+test('custom watch commands that print PBS qstat tables, qstat -f blocks or exit_code files are read as run states', () => {
+  const { signature, compare, fromQstatTable, fromQstatFull, fromExitCodes, hasRunStates } = probe();
+  const table = (a, b) => `Job id            Name             User              Time Use S Queue\n----------------  ---------------- ----------------  -------- - -----\n1234.srv          train            u1                00:01:02 ${a} gpu\n1235.srv          eval             u1                0        ${b} gpu\n`;
+  assert.deepEqual(fromQstatTable(table('R', 'Q')), { '1234.srv': 'running', '1235.srv': 'queued' });
+  assert.deepEqual(fromQstatTable(table('E', 'H')), { '1234.srv': 'exiting', '1235.srv': 'held' });
+  const q = signature({ exit: 0, out: table('Q', 'W') });
+  assert.equal(q.counts.queued, 2);
+  assert.ok(hasRunStates(q));
+  const r = signature({ exit: 0, out: table('R', 'W') });
+  assert.match(compare(q, r).why, /run 1234\.srv started \(queued → running\)/);
+  // qstat -x -f: F with Exit_status 0 = done, anything else failed
+  const full = (s1, e1) => `Job Id: 1234.srv\n    Job_Name = train\n    job_state = ${s1}\n${e1 == null ? '' : `    Exit_status = ${e1}\n`}\nJob Id: 1235.srv\n    job_state = F\n    Exit_status = 271\n`;
+  assert.deepEqual(fromQstatFull(full('F', 0)), { '1234.srv': 'done', '1235.srv': 'failed' });
+  const c = compare(signature({ exit: 0, out: full('R') }), signature({ exit: 0, out: full('F', 0) }));
+  assert.deepEqual(c.ended, ['1234.srv']);
+  assert.match(c.why, /run 1234\.srv ended \(running → done\)/);
+  // grep -H . <run>/exit_code: a run whose file appears has ended
+  assert.deepEqual(fromExitCodes('/data/scratch/x/runs/r7/exit_code:0\nruns/r8/exit_code:1\nnot a match'), { r7: 'done', r8: 'failed' });
+  const e = compare(signature({ exit: 0, out: 'runs/r7/exit_code:0\n' }), signature({ exit: 0, out: 'runs/r7/exit_code:0\nruns/r8/exit_code:0\n' }));
+  assert.match(e.why, /run r8 appeared \(done\)/);
+  assert.ok(!hasRunStates(signature({ exit: 0, out: 'hello world' })), 'plain text without run words: no run states');
+});
+
+test('run ids for the project probe: run_id_pattern in the report, projectFallback, the per-run state table for the wake prompt', () => {
+  const { project } = home();
+  const cfgFile = path.join(project, '.relay', 'project.json');
+  fs.writeFileSync(cfgFile, JSON.stringify({ watch_probe: { cmd: 'bin/runs peek {run_ids} --probe', interval_sec: 300, run_id_pattern: '\\b(alpha-r\\d+)\\b' } }));
+  const cfg = require(`${SRC}/core/project`).loadConfig(project).config;
+  assert.equal(cfg.watchProbe.runIdPattern, '\\b(alpha-r\\d+)\\b');
+  const { idsFromText, projectFallback, stateTable, signature } = probe();
+  assert.deepEqual(idsFromText('launched alpha-r12 and alpha-r13 (alpha-r12 again)', cfg.watchProbe.runIdPattern), ['alpha-r12', 'alpha-r13']);
+  assert.equal(projectFallback({ config: cfg, runIds: [], report: 'runs alpha-r5 queued' }).probe.cmd, "bin/runs peek 'alpha-r5' --probe");
+  assert.ok(projectFallback({ config: cfg, report: 'nothing' }).off);
+  fs.writeFileSync(cfgFile, JSON.stringify({ watch_probe: { cmd: 'x', run_id_pattern: '(' } }));
+  assert.match(require(`${SRC}/core/project`).loadConfig(project).error, /run_id_pattern is not a valid regular expression/);
+  const sig = signature({ exit: 0, out: JSON.stringify([{ id: 'r1', state: 'running' }, { id: 'r2', state: 'done' }]) });
+  const t = stateTable({ at: Date.now(), exit: 0, sig, out: 'raw tail here' });
+  assert.match(t, /^Run states read by the watch probe at .* \(exit 0\):\n- r1: running\n- r2: done \(ended\)/);
+  assert.match(t, /Raw output \(tail\):\n```\nraw tail here\n```/);
+});
+
+test('prompts in a project with a watch_probe: park with watch: project; a replaced command and the allowed probe are named', () => {
+  const p = park();
+  const { buildPrompt } = require(`${SRC}/core/workers`);
+  assert.match(buildPrompt({ task: 't', watchProject: true }), /runs: <run ids> \| watch: project\. .*Do not write your own ssh \/ qstat \/ grep watch command/);
+  assert.match(buildPrompt({ task: 't', resumed: true, watchProject: true }), /watch: project/);
+  assert.doesNotMatch(buildPrompt({ task: 't' }), /This project has its own status probe/);
+  const wp = p.wakePrompt(2, { watchProject: true, probeSwitch: { from: "ssh h 'qstat -x 1'", to: "bin/runs peek 'r1' --probe", why: '2 readings of the worker\'s watch command found no run states' }, allowCmds: ["bin/runs peek 'r1' --probe"] });
+  assert.match(wp, /Relay replaced your watch command \(`ssh h 'qstat -x 1'`\) with the project's probe \(`bin\/runs peek 'r1' --probe`\): 2 readings/);
+  assert.match(wp, /you may run exactly: `bin\/runs peek 'r1' --probe`/);
+  assert.match(wp, /ending with `\| runs: <run ids> \| watch: project`/);
+});
+
+test('watch: project without any run id: no probe, a park note and the Needs action item; ids from run_id_pattern count', () => {
+  const { project } = home();
+  process.env.RELAY_PARK_MINUTE_MS = '60000';
+  fs.writeFileSync(path.join(project, '.relay', 'project.json'), JSON.stringify({ watch_probe: { cmd: 'bin/runs peek {run_ids} --probe', run_id_pattern: '\\b(alpha-r\\d+)\\b' } }));
+  const jobs = require(`${SRC}/core/jobs`);
+  const base = { id: 'ni-test', state: 'queued', cwd: project, request: { cwd: project }, wakes: 0, title: 't' };
+  const a = jobs.parkedRecord(base, { ok: true, text: 'launched something', files: [], park: { minutes: 120, check: 'c', watch: 'project' }, sessionId: 's' });
+  assert.equal(a.probe, null);
+  assert.equal(a.noRunIds, true);
+  assert.match(a.parkNote, /not watching: the project's watch_probe needs run ids/);
+  assert.deepEqual(jobs.needsAction(a), ['parked without run ids — probe cannot watch']);
+  const b = jobs.parkedRecord(base, { ok: true, text: 'launched alpha-r7', files: [], park: { minutes: 120, check: 'c', watch: 'project' }, sessionId: 's' });
+  assert.equal(b.probe.cmd, "bin/runs peek 'alpha-r7' --probe");
+  assert.deepEqual(jobs.needsAction(b), []);
   delete process.env.RELAY_PARK_MINUTE_MS;
 });

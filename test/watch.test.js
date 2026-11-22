@@ -248,3 +248,80 @@ test('an old parked job without a probe still wakes on its timer (why: timer) an
   const done = await until(() => (rec(id).state === 'done' ? rec(id) : null));
   assert.equal(done.wakes, 2);
 });
+
+test('a worker\'s own watch command that reads no run states is replaced by the project probe after 2 readings; the next wake says so and may run it', async () => {
+  const s = sandbox({ w1: ['park:120', 'ok'] }, { tail: ' | runs: r1 | watch: echo still-going' });
+  fs.mkdirSync(path.join(s.project, '.relay'), { recursive: true });
+  fs.writeFileSync(path.join(s.project, '.relay', 'project.json'), JSON.stringify({ watch_probe: { cmd: 'cat status.json # {run_ids}', interval_sec: 300 } }));
+  const status = (st) => fs.writeFileSync(path.join(s.project, 'status.json'), JSON.stringify([{ id: 'r1', state: st }]));
+  status('queued');
+  const id = jobId((await toolCall('relay_start', { task: 'watch r1', cwd: s.project, title: 'Switch', read_only: true })).text);
+  const sw = await until(() => { const r = rec(id); return r && r.probe && r.probe.source === 'project' && r.probe.last ? r : null; });
+  assert.equal(sw.probe.cmd, "cat status.json # 'r1'");
+  assert.equal(sw.probeSwitch.from, 'echo still-going');
+  assert.match(sw.probeSwitch.why, /2 readings of the worker's watch command found no run states/);
+  assert.deepEqual(sw.probeLog.map((e) => e.decision).slice(0, 3), ['baseline', 'switched to the project probe', 'baseline']);
+  assert.match(sw.parkNote, /Switched to the project's probe/);
+  assert.match((await toolCall('relay_poll', { job_ids: [id] })).text, /Watch command replaced: 2 readings/);
+  status('running');
+  const done = await until(() => (['done', 'failed'].includes(rec(id).state) ? rec(id) : null));
+  assert.match(done.wakeLog[0].why, /run r1 started \(queued → running\)/);
+  const wakeInv = s.invocations()[1];
+  assert.match(wakeInv.prompt, /Relay replaced your watch command \(`echo still-going`\) with the project's probe/);
+  assert.match(wakeInv.prompt, /Run states read by the watch probe at .*\n- r1: running/);
+  assert.ok(wakeInv.allowedTools.includes("Bash(cat status.json # 'r1')"), 'the read-only check may run the project probe exactly');
+  assert.match(wakeInv.prompt, /you may run exactly: `cat status\.json # 'r1'`/);
+  // the worker instructions of a project with a probe ask for watch: project
+  assert.match(s.invocations()[0].prompt, /This project has its own status probe/);
+});
+
+test('watch: project with no run ids anywhere: the job parks on the timer and shows "parked without run ids — probe cannot watch"', async () => {
+  const s = sandbox({ w1: ['park:120'] }, { tail: ' | watch: project' });
+  fs.mkdirSync(path.join(s.project, '.relay'), { recursive: true });
+  fs.writeFileSync(path.join(s.project, '.relay', 'project.json'), JSON.stringify({ watch_probe: { cmd: 'cat status.json # {run_ids}' } }));
+  const id = jobId((await toolCall('relay_start', { task: 'launch', cwd: s.project, title: 'NoIds' })).text);
+  const p = await until(() => parkedNo(id, 0));
+  assert.equal(p.probe, null);
+  assert.equal(p.noRunIds, true);
+  const poll = await toolCall('relay_poll', { job_ids: [id] });
+  assert.match(poll.text, new RegExp(`Needs action: ${id} "NoIds": parked without run ids — probe cannot watch`));
+  assert.match(poll.text, /not watching: the project's watch_probe needs run ids/);
+  await toolCall('relay_cancel', { job_ids: [id] });
+});
+
+test('a legacy custom probe printing a PBS qstat table still wakes the job when a job goes from Q to R', async () => {
+  const s = sandbox({ w1: ['park:120', 'ok'] }, { tail: ' | watch: cat qstat.txt' });
+  const table = (st) => fs.writeFileSync(path.join(s.project, 'qstat.txt'), `Job id            Name             User              Time Use S Queue\n----------------  ---------------- ----------------  -------- - -----\n4242.srv          train            u1                0        ${st} gpu\n`);
+  table('Q');
+  const id = jobId((await toolCall('relay_start', { task: 'submit', cwd: s.project, title: 'PBS' })).text);
+  const p = await until(() => { const r = parkedNo(id, 0); return r && r.probe && r.probe.last ? r : null; });
+  assert.equal(p.probe.last.counts.queued, 1);
+  await sleep(300);
+  table('R');
+  const done = await until(() => (['done', 'failed'].includes(rec(id).state) ? rec(id) : null));
+  assert.match(done.wakeLog[0].why, /run 4242\.srv started \(queued → running\)/);
+  assert.equal(done.probe.source, 'worker', 'no project probe: the custom command stays');
+});
+
+test('after a promotion with new output readers, a parked probe\'s first reading is a new baseline, not a change (no spurious wake)', async () => {
+  const s = sandbox({ w1: ['ok'] });
+  const jobs = jobsMod();
+  fs.mkdirSync(path.join(s.project, 'runs', 'r7'), { recursive: true });
+  fs.writeFileSync(path.join(s.project, 'runs', 'r7', 'exit_code'), '0\n');
+  // a record as the earlier readers left it: same output, no run states read, no parser version
+  const id = `pv${Math.random().toString(36).slice(2, 8)}`;
+  fs.mkdirSync(jobs.dir(), { recursive: true });
+  fs.writeFileSync(jobs.jobFile(id), JSON.stringify({
+    id, state: 'parked', request: { task: 't', cwd: s.project, thread: '' }, cwd: s.project, project: 'project', title: 'Legacy', provider: 'claude',
+    createdAt: Date.now() - 3600e3, pid: null, log: jobs.logFile(id), wakes: 0, wakeAt: Date.now() + 60000, parkedAt: Date.now() - 1000, sessionId: 'sess-l', account: 'w1', report: 'launched',
+    probe: { cmd: 'grep -H . runs/r7/exit_code', source: 'worker', runIds: [], status: 'active', intervalMs: 300, timeoutMs: 60000, timerAt: Date.now() + 60000, count: 1, failures: 0, queuedSince: {},
+      last: { at: Date.now() - 1000, exit: 0, sig: { exit: 0, states: { '#done': '0' }, ends: {} }, counts: { queued: 0, running: 0, ended: 0, other: 0 }, out: 'runs/r7/exit_code:0' } },
+  }));
+  jobs.reviveParked(process.env);
+  const r = await until(() => { const x = rec(id); return (x.probeLog || []).length >= 2 ? x : null; });
+  assert.equal(r.probeLog[0].decision, 'baseline (new output readers)');
+  assert.equal(r.probeLog[1].decision, 'unchanged');
+  assert.equal(r.state, 'parked', 'not woken');
+  assert.equal(r.probe.last.counts.ended, 1, 'the new readers see the run');
+  await toolCall('relay_cancel', { job_ids: [id] });
+});

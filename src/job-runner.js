@@ -81,7 +81,8 @@ async function sleepUntil(at, signal, stop = async () => false, onStep = () => {
 function makeProber(start) {
   let nextAt = start.probe.last ? start.probe.last.at + start.probe.intervalMs : Date.now();
   let off = false;
-  const root = (() => { try { const pc = require('./core/project').loadConfig(start.cwd); return (pc.config && pc.config.root) || start.cwd; } catch { return start.cwd; } })();
+  const config = (() => { try { const pc = require('./core/project').loadConfig(start.cwd); return pc.config || null; } catch { return null; } })();
+  const root = (config && config.root) || start.cwd;
   return {
     nextAt: () => (off ? Infinity : nextAt),
     async step() {
@@ -95,7 +96,8 @@ function makeProber(start) {
       const at = Date.now();
       nextAt = at + spec.intervalMs;
       const sig = res.failed ? null : probe.signature(res, spec);
-      const cmp = sig && spec.last ? probe.compare(spec.last.sig, sig) : null;
+      // a reading kept by other output readers (before a promotion) is not compared: this one is a new baseline
+      const cmp = sig && spec.last && spec.last.parser === probe.PARSER ? probe.compare(spec.last.sig, sig) : null;
       // queue waits: first seen queued -> first seen running or ended (per run key; counts are no runs)
       const since = { ...(spec.queuedSince || {}) };
       const samples = [];
@@ -129,7 +131,7 @@ function makeProber(start) {
           }
         } else {
           pr.failures = 0;
-          pr.last = { at, exit: res.exit, sig: { exit: sig.exit, states: sig.states, ends: sig.ends }, counts: sig.counts, hash: sig.hash, out: String(res.out || '').slice(-2000) };
+          pr.last = { parser: probe.PARSER, at, exit: res.exit, sig: { exit: sig.exit, states: sig.states, ends: sig.ends }, counts: sig.counts, hash: sig.hash, out: String(res.out || '').slice(-2000) };
           if (!pr.first) pr.first = { at, hash: sig.hash, counts: sig.counts };
           if (cmp && cmp.changed) {
             entry.decision = 'wake';
@@ -138,10 +140,10 @@ function makeProber(start) {
             Object.assign(patch, { wakeAt: at, wakeWhy: cmp.why, wakeTrigger: 'probe' });
             result = { wake: cmp.why };
           } else if (!cmp) {
-            entry.decision = 'baseline';
+            entry.decision = spec.last ? 'baseline (new output readers)' : 'baseline';
             // runs still queued at the park: the project's recent queue waits (q75, last 7 days) are the minimum
             // fallback, so a worker that estimated only the run time does not wake again and again in the queue
-            const qs = sig.counts.queued > 0 ? probe.queueStats(c.cwd) : { n: 0 };
+            const qs = sig.counts.queued > 0 && !spec.last ? probe.queueStats(c.cwd) : { n: 0 };
             if (qs.n >= probe.QUEUE_MIN_SAMPLES && qs.q75Min > 0) {
               const minAt = Math.min((c.parkedAt || at) + qs.q75Min * park.minuteMs(), (c.parkedAt || at) + probe.MAX_PARK_MIN * park.minuteMs());
               if (minAt > c.wakeAt) {
@@ -153,6 +155,32 @@ function makeProber(start) {
             }
           } else {
             entry.decision = 'unchanged';
+          }
+          // The worker's own command reads no run states (only its exit code could wake the job): after
+          // SWITCH_AFTER such readings the project's probe takes over, for the park's run ids.
+          if (pr.source === 'worker' && !probe.hasRunStates(sig) && !result) {
+            pr.noStates = (pr.noStates || 0) + 1;
+            if (pr.noStates >= probe.SWITCH_AFTER && config && config.watchProbe && !pr.switchTried) {
+              pr.switchTried = true;
+              const fb = probe.projectFallback({ config, runIds: pr.runIds || [], report: c.report || '', summaryRunIds: c.relaySummary && Array.isArray(c.relaySummary.run_ids) ? c.relaySummary.run_ids : [] });
+              const why = `${pr.noStates} readings of the worker's watch command found no run states`;
+              if (fb.probe) {
+                const next = {
+                  ...fb.probe, status: 'active', since: at, intervalMs: probe.secMs(fb.probe.intervalSec), timeoutMs: fb.probe.timeoutSec * 1000,
+                  timerAt: pr.timerAt, last: null, first: null, failures: 0, count: pr.count, queuedSince: {}, switchedFrom: pr.cmd,
+                };
+                patch.probeSwitch = { at, from: pr.cmd, to: next.cmd, why };
+                patch.parkNote = `${c.parkNote || ''} Switched to the project's probe: ${why}.`.trim();
+                entry.decision = 'switched to the project probe';
+                entry.why = why;
+                result = { switched: true, note: `${why}: watching with the project's probe instead: ${next.cmd}` };
+                nextAt = at; // its baseline at once
+                return { ...c, ...patch, probe: next, probeLog: [...(c.probeLog || []), entry].slice(-probe.LOG_KEEP) };
+              }
+              patch.parkNote = `${c.parkNote || ''} ${why}, and the project's probe cannot take over: ${fb.why}.`.trim();
+              if (/needs run ids/.test(fb.why || '')) Object.assign(patch, { noRunIds: true, flagAt: { ...(c.flagAt || {}), [probe.NO_IDS_ITEM]: at } });
+              result = { note: `${why}; the project's probe cannot take over: ${fb.why}` };
+            }
           }
         }
         return { ...c, ...patch, probe: pr, probeLog: [...(c.probeLog || []), entry].slice(-probe.LOG_KEEP) };
@@ -316,8 +344,19 @@ async function main() {
         // final: a park at this check ends the job (too_many_wakes), so its changes are checked now
         // watch: the park was declared with a watch probe, so this check is a status check first (core/workers.js runs
         // it without the folder lock until it asks to write); why / probeOut go into the wake prompt
-        const lastOut = cur.probe && cur.probe.last && cur.probe.last.out ? String(cur.probe.last.out).trim().slice(-1500) : '';
-        wake = { manual: !!manual, manualReq: manual, sessionId: cur.sessionId, account: cur.account, provider: cur.provider, n, final: n >= park.maxWakes(), files: cur.files || [], jobId: id, report: cur.report || '', context: cur.context || null, handoffs: cur.handoffs || 0, sessions: cur.sessions || [], dueAt: cur.lastWake.wakeAt, wokeAt, lateMs: cur.lastWake.lateMs, why: cur.lastWake.why, watch: !!cur.probe, probeOut: lastOut };
+        const lastOut = cur.probe && cur.probe.last ? probe.stateTable(cur.probe.last) : '';
+        // the project's probe for this job's run ids: the check may run it itself (exactly this command), so a
+        // read-only or lock-free check can see live state
+        let projectCmd = '';
+        try {
+          if (cur.probe && cur.probe.source === 'project') projectCmd = cur.probe.cmd;
+          else {
+            const pc = require('./core/project').loadConfig(cur.cwd);
+            const fb = pc.config ? probe.projectFallback({ config: pc.config, runIds: (cur.probe && cur.probe.runIds) || [], report: cur.report || '', summaryRunIds: cur.relaySummary && Array.isArray(cur.relaySummary.run_ids) ? cur.relaySummary.run_ids : [] }) : null;
+            if (fb && fb.probe) projectCmd = fb.probe.cmd;
+          }
+        } catch { /* no project probe */ }
+        wake = { manual: !!manual, manualReq: manual, sessionId: cur.sessionId, account: cur.account, provider: cur.provider, n, final: n >= park.maxWakes(), files: cur.files || [], jobId: id, report: cur.report || '', context: cur.context || null, handoffs: cur.handoffs || 0, sessions: cur.sessions || [], dueAt: cur.lastWake.wakeAt, wokeAt, lateMs: cur.lastWake.lateMs, why: cur.lastWake.why, watch: !!cur.probe, probeOut: lastOut, probeSwitch: cur.probeSwitch || null, allowCmds: projectCmd ? [projectCmd] : [] };
         log(manual ? `waking (manual progress check${manual.by ? ` asked for by ${manual.by}` : ''}):` : 'waking:', n, 'on', cur.account || '?', 'code', BOOT_CODE, `due ${new Date(cur.lastWake.wakeAt).toISOString()}, late ${Math.round(cur.lastWake.lateMs / 1000)} s; why: ${cur.lastWake.why}`);
         releaseAwake();
         // the check itself: kept awake until it ends (the runner may park again and sleep in this same process)

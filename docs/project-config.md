@@ -301,7 +301,13 @@ a run's state field changes or the exit code changes. The worker's park minutes 
 | `timeout_sec` | 60 | A run that takes longer is stopped and counts as a failure (up to 300). |
 | `fallback_factor` | 3 | With a probe, a park over 60 minutes sleeps this many times the worker's estimate at most (1 to 10). |
 | `state_fields` | `["state", "status", "phase"]` | The JSON fields that hold a run's state. Each object with one of them (keyed by its `run_id`, `id`, `job_id` or `name`) is one run. |
+| `run_id_pattern` | none | A regular expression for the project's run ids (group 1, or the whole match). Relay applies it to a parking worker's report when the park line names no `runs:` and the relay-summary has no `run_ids`. |
 | `write_paths` | `[]` | Folders (relative to the project root) the probe may write to under the macOS sandbox, e.g. a cache. Everything else in the project and in Relay's home is read-only for it. |
+
+**Worker prompts.** In a project with a `watch_probe`, every worker prompt and wake prompt asks workers to park with
+`| runs: <run ids> | watch: project` instead of writing their own ssh / qstat commands. A worker's own command whose
+first 2 readings hold no run states is replaced by this probe automatically. A read-only or lock-free wake check may
+run this command for its run ids itself, so it can see live state.
 
 **When it is used.** A park line with `watch: project`, or a park line without its own `watch:` command, uses it. If
 `cmd` contains `{run_ids}`, it needs run ids: from the park line's `runs:` segment or the worker's relay-summary
