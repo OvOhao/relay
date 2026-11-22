@@ -420,6 +420,7 @@ function countUp() {
     if (COUNTED.has(el)) return;
     COUNTED.add(el);
     const to = Number(el.dataset.count);
+    if (reducedMotion()) { el.textContent = `${to}%`; return; }
     const t0 = performance.now();
     const step = (now) => {
       const p = Math.min(1, (now - t0) / 500);
@@ -926,15 +927,20 @@ function settingsView() {
 }
 
 /* ---------- render ---------- */
+let SHOWN = !document.hidden; // see setShown below
+let shownByApp = true;
+// While the panel is hidden (or the screen is locked) nothing is drawn: a render asked for meanwhile only marks the
+// panel dirty, and it is drawn once, when the panel is shown again.
 let queued = false;
 function schedule() {
+  if (!SHOWN) { S.dirty = true; return; }
   if (queued) return;
   queued = true;
   requestAnimationFrame(() => { queued = false; render(); });
 }
 function render() {
   // A menu is anchored to a button in the panel: hold updates until it closes, then catch up.
-  if (MENU) { S.dirty = true; return; }
+  if (MENU || !SHOWN) { S.dirty = true; return; }
   S.dirty = false;
   patch($('#titlebar'), titlebar());
   patch($('#main'), mainView());
@@ -1422,36 +1428,98 @@ function applyState(s) {
   setLang(S.settings.language);
 }
 const NOTICES = ['done', 'failed', 'needs-login', 'leader'];
+
+// What the panel draws from the server's data. An event or a poll that brings the same data draws nothing.
+let dataSig = '';
+function dataChanged() {
+  const sig = JSON.stringify([S.accounts, S.jobs, S.runs, S.recent, S.connect, S.leader, S.desktop, S.cli, S.settings, S.claudeProblem, S.conflicts, S.canAutoStart, S.platform, S.canPickFolder]);
+  if (sig === dataSig) return false;
+  dataSig = sig;
+  return true;
+}
+
+// Visible or not: told by the app (window.relayShown, on show / hide / screen lock) and by the page's own visibility
+// (a browser tab in `node src/dev.js --demo`). Hidden: no event stream, no polling, no ticking, no drawing.
+let es = null;
+let pollTimer = 0;
+let tickTimer = 0;
+let fastUntil = 0; // shortly after you click or type, the state is polled every 2 s instead of every 10 s
+const POLL_MS = 10000;
+const POLL_FAST_MS = 2000;
+const FAST_FOR_MS = 10000;
+
+function onEvent(m) {
+  const ev = JSON.parse(m.data);
+  if (ev.type === 'jobs') { S.jobs = ev.jobs; if (ev.accounts) S.accounts = ev.accounts; }
+  else if (ev.type === 'accounts') { S.accounts = ev.accounts; if (ev.leader !== undefined) S.leader = ev.leader; if (ev.desktop) S.desktop = ev.desktop; }
+  else if (ev.type === 'usage') S.accounts = ev.accounts;
+  else if (ev.type === 'runs') { S.runs = ev.runs; if (ev.recent) S.recent = ev.recent; if (ev.accounts) S.accounts = ev.accounts; }
+  else if (ev.type === 'connect') S.connect = ev.connect;
+  else if (ev.type === 'login') { S.login = ev.login; renderLogin(); return; }
+  else if (ev.type === 'notify') {
+    const n = ev.notice;
+    if (n.kind === 'job' && n.check) { toast(t('n_check', n)); return; } // a manual progress check ended
+    if (n.kind === 'job' && n.alert) { toast(t('n_alert', n)); return; } // a parked job needs action
+    if (NOTICES.includes(n.kind)) toast(t(`n_${n.kind.replace('-', '_')}`, { ...n, job: n.job && { ...n.job, account: n.job.account && labelOf(n.job.account) }, origin: n.origin ? labelOf(n.origin) : '', to: labelOf(n.to), account: labelOf(n.account) }));
+    return;
+  } else return;
+  if (dataChanged()) schedule(); // bursts of events become one render per frame
+}
+async function refreshState() {
+  try {
+    applyState(await api('/api/state'));
+    if (dataChanged() || S.dirty) schedule();
+    renderLogin();
+  } catch { /* server gone */ }
+}
+function poll() {
+  clearTimeout(pollTimer);
+  pollTimer = setTimeout(async () => {
+    if (!SHOWN) return;
+    await refreshState(); // accounts added from the terminal, recharge rings
+    if (SHOWN) poll();
+  }, Date.now() < fastUntil ? POLL_FAST_MS : POLL_MS);
+}
+function tick() {
+  document.querySelectorAll('[data-cd]').forEach((el) => { el.textContent = fmtCountdown(Number(el.dataset.cd)); });
+  document.querySelectorAll('[data-age]').forEach((el) => { el.textContent = fmtAge(Number(el.dataset.age)); });
+}
+function setShown(v) {
+  if (v === SHOWN) return;
+  SHOWN = v;
+  if (!v) {
+    if (es) { es.close(); es = null; }
+    clearTimeout(pollTimer);
+    clearInterval(tickTimer);
+    return;
+  }
+  es = new EventSource('/api/events');
+  es.onmessage = onEvent;
+  es.addEventListener('open', refreshState); // also after a reconnect: whatever was missed meanwhile
+  tick();
+  tickTimer = setInterval(tick, 1000);
+  poll();
+  if (S.dirty) schedule();
+}
+const updateShown = () => setShown(shownByApp && !document.hidden);
+window.relayShown = (v) => { shownByApp = !!v; updateShown(); };
+document.addEventListener('visibilitychange', updateShown);
+const hurry = () => {
+  const was = Date.now() < fastUntil;
+  fastUntil = Date.now() + FAST_FOR_MS;
+  if (!was && SHOWN) poll();
+};
+document.addEventListener('pointerdown', hurry, true);
+document.addEventListener('keydown', hurry, true);
+
 async function boot() {
   applyState(await api('/api/state'));
+  dataChanged();
+  const shown = SHOWN;
+  SHOWN = true; // the first frame is drawn even when the app starts hidden: showing the panel is then instant
   render();
   renderLogin();
-
-  const es = new EventSource('/api/events');
-  es.onmessage = (m) => {
-    const ev = JSON.parse(m.data);
-    if (ev.type === 'jobs') { S.jobs = ev.jobs; if (ev.accounts) S.accounts = ev.accounts; }
-    else if (ev.type === 'accounts') { S.accounts = ev.accounts; if (ev.leader !== undefined) S.leader = ev.leader; if (ev.desktop) S.desktop = ev.desktop; }
-    else if (ev.type === 'usage') S.accounts = ev.accounts;
-    else if (ev.type === 'runs') { S.runs = ev.runs; if (ev.recent) S.recent = ev.recent; if (ev.accounts) S.accounts = ev.accounts; }
-    else if (ev.type === 'connect') S.connect = ev.connect;
-    else if (ev.type === 'login') { S.login = ev.login; renderLogin(); return; }
-    else if (ev.type === 'notify') {
-      const n = ev.notice;
-      if (n.kind === 'job' && n.check) { toast(t('n_check', n)); return; } // a manual progress check ended
-      if (n.kind === 'job' && n.alert) { toast(t('n_alert', n)); return; } // a parked job needs action
-      if (NOTICES.includes(n.kind)) toast(t(`n_${n.kind.replace('-', '_')}`, { ...n, job: n.job && { ...n.job, account: n.job.account && labelOf(n.job.account) }, origin: n.origin ? labelOf(n.origin) : '', to: labelOf(n.to), account: labelOf(n.account) }));
-      return;
-    } else return;
-    schedule(); // bursts of events become one render per frame
-  };
-  es.addEventListener('open', async () => { try { applyState(await api('/api/state')); schedule(); renderLogin(); } catch { /* server gone */ } });
-
-  setInterval(() => {
-    document.querySelectorAll('[data-cd]').forEach((el) => { el.textContent = fmtCountdown(Number(el.dataset.cd)); });
-    document.querySelectorAll('[data-age]').forEach((el) => { el.textContent = fmtAge(Number(el.dataset.age)); });
-  }, 1000);
-  // accounts added from the terminal, recharge rings
-  setInterval(async () => { try { applyState(await api('/api/state')); schedule(); } catch { /* server gone */ } }, 5000);
+  SHOWN = false;
+  setShown(shown && shownByApp);
 }
 boot().catch((e) => { document.body.textContent = t('unreachable', e.message); });

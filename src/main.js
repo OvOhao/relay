@@ -169,7 +169,9 @@ if (process.argv.includes('--disconnect')) {
       win = new BrowserWindow({
         width: 400, height: 640, minWidth: 360, minHeight: 480, title: 'Relay', show: false,
         frame: false, fullscreenable: false, minimizable: false, maximizable: false, skipTaskbar: true,
-        vibrancy: 'popover', visualEffectState: 'active', backgroundColor: '#00000000', roundedCorners: true,
+        // followWindow: the frosted material is live only while the panel is the key window (a pinned panel in the
+        // background is drawn flat instead of re-blurring whatever moves behind it)
+        vibrancy: 'popover', visualEffectState: 'followWindow', backgroundColor: '#00000000', roundedCorners: true,
         webPreferences,
       });
       win.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true }); // opens over whatever Space is showing
@@ -214,6 +216,12 @@ if (process.argv.includes('--disconnect')) {
       if (!url.startsWith(server.origin)) { e.preventDefault(); shell.openExternal(url); }
     });
     win.on('close', (e) => { if (!quitting) { e.preventDefault(); win.hide(); } });
+    // The page stops its timers, its event stream and all drawing while nobody can see it (see ui/app.js relayShown).
+    win.on('show', tellShown);
+    win.on('hide', tellShown);
+    win.on('minimize', tellShown);
+    win.on('restore', tellShown);
+    win.webContents.on('did-finish-load', tellShown);
     if (isMac) {
       // Like any menu-bar panel: clicking elsewhere puts it away (not while pinned, nor while DevTools has focus).
       win.on('blur', () => {
@@ -222,6 +230,14 @@ if (process.argv.includes('--disconnect')) {
         win.hide();
       });
     }
+  }
+
+  // Is anyone looking at the panel? Not while it is hidden or minimized, nor while the screen is locked.
+  let screenLocked = false;
+  const panelSeen = () => !!win && !win.isDestroyed() && win.isVisible() && !win.isMinimized() && !screenLocked;
+  function tellShown() {
+    if (!win || win.isDestroyed() || quitting) return;
+    win.webContents.executeJavaScript(`window.relayShown && window.relayShown(${panelSeen()})`).catch(() => {});
   }
 
   let workerRuns = 0; // jobs handed to worker accounts by any Claude window (they run in that window's Relay tool)
@@ -261,7 +277,7 @@ if (process.argv.includes('--disconnect')) {
 
     server = await createServer({
       shell: {
-        isPanelVisible: () => !!win && win.isVisible() && !win.isMinimized(), // usage is read live only while someone is looking
+        isPanelVisible: panelSeen, // usage is read live only while someone is looking
         setAutoStart,
         quit: () => { quitting = true; app.quit(); },
         onLanguage: () => { buildMenu(); setTooltip(); },
@@ -310,9 +326,29 @@ if (process.argv.includes('--disconnect')) {
     if (isMac && store.loadSettings().startAtLogin && platform.autoStartInstalled()) setAutoStart(true);
 
     createWindow(process.argv.includes('--hidden') && store.loadSettings().startAtLogin);
+
+    try {
+      const { powerMonitor } = require('electron');
+      powerMonitor.on('lock-screen', () => { screenLocked = true; tellShown(); });
+      powerMonitor.on('unlock-screen', () => { screenLocked = false; tellShown(); });
+    } catch { /* no lock events here: hidden / shown still apply */ }
   });
+
+  // Quitting (menu, Cmd+Q, SIGTERM from launchd or scripts/restart-tray.sh): stop every timer and close the server
+  // first, so no tick keeps the app busy; if anything still holds it after 3 s, leave anyway.
+  let stopping = false;
+  function shutDown() {
+    quitting = true;
+    if (stopping) return;
+    stopping = true;
+    try { server?.close(); } catch { /* already closed */ }
+    try { server?.takeovers.removeAllListeners('update'); } catch { /* none */ }
+    if (blocker != null) { try { powerSaveBlocker.stop(blocker); } catch { /* stopped */ } blocker = null; }
+    setTimeout(() => app.exit(0), 3000).unref();
+  }
+  for (const sig of ['SIGTERM', 'SIGINT', 'SIGHUP']) process.on(sig, () => { shutDown(); app.quit(); });
 
   // Closing the window must not quit: Relay keeps watching from the tray.
   app.on('window-all-closed', () => {});
-  app.on('before-quit', () => { quitting = true; });
+  app.on('before-quit', shutDown);
 }

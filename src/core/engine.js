@@ -586,7 +586,7 @@ function openAccounts(accounts, opts = {}) {
 function parkedLoad() {
   const count = new Map();
   let list = [];
-  try { list = require('./jobs').list(); } catch { return count; }
+  try { list = require('./jobs').listParked(); } catch { return count; }
   for (const j of list) if (j && j.state === 'parked' && j.account) count.set(j.account, (count.get(j.account) || 0) + 1);
   return count;
 }

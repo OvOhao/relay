@@ -338,7 +338,7 @@ async function run({ cwd, account = '', force = true, onProgress = () => {}, sig
 async function runDue({ cwds = null } = {}) {
   let list = cwds;
   if (!list) {
-    try { list = [...new Set(require('./jobs').list().map((j) => j.cwd).filter(Boolean))]; } catch { list = []; }
+    try { list = [...new Set(require('./jobs').listLight().map((j) => j.cwd).filter(Boolean))]; } catch { list = []; }
   }
   const roots = new Set();
   const done = [];

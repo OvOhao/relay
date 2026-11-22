@@ -28,6 +28,14 @@ const WAIT_REPORT_MS = 4000;
 const shareSampleMs = () => Number(process.env.RELAY_SHARE_SAMPLE_MS || 2000);
 const within = (p, root) => { const a = path.resolve(p); const r = path.resolve(root); return a === r || a.startsWith(r + path.sep); };
 
+// The changed paths a job was flagged for, kept in its record: at most VIOLATIONS_MAX of them (a job that rewrote a
+// whole data folder can change tens of thousands of files, which made records megabytes long), with the total.
+const VIOLATIONS_MAX = 200;
+function violationsMeta(hits) {
+  const list = hits.slice(0, VIOLATIONS_MAX).map(({ rel, kind, pattern }) => ({ path: rel, kind, ...(pattern ? { protected: pattern } : {}) }));
+  return { violations: list, ...(hits.length > VIOLATIONS_MAX ? { violationsTotal: hits.length } : {}) };
+}
+
 // Resolves after `ms`, or at once when `signal` aborts.
 function pause(ms, signal) {
   return new Promise((resolve) => {
@@ -882,7 +890,7 @@ async function runWorker({
     const list = (xs) => `${xs.slice(0, 30).map((c) => `${c.rel} (${c.kind})`).join(', ')}${xs.length > 30 ? ` (+${xs.length - 30} more)` : ''}`;
     if (j.protectedHits.length) { res.flags.push('PROTECTED PATH CHANGED'); res.lines.push(`[relay] PROTECTED PATH CHANGED (project config ${config.file}): ${list(j.protectedHits)}. Nothing was reverted: check these files.`); }
     if (j.outside.length) { res.flags.push('WRITE_PATHS_VIOLATED'); res.lines.push(`[relay] WRITE_PATHS_VIOLATED: files changed outside write_paths (${writeOnly.join(', ')}): ${list(j.outside)}. Nothing was reverted: check these files.`); }
-    if (j.protectedHits.length || j.outside.length) res.meta.violations = [...j.protectedHits, ...j.outside].map(({ rel, kind, pattern }) => ({ path: rel, kind, ...(pattern ? { protected: pattern } : {}) }));
+    if (j.protectedHits.length || j.outside.length) Object.assign(res.meta, violationsMeta([...j.protectedHits, ...j.outside]));
     const changedF = mine.filter((c) => c.kind !== 'removed');
     const changed = new Set((!area && shared.length ? changedF.filter((c) => own.has(c.abs)) : changedF).map((c) => c.abs));
     for (const f of (wake && wake.files) || []) {
@@ -1039,7 +1047,7 @@ async function runWorker({
     ledger({ thread, account: who, title: ledgerTitle, summary: `FAILED (${flags.join(', ')}): ${clip(why, 800)}`, files: [...files], ok: false, flags, ...(failedSummary ? { relaySummary: failedSummary } : {}), ...concurrentMeta });
     return {
       ok: false, code: judged.protectedHits.length ? 'protected_changed' : 'write_violation', account: who, accountName: engine.account || null, files: [...files], sessionId: engine.sessionId,
-      meta: { ...rulesMeta, flags, relaySummary: failedSummary, summaryNote: failedNote, ...concurrentMeta, violations: [...judged.protectedHits, ...judged.outside].map(({ rel, kind, pattern }) => ({ path: rel, kind, ...(pattern ? { protected: pattern } : {}) })) },
+      meta: { ...rulesMeta, flags, relaySummary: failedSummary, summaryNote: failedNote, ...concurrentMeta, ...violationsMeta([...judged.protectedHits, ...judged.outside]) },
       text: [
         `[relay] worker ${who} FAILED · ${flags.join(' · ')}: ${why}.`,
         area && shared.length
@@ -1180,7 +1188,7 @@ function statusText(cwd) {
   if (!accounts.length) lines.push('  (none yet)');
   const { pickOrder, activeRuns } = require('./engine');
   let jobList = [];
-  try { jobList = require('./jobs').list(); } catch { /* no job records */ }
+  try { jobList = require('./jobs').listRecent(); } catch { /* no job records */ }
   const parkedJobs = jobList.filter((j) => j.state === 'parked');
   const load = activeRuns();
   const now = store.nowSec();

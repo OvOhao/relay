@@ -80,7 +80,7 @@ ul, ol { margin: 0; padding: 0; list-style: none; }
 }
 .pill .dot { width: 6px; height: 6px; border-radius: 50%; background: var(--olive); }
 .pill.busy { color: var(--clay-ink); background: color-mix(in srgb, var(--clay) 13%, transparent); }
-.pill.busy .dot { background: var(--clay); animation: pulse 1.4s ease-in-out infinite; }
+.pill.busy .dot { background: var(--clay); box-shadow: 0 0 0 2px color-mix(in srgb, var(--clay) 22%, transparent); }
 .pill.setup { color: var(--kraft-ink); background: color-mix(in srgb, var(--kraft) 18%, transparent); }
 .pill.setup .dot { background: var(--kraft); }
 .gear { margin-left: auto; }
@@ -204,7 +204,7 @@ ul, ol { margin: 0; padding: 0; list-style: none; }
 .status > span { overflow: hidden; text-overflow: ellipsis; }
 .status .dot { width: 6px; height: 6px; border-radius: 50%; flex: none; background: var(--olive); }
 .s-working { color: var(--clay-ink); }
-.s-working .dot { background: var(--clay); animation: pulse 1.4s ease-in-out infinite; }
+.s-working .dot { background: var(--clay); box-shadow: 0 0 0 2px color-mix(in srgb, var(--clay) 22%, transparent); }
 .s-limited { color: var(--kraft-ink); }
 .s-limited .dot { background: var(--kraft); }
 .s-login { color: var(--fig-ink); }
@@ -238,8 +238,10 @@ ul, ol { margin: 0; padding: 0; list-style: none; }
   font: normal 600 12px/1 var(--font); color: #fff; background: var(--tint, #9a6a45);
 }
 .is-working .avatar .ring { stroke: var(--clay); stroke-dasharray: 30 74 !important; stroke-dashoffset: 0 !important; }
-.is-working .avatar svg { animation: orbit 2.8s linear infinite; }
-.is-working .avatar i { animation: breathe 2.4s ease-in-out infinite; }
+/* Working is shown by the clay arc and a soft halo, both still: a panel left open for hours with jobs running must
+   not redraw (and re-blur the window's material) 60 times a second. */
+.is-working .avatar svg { transform: rotate(-90deg); }
+.is-working .avatar i { box-shadow: 0 0 0 3px color-mix(in srgb, var(--clay) 16%, transparent); }
 .is-limited .avatar .ring { stroke: var(--kraft); }
 .is-login .avatar .ring { stroke: var(--fig); stroke-dasharray: 3 4 !important; stroke-dashoffset: 0 !important; }
 .is-limited .avatar i, .is-login .avatar i { filter: saturate(0.6); opacity: 0.85; }
@@ -307,7 +309,7 @@ ul, ol { margin: 0; padding: 0; list-style: none; }
 .progress::after {
   content: ""; position: absolute; top: 0; bottom: 0; left: 0; width: 36%; border-radius: 2px;
   background: linear-gradient(90deg, transparent, var(--clay) 35%, color-mix(in srgb, var(--clay) 55%, #fff) 50%, var(--clay) 65%, transparent);
-  animation: indet 1.8s var(--ease) infinite;
+  left: 32%; /* still, like the working arc: a running job's card does not animate */
 }
 .job.waiting .progress { background: color-mix(in srgb, var(--kraft) 30%, transparent); }
 .job.waiting .progress::after { display: none; }
@@ -447,19 +449,14 @@ dialog.sheet::backdrop { background: var(--backdrop); animation: fade 160ms var(
 @keyframes pop { from { opacity: 0; transform: scale(0.96); } to { opacity: 1; transform: none; } }
 @keyframes pop-up { from { opacity: 0; transform: scale(0.96); } to { opacity: 1; transform: none; } }
 @keyframes fade { from { opacity: 0; } to { opacity: 1; } }
-@keyframes pulse { 50% { opacity: 0.35; } }
-@keyframes breathe { 50% { box-shadow: 0 0 0 4px color-mix(in srgb, var(--clay) 16%, transparent); } }
 @keyframes spin { to { transform: rotate(360deg); } }
 @keyframes grow { from { transform: scaleX(0); } }
-@keyframes orbit { from { transform: rotate(-90deg); } to { transform: rotate(270deg); } }
 @keyframes tab-r { from { opacity: 0; transform: translateX(10px); } to { opacity: 1; transform: none; } }
 @keyframes tab-l { from { opacity: 0; transform: translateX(-10px); } to { opacity: 1; transform: none; } }
 @keyframes fade-rise { from { opacity: 0; transform: translateY(4px); } to { opacity: 1; transform: none; } }
 @keyframes reveal { from { opacity: 0; transform: translateY(8px); } to { opacity: 1; transform: none; } }
-@keyframes indet { from { transform: translateX(-100%); } to { transform: translateX(280%); } }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation-duration: 0.01ms !important; animation-iteration-count: 1 !important; transition-duration: 0.01ms !important; transition-delay: 0s !important; }
-  .progress::after { left: 32%; }
   [data-act="intro"] { display: none; }
 }
 

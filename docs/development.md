@@ -85,3 +85,23 @@ into dev before the next promotion:
 ```bash
 cd ../relay-dev && git merge --ff-only main     # or: git rebase main
 ```
+
+## Keeping the tray app light
+
+Relay runs all day on laptops that are busy with other work. The tray app follows these rules, and changes to it should too:
+
+- **Hidden panel, locked screen: no work for the panel.** The app tells the page (`window.relayShown`) when the panel is
+  shown, hidden or the screen locks. While hidden the page closes its event stream and stops its poll and its
+  one-second ticker, and renders nothing. The server builds an event only for a connected panel (`broadcast` takes a
+  function).
+- **Visible: only what changed.** The page polls `/api/state` every 10 s (every 2 s for 10 s after a click or key), and
+  an event or poll that brings the same data draws nothing. The DOM is patched, never rebuilt. A running job's newest
+  output line reaches the panel at most every 6 s.
+- **No endless animations.** The working state is drawn still. Only the small spinner loops, while a sign-in, a reading
+  or a check is pending. The window's frosted material follows the key window (`visualEffectState: 'followWindow'`).
+- **Job records are read incrementally.** Records can be megabytes and there are hundreds. The tray app uses
+  `jobs.listLight()` (light fields, re-parsed only when a file changes). Tool calls use `jobs.listParked()` /
+  `jobs.listRecent()`, which read 4 KB of each record to learn its state. `jobs.list()` parses everything: keep it out
+  of timers and per-call paths. Finished records older than 7 days, and logs left without a record, are pruned hourly.
+- **Quitting is prompt.** Server timers go through `every` / `later` so `close()` stops them all. The app closes the
+  server on `before-quit` and on SIGTERM, and exits after 3 s whatever is still running.

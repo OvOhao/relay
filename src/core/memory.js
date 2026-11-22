@@ -56,16 +56,23 @@ function readLedger(cwd) {
 }
 // The newest finished worker runs across every project, for the panel's "Recent" list. Only the tail of each
 // ledger is read, so a long history stays cheap. Older entries carry no project name: it comes from the folder.
+// The panel asks often: the answer is kept while no ledger changed (same files, sizes and mtimes).
+const recentCache = { sig: '', limit: 0, out: [] };
 function recentRuns(limit = 6) {
   const root = path.join(store.home(), 'projects');
   let dirs = [];
   try { dirs = fs.readdirSync(root); } catch { return []; }
+  const stats = new Map();
+  for (const d of dirs) { try { const st = fs.statSync(path.join(root, d, 'ledger.jsonl')); stats.set(d, st); } catch { /* no ledger */ } }
+  const sig = `${root}|${[...stats].map(([d, st]) => `${d}:${st.size}:${st.mtimeMs}`).join('|')}`;
+  if (sig === recentCache.sig && limit === recentCache.limit) return recentCache.out.map((r) => ({ ...r }));
   const out = [];
   for (const d of dirs) {
     let text = '';
     try {
       const f = path.join(root, d, 'ledger.jsonl');
-      const size = fs.statSync(f).size;
+      if (!stats.has(d)) continue;
+      const size = stats.get(d).size;
       const n = Math.min(size, 64 * 1024);
       const buf = Buffer.alloc(n);
       const fd = fs.openSync(f, 'r');
@@ -86,7 +93,9 @@ function recentRuns(limit = 6) {
     }
     out.push(...runs.slice(-limit));
   }
-  return out.sort((a, b) => b.at - a.at).slice(0, limit);
+  const top = out.sort((a, b) => b.at - a.at).slice(0, limit);
+  Object.assign(recentCache, { sig, limit, out: top });
+  return top.map((r) => ({ ...r }));
 }
 // The project folders workers worked in, most recent first (from each ledger's folder.json), for the panel's dispatch
 // dialog: [{ cwd, at }]. Folders that no longer exist are left out.

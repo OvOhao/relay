@@ -103,6 +103,107 @@ function list() {
   return names.map((n) => read(n.slice(0, -5))).filter(Boolean);
 }
 
+// ---- cheap reads for the tray app and for every tool call ----
+// A job record can be megabytes (its report, the checks section, the commands it ran), and there are hundreds of
+// them: parsing all of them takes seconds. The tray app reads them every few seconds and every tool call looks for
+// parked jobs, so both go through the two readers below instead of list().
+//
+// Records are only ever written by an atomic rename (fslock.writeJson), so a change shows in the file's mtime and
+// size, and in the folder's mtime. A reader keeps what it parsed per file and re-reads a file only when it changed.
+
+// The fields the tray app uses; the heavy ones (report, checks, commands, history, violations, the request) are left out.
+const LIGHT_KEYS = ['id', 'state', 'account', 'title', 'project', 'cwd', 'createdAt', 'finishedAt', 'parkedAt', 'wakeAt', 'wakes', 'pid',
+  'manualChecks', 'acks', 'flags', 'flagAt', 'code', 'concurrentProtected', 'noProgress', 'noRunIds'];
+const lightOf = (rec) => { const o = {}; for (const k of LIGHT_KEYS) if (rec[k] !== undefined) o[k] = rec[k]; return o; };
+const LIGHT_RESCAN_MS = 60 * 1000; // stat every file at least this often, whatever the folder's mtime says
+const lightCache = { dir: '', dirMtime: -1, at: 0, files: new Map() };
+
+// Every job record, cut down to LIGHT_KEYS. The objects are shared between calls: read them, never change them.
+// Unchanged folder (same mtime, checked within the last minute): one stat. Otherwise a stat per record and a parse
+// of each record that changed since the last call.
+function listLight({ now = Date.now() } = {}) {
+  const d = dir();
+  if (lightCache.dir !== d) Object.assign(lightCache, { dir: d, dirMtime: -1, at: 0, files: new Map() });
+  let dirMtime;
+  try { dirMtime = fs.statSync(d).mtimeMs; } catch { lightCache.files.clear(); return []; }
+  if (dirMtime !== lightCache.dirMtime || now - lightCache.at >= LIGHT_RESCAN_MS) {
+    let names = [];
+    try { names = fs.readdirSync(d).filter((n) => n.endsWith('.json')); } catch { names = []; }
+    const seen = new Set();
+    for (const n of names) {
+      const id = n.slice(0, -5);
+      if (!validId(id)) continue;
+      seen.add(id);
+      let st;
+      try { st = fs.statSync(path.join(d, n)); } catch { continue; }
+      const had = lightCache.files.get(id);
+      if (had && had.mtimeMs === st.mtimeMs && had.size === st.size) continue;
+      const rec = read(id);
+      if (rec) lightCache.files.set(id, { mtimeMs: st.mtimeMs, size: st.size, rec: lightOf(rec) });
+    }
+    for (const id of lightCache.files.keys()) if (!seen.has(id)) lightCache.files.delete(id);
+    lightCache.dirMtime = dirMtime;
+    lightCache.at = now;
+  }
+  return [...lightCache.files.values()].map((e) => e.rec);
+}
+
+// The state of a record from the first bytes of its file: written by writeJson (two-space indent), a top-level key
+// is the only one at exactly two spaces, and `state` is among the first keys. null: not found there (parse instead).
+const HEAD_BYTES = 4096;
+function peekState(file) {
+  let fd = null;
+  try {
+    fd = fs.openSync(file, 'r');
+    const buf = Buffer.alloc(HEAD_BYTES);
+    const n = fs.readSync(fd, buf, 0, HEAD_BYTES, 0);
+    const m = /^ {2}"state": "([a-z ]+)"/m.exec(buf.toString('utf8', 0, n));
+    return m ? m[1] : null;
+  } catch { return null; } finally {
+    if (fd !== null) { try { fs.closeSync(fd); } catch { /* closed */ } }
+  }
+}
+
+// The state of every record (id, state, file mtime), from 4 KB of each file: a fresh process (every tool call) does
+// not parse hundreds of records to find the few it needs. The tray app also keeps the result per file between calls.
+const stateCache = { dir: '', files: new Map() };
+function scanStates() {
+  const d = dir();
+  if (stateCache.dir !== d) Object.assign(stateCache, { dir: d, files: new Map() });
+  let names = [];
+  try { names = fs.readdirSync(d).filter((n) => n.endsWith('.json')); } catch { stateCache.files.clear(); return []; }
+  const out = [];
+  const seen = new Set();
+  for (const n of names) {
+    const id = n.slice(0, -5);
+    if (!validId(id)) continue;
+    seen.add(id);
+    const f = path.join(d, n);
+    let st;
+    try { st = fs.statSync(f); } catch { continue; }
+    let had = stateCache.files.get(id);
+    if (!had || had.mtimeMs !== st.mtimeMs || had.size !== st.size) {
+      let state = peekState(f);
+      if (state === null) { const rec = read(id); state = rec ? String(rec.state || '') : null; }
+      if (state === null) continue;
+      had = { id, mtimeMs: st.mtimeMs, size: st.size, state };
+      stateCache.files.set(id, had);
+    }
+    out.push(had);
+  }
+  for (const id of stateCache.files.keys()) if (!seen.has(id)) stateCache.files.delete(id);
+  return out;
+}
+const readAll = (entries, keep) => entries.map((e) => read(e.id)).filter((r) => r && keep(r));
+// The parked job records, in full.
+const listParked = () => readAll(scanStates().filter((e) => e.state === 'parked'), (r) => r.state === 'parked');
+// In full: every job not finished, and the finished ones whose record changed in the last `finishedWithinMs` (a job's
+// record is written when it finishes, so this holds every job that finished in that time).
+const listRecent = ({ finishedWithinMs = 86400e3, now = Date.now() } = {}) => readAll(
+  scanStates().filter((e) => !FINISHED.has(e.state) || now - e.mtimeMs <= finishedWithinMs),
+  (r) => !FINISHED.has(r.state) || now - (r.finishedAt || 0) <= finishedWithinMs,
+);
+
 function newId() {
   for (;;) {
     const id = `${Date.now().toString(36)}-${crypto.randomBytes(2).toString('hex')}`;
@@ -111,12 +212,23 @@ function newId() {
 }
 
 // Finished jobs older than 7 days go, with their log and cancel files (and records whose runner is long gone).
+// A log or cancel file left without its record (the record went, the runner wrote one more line) goes too, once it is
+// older than the same 7 days.
 function prune(now = Date.now()) {
-  for (const j of list()) {
+  for (const j of listLight({ now })) {
     if (j.state === 'parked') continue; // a parked job may sleep for days between checks: it is never pruned
     const old = FINISHED.has(j.state) ? now - (j.finishedAt || j.createdAt || 0) > KEEP_MS : now - (j.createdAt || 0) > KEEP_MS && !fslock.alive(j.pid);
     if (!old) continue;
     for (const f of [jobFile(j.id), logFile(j.id), cancelFile(j.id)]) { try { fs.rmSync(f, { force: true }); } catch { /* next time */ } }
+  }
+  let names = [];
+  try { names = fs.readdirSync(dir()); } catch { return; }
+  const records = new Set(names.filter((n) => n.endsWith('.json')).map((n) => n.slice(0, -5)));
+  for (const n of names) {
+    const m = /^([a-z0-9-]{4,40})\.(log|cancel)$/.exec(n);
+    if (!m || records.has(m[1])) continue;
+    const f = path.join(dir(), n);
+    try { if (now - fs.statSync(f).mtimeMs > KEEP_MS) fs.rmSync(f, { force: true }); } catch { /* next time */ }
   }
 }
 
@@ -358,7 +470,7 @@ function reviveOne(job, env = process.env, { by = '', resumedAt = 0 } = {}) {
 }
 function reviveParked(env = process.env, opts = {}) {
   let n = 0;
-  for (const j of list()) if (j.state === 'parked' && reviveOne(j, env, opts)) n++;
+  for (const j of listParked()) if (reviveOne(j, env, opts)) n++;
   return n;
 }
 
@@ -540,7 +652,7 @@ function wakeNow(ids, { by = '', env = process.env } = {}) {
 function parkedOn(account) {
   const want = String(account || '').trim().toLowerCase();
   const acct = store.load().find((a) => a.name.toLowerCase() === want || (a.email || '').toLowerCase() === want) || null;
-  return { acct, jobs: acct ? list().filter((j) => j.state === 'parked' && j.account === acct.name).sort((a, b) => (a.wakeAt || 0) - (b.wakeAt || 0)) : [] };
+  return { acct, jobs: acct ? listParked().filter((j) => j.account === acct.name).sort((a, b) => (a.wakeAt || 0) - (b.wakeAt || 0)) : [] };
 }
 
 // ---- relay_wake ----
@@ -614,7 +726,7 @@ function poll({ job_ids: ids, cwd } = {}) {
   } else {
     if (!cwd || !path.isAbsolute(cwd)) return { text: 'Give job_ids, or cwd (an absolute project folder) to list that project\'s recent jobs.', isError: true };
     const here = path.resolve(cwd);
-    jobs = list().filter((j) => j.cwd === here).sort((a, b) => b.createdAt - a.createdAt).slice(0, LIST_LIMIT).map((j) => ({ id: j.id, job: j }));
+    jobs = listLight().filter((j) => j.cwd === here).sort((a, b) => b.createdAt - a.createdAt).slice(0, LIST_LIMIT).map((j) => ({ id: j.id, job: read(j.id) })).filter((x) => x.job);
     if (!jobs.length) return { text: `No background jobs in ${here} in the last 7 days.` };
   }
   const views = jobs.map(({ id, job }) => ({ id, v: job ? view(job) : null }));
@@ -827,5 +939,6 @@ module.exports = {
   wakeNow, wake, parkedOn, shortReport, lastManual, manualLine,
   workerRequest, withMeta, needsAction, needsActionLine, flagItems, flagStates, flagsLabel, ackOf, ack, ackStamp, callerIdentity, isErrorResult, start, poll, wait, cancel, notifyFinished, prune, read, update, list, view, describe,
   jobFile, cancelFile, logFile, dir, FINISHED, KEEP_MS, priorityOf,
+  listLight, listParked, listRecent, peekState,
   spawnRunner, runnerAlive, reviveOne, reviveParked, overdueMs, isOverdue, overdueGraceMs, logLine, codeHash, handOver, parkedRecord, planPark, adoptParked, cancelParked, newPark, watchLines,
 };

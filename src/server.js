@@ -67,16 +67,24 @@ function createServer({ shell = {}, takeovers = new Takeovers() } = {}) {
   let loginCancelled = false;
   let origin = '';
 
+  // Nothing is built for a panel that is not listening: `data` may be a function, called only when one is connected
+  // (the panel closes its event stream while it is hidden).
   const broadcast = (type, data = {}) => {
-    const msg = `data: ${JSON.stringify({ type, ...data })}\n\n`;
+    if (!clients.size) return;
+    const msg = `data: ${JSON.stringify({ type, ...(typeof data === 'function' ? data() : data) })}\n\n`;
     for (const c of clients) c.write(msg);
   };
+  // Every timer this server starts, so close() can stop them all at once (quitting must not wait for a tick).
+  const timers = new Set();
+  let closed = false;
+  const every = (ms, fn) => { const t = setInterval(fn, ms); t.unref?.(); timers.add(t); return t; };
+  const later = (ms, fn) => { const t = setTimeout(() => { timers.delete(t); if (!closed) fn(); }, ms); t.unref?.(); timers.add(t); return t; };
 
   // Parked background jobs (RELAY_PARK): no worker is held, but each card lists the ones that last ran on it.
   // A parked job whose wake is overdue (core/jobs.js isOverdue) is marked, for the card's WAKE OVERDUE badge.
   const parkedJobs = () => {
     try {
-      return jobs.list().filter((j) => j.state === 'parked').map((j) => ({
+      return jobs.listLight().filter((j) => j.state === 'parked').map((j) => ({
         id: j.id, account: j.account || null, title: j.title || j.project || '', project: j.project || '', wakeAt: j.wakeAt || null, wakes: j.wakes || 0,
         overdueMin: jobs.isOverdue(j) ? Math.round(jobs.overdueMs(j) / 60000) : 0,
       }));
@@ -87,7 +95,7 @@ function createServer({ shell = {}, takeovers = new Takeovers() } = {}) {
   const manualChecks = () => {
     const out = [];
     try {
-      for (const j of jobs.list()) {
+      for (const j of jobs.listLight()) {
         for (const m of Array.isArray(j.manualChecks) ? j.manualChecks : []) {
           if (Date.now() - (m.at || 0) > 86400e3) continue;
           out.push({ id: j.id, title: j.title || j.project || '', account: m.account || j.account || null, at: m.at, state: m.state || 'requested', outcome: m.outcome || '', short: m.short || '', note: m.note || '', finishedAt: m.finishedAt || null, jobState: j.state });
@@ -99,14 +107,17 @@ function createServer({ shell = {}, takeovers = new Takeovers() } = {}) {
   // The panel's Recent list (from the project ledgers), each run with the flags still open on its job: a flag the
   // leader resolved with relay_ack loses its warning badge. A run without a job record (relay_run, or a job pruned
   // after 7 days) keeps the flags its ledger entry has.
-  const recentRuns = () => memory.recentRuns().map((r) => {
+  const recentRuns = () => {
+    let light = null;
+    return memory.recentRuns().map((r) => {
     if (!r.flags || !r.jobId) return r;
     let job = null;
-    try { job = jobs.read(r.jobId); } catch { /* keep the entry's flags */ }
+    try { light = light || new Map(jobs.listLight().map((j) => [j.id, j])); job = light.get(r.jobId) || null; } catch { /* keep the entry's flags */ }
     if (!job) return r;
     const open = r.flags.filter((f) => !jobs.ackOf(job, f));
     return { ...r, flags: open.length ? open : undefined };
-  });
+    });
+  };
   // Worker health checks (core/health.js): the newest record per account, and which accounts are being checked now.
   const healthBusy = new Set();
   const healthView = (name) => {
@@ -118,7 +129,7 @@ function createServer({ shell = {}, takeovers = new Takeovers() } = {}) {
   // The projects to check: those with health_checks that had a job in the last 7 days or were checked before.
   const healthProjects = () => {
     const cwds = new Set();
-    try { for (const j of jobs.list()) if (j.cwd) cwds.add(j.cwd); } catch { /* none */ }
+    try { for (const j of jobs.listLight()) if (j.cwd) cwds.add(j.cwd); } catch { /* none */ }
     try { for (const r of Object.values(require('./core/fslock').readJson(health.file(), {}) || {})) if (r.cwd) cwds.add(r.cwd); } catch { /* none */ }
     return [...cwds];
   };
@@ -210,7 +221,8 @@ function createServer({ shell = {}, takeovers = new Takeovers() } = {}) {
   let cli = { checkedAt: 0, loggedIn: false, email: '' };
   let cliProbing = false;
   function probeCli() {
-    if (cliProbing || Date.now() - cli.checkedAt < 60000 || removed) return;
+    // a whole `claude auth status`: at most every 5 minutes, and only when the panel asks for the state
+    if (cliProbing || Date.now() - cli.checkedAt < 5 * 60000 || removed || closed) return;
     cliProbing = true;
     authStatus(store.newAccount('main', setup.hubDir()))
       .then((info) => { cli = { checkedAt: Date.now(), loggedIn: !!info.loggedIn, email: info.email || '' }; })
@@ -262,7 +274,7 @@ function createServer({ shell = {}, takeovers = new Takeovers() } = {}) {
     };
   };
 
-  const pushAccounts = () => broadcast('accounts', { accounts: publicAccounts(), ...leaderView() });
+  const pushAccounts = () => broadcast('accounts', () => ({ accounts: publicAccounts(), ...leaderView() }));
 
   // The desktop app puts the signed-in e-mail and account UUID in every session's environment; hooks and the MCP
   // tool forward them here, so Relay knows who the leader is, including right after you switch accounts.
@@ -295,10 +307,10 @@ function createServer({ shell = {}, takeovers = new Takeovers() } = {}) {
     const todo = usage.stale(maxAgeMs, names, { recheck });
     if (!todo.length) return Promise.resolve();
     const runs = todo.map((n) => usage.refresh(n, { recheck }));
-    broadcast('usage', { accounts: publicAccounts() });
-    return Promise.all(runs.map((p) => p.catch(() => {}).finally(() => broadcast('usage', { accounts: publicAccounts() }))));
+    broadcast('usage', () => ({ accounts: publicAccounts() }));
+    return Promise.all(runs.map((p) => p.catch(() => {}).finally(() => broadcast('usage', () => ({ accounts: publicAccounts() })))));
   }
-  takeovers.on('update', (jobs) => broadcast('jobs', { jobs, accounts: publicAccounts() }));
+  takeovers.on('update', (jobs) => broadcast('jobs', () => ({ jobs, accounts: publicAccounts() })));
   takeovers.on('notify', (n) => {
     broadcast('notify', { notice: { ...n, accounts: undefined } });
     shell.notify?.(n, publicAccounts());
@@ -474,14 +486,14 @@ function createServer({ shell = {}, takeovers = new Takeovers() } = {}) {
       for (const k of ['thread', 'title', 'agent', 'model', 'effort', 'priority', 'account']) if (args[k] === '' || args[k] == null) delete args[k];
       const r = await jobs.start(args, { via: 'panel' });
       if (!r.job) throw new Error(r.text);
-      broadcast('runs', { runs: memory.listRuns(), recent: recentRuns(), accounts: publicAccounts() });
+      broadcast('runs', () => ({ runs: memory.listRuns(), recent: recentRuns(), accounts: publicAccounts() }));
       return { ok: true, id: r.job.id, text: r.text };
     },
     // Recent project folders (ledgers and job records), newest first.
     'POST /api/projects': () => {
       const seen = new Map();
       try { for (const p of memory.recentProjects(20)) seen.set(p.cwd, Math.max(seen.get(p.cwd) || 0, p.at)); } catch { /* none */ }
-      try { for (const j of jobs.list()) if (j.cwd && fs.existsSync(j.cwd)) seen.set(j.cwd, Math.max(seen.get(j.cwd) || 0, j.createdAt || 0)); } catch { /* none */ }
+      try { for (const j of jobs.listLight()) if (j.cwd && fs.existsSync(j.cwd)) seen.set(j.cwd, Math.max(seen.get(j.cwd) || 0, j.createdAt || 0)); } catch { /* none */ }
       return { folders: [...seen].sort((a, b) => b[1] - a[1]).slice(0, 15).map(([cwd]) => cwd) };
     },
     // What the dialog needs to know about a folder: whether it exists, whether its project requires a scope, its threads.
@@ -670,7 +682,8 @@ function createServer({ shell = {}, takeovers = new Takeovers() } = {}) {
       clients.add(res);
       refreshUsage({ maxAgeMs: 20000 }); // the panel was just opened: show fresh numbers
       const keepAlive = setInterval(() => res.write(': ping\n\n'), 25000);
-      req.on('close', () => { clearInterval(keepAlive); clients.delete(res); });
+      timers.add(keepAlive);
+      req.on('close', () => { clearInterval(keepAlive); timers.delete(keepAlive); clients.delete(res); });
       return;
     }
 
@@ -709,20 +722,20 @@ function createServer({ shell = {}, takeovers = new Takeovers() } = {}) {
           if (r.adopted.length || r.revived.length) pushAccounts();
         } catch { /* the next round tries again */ }
       };
-      setTimeout(() => settle().then(() => refreshUsage()), 1500).unref();
+      later(1500, () => settle().then(() => refreshUsage()));
       // Live while someone is looking (panel visible): re-read anything older than a minute. Otherwise stay quiet:
       // every account is only re-read when its last reading is 4 minutes old. On a computer that is very busy (load
       // well above its number of cores) readings are spaced out further: each one starts a whole Claude Code.
       const watching = () => (shell.isPanelVisible ? !!shell.isPanelVisible() : clients.size > 0);
       const strained = () => os.loadavg()[0] > 2 * os.cpus().length;
-      setInterval(() => refreshUsage({ maxAgeMs: (watching() ? 60 : 4 * 60) * 1000 * (strained() ? 3 : 1) }), 30 * 1000).unref();
-      setInterval(settle, 30 * 60 * 1000).unref();
-      setInterval(syncLeaderFromDesktop, 10 * 1000).unref();
+      every(30 * 1000, () => refreshUsage({ maxAgeMs: (watching() ? 60 : 4 * 60) * 1000 * (strained() ? 3 : 1) }));
+      every(30 * 60 * 1000, settle);
+      every(10 * 1000, syncLeaderFromDesktop);
       // Keep each worker account's settings (your settings + the commands workers may run) current.
-      setTimeout(() => { if (!removed) { setup.syncAllAccounts(); connect.refreshSkill(); } }, 300).unref();
-      setInterval(() => { if (!removed) setup.syncAllAccounts(); }, 20 * 1000).unref();
-      setTimeout(syncLeaderFromDesktop, 500).unref();
-      setTimeout(probeCli, 800).unref();
+      later(300, () => { if (!removed) { setup.syncAllAccounts(); connect.refreshSkill(); } });
+      every(20 * 1000, () => { if (!removed) setup.syncAllAccounts(); });
+      later(500, syncLeaderFromDesktop);
+      later(800, probeCli);
 
       // Parked jobs must wake even after a restart: a runner is started for any that has none (and checked again
       // every minute, in case one dies).
@@ -738,35 +751,55 @@ function createServer({ shell = {}, takeovers = new Takeovers() } = {}) {
         lastRevive = now;
         try { jobs.reviveParked(process.env, { by, resumedAt }); } catch { /* next round */ }
       };
-      setTimeout(revive, 2000).unref();
-      setInterval(revive, 60 * 1000).unref();
+      later(2000, revive);
+      every(60 * 1000, revive);
       try {
         const { powerMonitor } = process.versions.electron ? require('electron') : {};
         if (powerMonitor) {
           powerMonitor.on('resume', () => {
             resumedAt = Date.now();
             // the runners' own check first; then whatever is still overdue and has no live runner
-            setTimeout(() => revive('tray (system wake)'), 30 * 1000).unref();
+            later(30 * 1000, () => revive('tray (system wake)'));
           });
         }
       } catch { /* not in Electron: the clock check above */ }
       // Worker health: every 30 minutes, the accounts not checked for 6 hours in each project with health_checks.
-      setTimeout(() => { if (!removed) runHealth().catch(() => {}); }, 5 * 60 * 1000).unref();
-      setInterval(() => { if (!removed) runHealth().catch(() => {}); }, 30 * 60 * 1000).unref();
+      later(5 * 60 * 1000, () => { if (!removed) runHealth().catch(() => {}); });
+      every(30 * 60 * 1000, () => { if (!removed) runHealth().catch(() => {}); });
+      // Finished job records (and their logs) older than the 7-day retention go: once a while after the start, then hourly.
+      later(10 * 60 * 1000, () => { try { jobs.prune(); } catch { /* next hour */ } });
+      every(60 * 60 * 1000, () => { try { jobs.prune(); } catch { /* next hour */ } });
 
+      // Jobs handed to workers: the menu-bar count follows their status within 2 s. The panel (when it listens) hears
+      // about a new job, a status or worker change, a park or an ack at once; a job's newest output line alone at
+      // most every 6 s.
       let runsSig = '';
-      setInterval(() => {
+      let linesSig = '';
+      let linesAt = 0;
+      every(2000, () => {
         if (removed) return;
         const runs = memory.listRuns();
-        const sig = JSON.stringify([runs.map((r) => [r.id, r.status, r.account, r.lastLine]), parkedJobs().map((j) => [j.id, j.account, j.wakeAt]), jobs.ackStamp()]);
-        if (sig !== runsSig) {
-          runsSig = sig;
-          broadcast('runs', { runs, recent: recentRuns(), accounts: publicAccounts() });
-          shell.onRuns?.(runs); // the menu-bar count includes jobs handed to workers, not only takeovers
-        }
-      }, 2000).unref();
+        const sig = JSON.stringify([runs.map((r) => [r.id, r.status, r.account]), parkedJobs().map((j) => [j.id, j.account, j.wakeAt]), jobs.ackStamp()]);
+        const lines = JSON.stringify(runs.map((r) => [r.id, r.lastLine]));
+        const now = Date.now();
+        if (sig !== runsSig) shell.onRuns?.(runs); // the menu-bar count includes jobs handed to workers, not only takeovers
+        if (sig === runsSig && (lines === linesSig || now - linesAt < 6000)) return;
+        runsSig = sig;
+        linesSig = lines;
+        linesAt = now;
+        broadcast('runs', () => ({ runs, recent: recentRuns(), accounts: publicAccounts() }));
+      });
 
-      resolve({ url: `${origin}/?t=${uiToken}`, origin, takeovers, refreshUsage, close: () => server.close() });
+      // Quitting: every timer stops, open event streams end and the port closes, so nothing keeps the app alive.
+      const close = () => {
+        closed = true;
+        for (const t of timers) { clearTimeout(t); clearInterval(t); }
+        timers.clear();
+        for (const c of clients) { try { c.end(); } catch { /* gone */ } }
+        clients.clear();
+        try { server.close(); server.closeAllConnections?.(); } catch { /* already closed */ }
+      };
+      resolve({ url: `${origin}/?t=${uiToken}`, origin, takeovers, refreshUsage, close, timerCount: () => timers.size, clientCount: () => clients.size });
     });
   });
 }
