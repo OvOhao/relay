@@ -21,8 +21,11 @@
 // Watch probes (core/probe.js): while a job parked with a probe sleeps, this runner runs the probe every interval
 // (a plain subprocess, no model call), keeps each result in the record (probeLog) and wakes the job early, through the
 // same handover, as soon as the probe's output changes (a run started or ended, a state field or the exit code
-// changed). The park's wake time is then only a fallback. After FAIL_LIMIT failures in a row the probe stops and the
-// timer (the worker's own estimate) wakes the job. Every wake records why it happened (wakeLog[].why).
+// changed). The park's wake time is then only a fallback. Only exit 0 is a reading: a non-zero exit is a failure,
+// whatever it prints. Connection failures (ssh exit 255, timeouts) retry with backoff and count only after 30 minutes;
+// after FAIL_LIMIT command failures in a row the probe is blind: the project's probe takes over a worker's own command
+// when there is one, else the timer (the worker's own estimate) wakes the job, the record keeps probeBlind and the
+// next wake prompt tells the worker why its command failed. Every wake records why it happened (wakeLog[].why).
 
 const fs = require('fs');
 delete process.env.ELECTRON_RUN_AS_NODE; // set only so the tray app's binary runs this file as Node; workers must not inherit it
@@ -95,7 +98,11 @@ function makeProber(start) {
       if (controller.signal.aborted) return null;
       const at = Date.now();
       nextAt = at + spec.intervalMs;
-      const sig = res.failed ? null : probe.signature(res, spec);
+      // a non-zero exit is a failure whatever the output (core/probe.js failureOf): a 'transient' one (the connection)
+      // or a 'command' one (the command is broken or cannot run in the read-only sandbox); only exit 0 is a reading
+      const fail = probe.failureOf(res);
+      const sig = fail || res.failed ? null : probe.signature(res, spec);
+      if (!fail && !sig) return null; // cancelled
       // a reading kept by other output readers (before a promotion) is not compared: this one is a new baseline
       const cmp = sig && spec.last && spec.last.parser === probe.PARSER ? probe.compare(spec.last.sig, sig) : null;
       // queue waits: first seen queued -> first seen running or ended (per run key; counts are no runs)
@@ -111,29 +118,121 @@ function makeProber(start) {
       }
       let result = null;
       let entry = null;
+      const summaryIds = (c) => (c.relaySummary && Array.isArray(c.relaySummary.run_ids) ? c.relaySummary.run_ids : []);
+      // The project's probe takes over from the worker's own command (once per park). The record to write, or null
+      // (no project probe for it: `fbWhy` says why).
+      let fbWhy = '';
+      const switchToProject = (c, pr, patch, why, failInfo = null) => {
+        if (pr.source !== 'worker' || !config || !config.watchProbe || pr.switchTried) { fbWhy = config && config.watchProbe ? (pr.switchTried ? 'it was already tried in this park' : 'this is the project\'s probe') : 'the project has no watch_probe'; return null; }
+        pr.switchTried = true;
+        const fb = probe.projectFallback({ config, runIds: pr.runIds || [], report: c.report || '', summaryRunIds: summaryIds(c) });
+        if (!fb.probe) {
+          fbWhy = fb.why;
+          if (/needs run ids/.test(fb.why || '')) Object.assign(patch, { noRunIds: true, flagAt: { ...(c.flagAt || {}), [probe.NO_IDS_ITEM]: at } });
+          return null;
+        }
+        const next = {
+          ...fb.probe, status: 'active', since: at, intervalMs: probe.secMs(fb.probe.intervalSec), timeoutMs: fb.probe.timeoutSec * 1000,
+          timerAt: pr.timerAt, last: null, first: null, failures: 0, count: pr.count, queuedSince: {}, switchedFrom: pr.cmd,
+        };
+        patch.probeSwitch = { at, from: pr.cmd, to: next.cmd, why, ...(failInfo ? { fail: failInfo } : {}) };
+        patch.parkNote = `${c.parkNote || ''} Switched to the project's probe: ${why}.`.trim();
+        patch.probeBlind = null;
+        entry.decision = 'switched to the project probe';
+        entry.why = why;
+        result = { switched: true, note: `${why}: watching with the project's probe instead: ${next.cmd}` };
+        nextAt = at; // its baseline at once
+        return { ...c, ...patch, probe: next, probeLog: [...(c.probeLog || []), entry].slice(-probe.LOG_KEEP) };
+      };
       const done = jobs.update(id, (c) => {
         if (c.state !== 'parked' || c.pid !== process.pid || !c.probe) return null;
         const pr = { ...c.probe, count: (c.probe.count || 0) + 1, queuedSince: since };
         const patch = {};
         entry = { at, exit: res.exit, ms: res.ms, hash: sig ? sig.hash : null, out: sig ? sig.outHash : null };
-        if (res.failed) {
-          pr.failures = (pr.failures || 0) + 1;
-          pr.lastFailure = res.failed;
-          entry.failed = res.failed;
+        if (fail) {
+          const failInfo = { at, kind: fail.kind, exit: fail.exit, line: fail.line, reason: fail.reason, readOnly: !!fail.readOnly };
+          pr.lastFailure = fail.reason;
+          pr.lastFail = failInfo;
+          pr.failSince = pr.failSince || at;
+          entry.failed = fail.reason;
+          entry.kind = fail.kind;
           entry.decision = 'failed';
-          if (pr.failures >= probe.FAIL_LIMIT) {
-            pr.status = 'failed';
-            pr.stopWhy = `${pr.failures} failures in a row, last: ${res.failed}`;
+          let blindWhy = '';
+          if (fail.kind === 'transient') {
+            // the connection, not the command: retry sooner with backoff; blind only once it lasts (awake time)
+            pr.transient = (pr.transient || 0) + 1;
+            pr.transientSince = pr.transientSince || at;
+            const retryMs = probe.retryDelayMs(pr.transient, spec.intervalMs);
+            nextAt = at + retryMs;
+            entry.decision = `connection failed: retry in ${Math.max(1, Math.round(retryMs / park.minuteMs()))} min`;
+            const awakeMs = at - pr.transientSince - probe.sleptSince(c.sleepGaps, pr.transientSince);
+            if (pr.transient >= probe.FAIL_LIMIT && awakeMs >= probe.TRANSIENT_LIMIT_MIN * park.minuteMs()) {
+              blindWhy = `the connection failed for ${Math.round(awakeMs / park.minuteMs())} min (${pr.transient} tries; last: ${fail.line || fail.reason})`;
+            }
+          } else {
+            pr.failures = (pr.failures || 0) + 1;
+            // a command that read the status before (exit 0) and now fails is a change (e.g. qstat on a job that has
+            // left the queue): the job wakes, as it did when exit codes were readings
+            if (pr.last && pr.last.exit === 0 && fail.exit != null && !res.failed && pr.failures === 1) {
+              const why = `probe exit code 0 → ${fail.exit} (the watch command now fails: ${fail.line || fail.reason})`;
+              entry.decision = 'wake';
+              entry.why = why;
+              pr.changes = (pr.changes || 0) + 1;
+              Object.assign(patch, { wakeAt: at, wakeWhy: why, wakeTrigger: 'probe' });
+              result = { wake: why };
+            } else if (pr.failures >= probe.FAIL_LIMIT) {
+              blindWhy = `the watch command failed ${pr.failures} times in a row (${fail.exit != null ? `exit ${fail.exit}` : fail.reason.split(':')[0]}${fail.line ? `: ${fail.line}` : ''})`;
+            }
+          }
+          if (blindWhy && !result) {
+            const switched = switchToProject(c, pr, patch, blindWhy, pr.source === 'worker' ? failInfo : null);
+            if (switched) return switched;
+            // no project probe to switch to: blind. The timer (the worker's own estimate, not ×3) wakes the job;
+            // a command error stops the probe, a connection problem keeps retrying at the longest backoff
+            const prev = c.probeBlind && c.probeBlind.cmd === pr.cmd ? c.probeBlind : null;
+            const blind = { since: prev ? prev.since : pr.failSince, at: prev && prev.parkedAt === c.parkedAt ? prev.at : at, parkedAt: c.parkedAt, kind: fail.kind, reason: blindWhy.length > 200 ? `${blindWhy.slice(0, 199)}…` : blindWhy, cmd: pr.cmd, source: pr.source };
+            const first = !(prev && prev.parkedAt === c.parkedAt);
+            patch.probeBlind = blind;
+            if (!prev) patch.flagAt = { ...(patch.flagAt || c.flagAt || {}), [probe.PROBE_BLIND_ITEM]: blind.since };
             const timerAt = Math.max(at, Math.min(c.wakeAt, pr.timerAt || c.wakeAt));
             patch.wakeAt = timerAt;
-            entry.decision = 'gave up: the timer wakes the job';
-            result = { target: timerAt, note: `the watch probe failed ${pr.failures} times in a row (${res.failed}); the timer wakes the job at ${new Date(timerAt).toISOString()}` };
+            if (fail.kind === 'command') {
+              pr.status = 'failed';
+              pr.stopWhy = `${pr.failures} failures in a row, last: ${fail.reason}`;
+              entry.decision = 'gave up: the timer wakes the job';
+            } else {
+              pr.blind = true;
+              entry.decision = `${entry.decision}; blind: the timer wakes the job`;
+            }
+            if (first) {
+              patch.parkNote = `${c.parkNote || ''} Probe blind: ${blindWhy}${fbWhy ? ` (no project probe takes over: ${fbWhy})` : ''}; the timer wakes the job at ${park.localTime(timerAt)}.`.trim();
+              result = { target: timerAt, note: `the watch probe is blind: ${blindWhy}; the timer wakes the job at ${new Date(timerAt).toISOString()}${fbWhy ? ` (no project probe takes over: ${fbWhy})` : ''}` };
+            } else {
+              result = { target: timerAt };
+            }
           }
         } else {
+          // a command that failed (exit non-zero) and now reads exit 0, with no reading before it in this park: that
+          // exit code change is the news (e.g. `test -f done.flag` while the run is going)
+          const wasFail = pr.lastFail && pr.lastFail.kind === 'command' && pr.lastFail.exit != null && !pr.last;
+          const failedExit = wasFail ? pr.lastFail.exit : null;
           pr.failures = 0;
+          pr.transient = 0;
+          pr.transientSince = null;
+          pr.failSince = null;
+          pr.lastFail = null;
+          pr.blind = false;
+          if (c.probeBlind) patch.probeBlind = null;
           pr.last = { parser: probe.PARSER, at, exit: res.exit, sig: { exit: sig.exit, states: sig.states, ends: sig.ends }, counts: sig.counts, hash: sig.hash, out: String(res.out || '').slice(-2000) };
           if (!pr.first) pr.first = { at, hash: sig.hash, counts: sig.counts };
-          if (cmp && cmp.changed) {
+          if (wasFail) {
+            const why = `probe exit code ${failedExit} → 0`;
+            entry.decision = 'wake';
+            entry.why = why;
+            pr.changes = (pr.changes || 0) + 1;
+            Object.assign(patch, { wakeAt: at, wakeWhy: why, wakeTrigger: 'probe' });
+            result = { wake: why };
+          } else if (cmp && cmp.changed) {
             entry.decision = 'wake';
             entry.why = cmp.why;
             pr.changes = (pr.changes || 0) + 1;
@@ -161,25 +260,11 @@ function makeProber(start) {
           if (pr.source === 'worker' && !probe.hasRunStates(sig) && !result) {
             pr.noStates = (pr.noStates || 0) + 1;
             if (pr.noStates >= probe.SWITCH_AFTER && config && config.watchProbe && !pr.switchTried) {
-              pr.switchTried = true;
-              const fb = probe.projectFallback({ config, runIds: pr.runIds || [], report: c.report || '', summaryRunIds: c.relaySummary && Array.isArray(c.relaySummary.run_ids) ? c.relaySummary.run_ids : [] });
               const why = `${pr.noStates} readings of the worker's watch command found no run states`;
-              if (fb.probe) {
-                const next = {
-                  ...fb.probe, status: 'active', since: at, intervalMs: probe.secMs(fb.probe.intervalSec), timeoutMs: fb.probe.timeoutSec * 1000,
-                  timerAt: pr.timerAt, last: null, first: null, failures: 0, count: pr.count, queuedSince: {}, switchedFrom: pr.cmd,
-                };
-                patch.probeSwitch = { at, from: pr.cmd, to: next.cmd, why };
-                patch.parkNote = `${c.parkNote || ''} Switched to the project's probe: ${why}.`.trim();
-                entry.decision = 'switched to the project probe';
-                entry.why = why;
-                result = { switched: true, note: `${why}: watching with the project's probe instead: ${next.cmd}` };
-                nextAt = at; // its baseline at once
-                return { ...c, ...patch, probe: next, probeLog: [...(c.probeLog || []), entry].slice(-probe.LOG_KEEP) };
-              }
-              patch.parkNote = `${c.parkNote || ''} ${why}, and the project's probe cannot take over: ${fb.why}.`.trim();
-              if (/needs run ids/.test(fb.why || '')) Object.assign(patch, { noRunIds: true, flagAt: { ...(c.flagAt || {}), [probe.NO_IDS_ITEM]: at } });
-              result = { note: `${why}; the project's probe cannot take over: ${fb.why}` };
+              const switched = switchToProject(c, pr, patch, why);
+              if (switched) return switched;
+              patch.parkNote = `${c.parkNote || ''} ${why}, and the project's probe cannot take over: ${fbWhy}.`.trim();
+              result = { note: `${why}; the project's probe cannot take over: ${fbWhy}` };
             }
           }
         }
@@ -187,7 +272,7 @@ function makeProber(start) {
       });
       if (!done) return { gone: true };
       try { probe.recordQueueWaits(cur.cwd, samples); } catch (e) { log('could not keep the queue waits:', e.message); }
-      log(`probe: exit ${res.exit}${res.failed ? ` FAILED (${res.failed})` : ''}, ${res.ms} ms, ${entry.decision}${entry.why ? `: ${entry.why}` : ''}`);
+      log(`probe: exit ${res.exit}${fail ? ` FAILED (${fail.kind}: ${fail.reason})` : ''}, ${res.ms} ms, ${entry.decision}${entry.why ? `: ${entry.why}` : ''}`);
       if (result && result.note) log(result.note);
       return result;
     },
@@ -335,12 +420,17 @@ async function main() {
           // why it wakes: a manual check, the watch probe's change, the timer (a fallback when a probe watched)
           const pr = c.probe;
           const trigger = manual ? 'manual' : c.wakeTrigger === 'probe' ? 'probe' : 'timer';
+          const blind = probe.blindNow(c) ? c.probeBlind : null;
           const why = manual ? 'manual progress check' : c.wakeTrigger === 'probe' && c.wakeWhy ? c.wakeWhy
-            : pr && pr.status === 'active' ? 'fallback timer (the watch probe saw no change)'
-              : pr && pr.status === 'failed' ? `timer (the watch probe stopped: ${pr.stopWhy || 'failed'})` : 'timer';
+            : pr && pr.status === 'active' && blind ? `timer (the watch probe is blind: ${blind.reason})`
+              : pr && pr.status === 'active' ? 'fallback timer (the watch probe saw no change)'
+                : pr && pr.status === 'failed' ? `timer (the watch probe stopped: ${pr.stopWhy || 'failed'})` : 'timer';
           const entry = {
             wake: n, wakeAt: dueAt, wokeAt, lateMs: wokeAt - dueAt, ...(c.wakeDueAt && c.wakeDueAt !== c.wakeAt ? { retryAt: c.wakeAt } : {}), runner: process.pid, ...(c.revivedAt && c.revivedAt > (c.parkedAt || 0) ? { revived: true } : {}),
-            trigger, why, ...(pr ? { probe: { count: pr.count || 0, status: pr.status } } : {}),
+            trigger, why, ...(pr ? { probe: { count: pr.count || 0, status: pr.status, source: pr.source || null } } : {}),
+            // what happened to the watch probe in this park: Relay replaced the worker's command, or it went blind
+            ...(c.probeSwitch ? { probeSwitch: { from: c.probeSwitch.from, to: c.probeSwitch.to, why: c.probeSwitch.why } } : {}),
+            ...(blind ? { probeBlind: { kind: blind.kind, reason: blind.reason, since: blind.since } } : {}),
             ...(manual ? { manual: true, kind: 'manual check', by: manual.by || null, askedAt: manual.at, scheduledAt: manual.scheduledAt || null } : {}),
           };
           const checks = Array.isArray(c.manualChecks) ? c.manualChecks.map((m) => (manual && m.at === manual.at ? { ...m, state: 'running', wake: n, wokeAt } : m)) : c.manualChecks;
@@ -364,7 +454,19 @@ async function main() {
             if (fb && fb.probe) projectCmd = fb.probe.cmd;
           }
         } catch { /* no project probe */ }
-        wake = { manual: !!manual, manualReq: manual, sessionId: cur.sessionId, account: cur.account, provider: cur.provider, n, final: n >= park.maxWakes(), files: cur.files || [], jobId: id, report: cur.report || '', context: cur.context || null, handoffs: cur.handoffs || 0, sessions: cur.sessions || [], dueAt: cur.lastWake.wakeAt, wokeAt, lateMs: cur.lastWake.lateMs, why: cur.lastWake.why, watch: !!cur.probe, probeOut: lastOut, probeSwitch: cur.probeSwitch || null, allowCmds: projectCmd ? [projectCmd] : [] };
+        // the worker's own watch command failed as a command (not a connection problem) in this park: the wake prompt
+        // says why, so the next park line can fix it (watch: project, or a command that only reads)
+        let probeFail = '';
+        try {
+          const sw = cur.probeSwitch && cur.probeSwitch.fail ? cur.probeSwitch : null;
+          const f = sw ? sw.fail : cur.probe && cur.probe.source === 'worker' && cur.probe.lastFail ? cur.probe.lastFail : null;
+          if (f && f.kind === 'command' && (sw || cur.lastWake.trigger !== 'probe')) {
+            let hasProject = !!(cur.probe && cur.probe.source === 'project');
+            if (!hasProject) { try { const pc = require('./core/project').loadConfig(cur.cwd); hasProject = !!(pc.config && pc.config.watchProbe); } catch { /* none */ } }
+            probeFail = probe.steerLine(f, { cmd: sw ? sw.from : cur.probe.cmd, hasProject });
+          }
+        } catch { /* only a hint */ }
+        wake = { manual: !!manual, manualReq: manual, probeFail, sessionId: cur.sessionId, account: cur.account, provider: cur.provider, n, final: n >= park.maxWakes(), files: cur.files || [], jobId: id, report: cur.report || '', context: cur.context || null, handoffs: cur.handoffs || 0, sessions: cur.sessions || [], dueAt: cur.lastWake.wakeAt, wokeAt, lateMs: cur.lastWake.lateMs, why: cur.lastWake.why, watch: !!cur.probe, probeOut: lastOut, probeSwitch: cur.probeSwitch || null, allowCmds: projectCmd ? [projectCmd] : [] };
         log(manual ? `waking (manual progress check${manual.by ? ` asked for by ${manual.by}` : ''}):` : 'waking:', n, 'on', cur.account || '?', 'code', BOOT_CODE, `due ${new Date(cur.lastWake.wakeAt).toISOString()}, late ${Math.round(cur.lastWake.lateMs / 1000)} s; why: ${cur.lastWake.why}`);
         releaseAwake();
         // the check itself: kept awake until it ends (the runner may park again and sleep in this same process)

@@ -79,16 +79,16 @@ const parkedNo = (id, n) => { const r = rec(id); return r && r.state === 'parked
 
 test('a watch probe that flips wakes the job within one probe interval, long before the fallback timer', async () => {
   // park 120 min with a probe: fallback 360 min (72 s here); the worker's command is probed every 300 "s" (1 s here)
-  const s = sandbox({ w1: ['park:120', 'ok'] }, { tail: ' | watch: test -f done.flag' });
+  const s = sandbox({ w1: ['park:120', 'ok'] }, { tail: ' | watch: test -f done.flag && echo done || echo pending' });
   const id = jobId((await toolCall('relay_start', { task: 'launch', cwd: s.project, title: 'Flip' })).text);
   const p = await until(() => { const r = parkedNo(id, 0); return r && r.probe && r.probe.last ? r : null; });
   assert.equal(p.parkMinutes, 360);
   assert.equal(p.probe.source, 'worker');
   assert.equal(p.probeLog[0].decision, 'baseline');
-  assert.equal(p.probeLog[0].exit, 1);
+  assert.equal(p.probeLog[0].exit, 0);
   await until(() => (rec(id).probeLog || []).some((e) => e.decision === 'unchanged'));
   const poll = await toolCall('relay_poll', { job_ids: [id] });
-  assert.match(poll.text, /Watch probe \(watching\): `test -f done\.flag`/);
+  assert.match(poll.text, /Watch probe \(watching\): `test -f done\.flag && echo done \|\| echo pending`/);
   assert.match(poll.text, /Park plan: woken by .*360 min; the worker asked for 120\): fallback timer 3× the estimate; watching/);
   const flipAt = Date.now();
   fs.writeFileSync(path.join(s.project, 'done.flag'), '');
@@ -96,13 +96,27 @@ test('a watch probe that flips wakes the job within one probe interval, long bef
   assert.equal(done.state, 'done');
   const w = done.wakeLog[0];
   assert.equal(w.trigger, 'probe');
-  assert.match(w.why, /probe exit code 1 → 0/);
+  assert.match(w.why, /"done" count 0 → 1/);
   assert.ok(w.wokeAt - flipAt < 1000 + 600, `woke ${w.wokeAt - flipAt} ms after the flip (interval 1000 ms)`);
   assert.ok(w.wokeAt < done.parkedAt + 10000, 'nowhere near the 72 s fallback');
   assert.equal(done.probeLog[done.probeLog.length - 1].decision, 'wake');
   const inv = s.invocations();
-  assert.match(inv[1].prompt, /Woken because: probe exit code 1 → 0/);
-  assert.match(fs.readFileSync(jobsMod().logFile(id), 'utf8'), /handing over to a fresh runner .*the watch probe saw a change: probe exit code 1 → 0/);
+  assert.match(inv[1].prompt, /Woken because: .*"done" count 0 → 1/);
+  assert.doesNotMatch(inv[1].prompt, /Your watch command/, 'nothing to fix');
+  assert.match(fs.readFileSync(jobsMod().logFile(id), 'utf8'), /handing over to a fresh runner .*the watch probe saw a change: .*"done" count 0 → 1/);
+});
+
+test('a `test -f` probe exits 1 until the file appears: those exits are failures, but 1 → 0 before the limit still wakes the job', async () => {
+  const s = sandbox({ w1: ['park:120', 'ok'] }, { tail: ' | watch: test -f done.flag' });
+  const id = jobId((await toolCall('relay_start', { task: 'launch', cwd: s.project, title: 'TestF' })).text);
+  const p = await until(() => { const r = parkedNo(id, 0); return r && (r.probeLog || []).length ? r : null; });
+  assert.equal(p.probeLog[0].decision, 'failed', 'a non-zero exit is not a reading');
+  assert.equal(p.probeLog[0].kind, 'command');
+  assert.equal(p.probe.last, null);
+  fs.writeFileSync(path.join(s.project, 'done.flag'), '');
+  const done = await until(() => (['done', 'failed'].includes(rec(id).state) ? rec(id) : null));
+  assert.equal(done.wakeLog[0].trigger, 'probe');
+  assert.equal(done.wakeLog[0].why, 'probe exit code 1 → 0');
 });
 
 test('queued -> running -> done: the queue raises the fallback while queued, each start and end wakes the job, queue waits are kept', async () => {
@@ -143,10 +157,19 @@ test('a probe that keeps failing stops after 3 tries: the timer (the worker\'s o
   assert.equal(stopped.probeLog.length, 3);
   assert.match(stopped.probe.stopWhy, /3 failures in a row, last: the command could not run \(exit 127\)/);
   assert.ok(Math.abs(stopped.wakeAt - (stopped.parkedAt + 61 * 100)) < 300, 'back to the 61-minute timer');
+  const poll = await toolCall('relay_poll', { job_ids: [id] });
+  assert.match(poll.text, /Probe blind: the watch command failed 3 times in a row \(exit 127: .*\) \(since .*\); the timer wakes it at/);
+  assert.doesNotMatch(poll.text, /Needs action/, 'blind for minutes only: a note, not Needs action');
+  assert.match((await toolCall('relay_status', { cwd: s.project })).text, /PARKED.*probe blind: the watch command failed 3 times in a row/);
   const done = await until(() => (rec(id).state === 'done' ? rec(id) : null));
   assert.equal(done.wakeLog[0].trigger, 'timer');
   assert.match(done.wakeLog[0].why, /^timer \(the watch probe stopped: 3 failures in a row/);
-  assert.match(fs.readFileSync(jobsMod().logFile(id), 'utf8'), /the watch probe failed 3 times in a row/);
+  assert.match(fs.readFileSync(jobsMod().logFile(id), 'utf8'), /the watch probe is blind: the watch command failed 3 times in a row \(exit 127: .*command not found\)/);
+  // blind, without a project probe: the record, the wake log and the next wake prompt say so
+  assert.equal(stopped.probeBlind.kind, 'command');
+  assert.equal(stopped.probeBlind.source, 'worker');
+  assert.match(done.wakeLog[0].probeBlind.reason, /failed 3 times in a row \(exit 127/);
+  assert.match(s.invocations()[1].prompt, /Your watch command \(`no-such-status-command --json`\) failed (in the read-only probe sandbox|when Relay ran it as a watch probe): .*command not found; use a read-only command\./);
 });
 
 test('wakes without progress back off from the 2nd and put the job into Needs action at the 6th; progress resets it', async () => {
@@ -337,4 +360,78 @@ test('after a promotion with new output readers, a parked probe\'s first reading
   assert.equal(r.state, 'parked', 'not woken');
   assert.equal(r.probe.last.counts.ended, 1, 'the new readers see the run');
   await toolCall('relay_cancel', { job_ids: [id] });
+});
+
+test('a worker command that fails the same way every run (a write refused in the read-only sandbox) switches to the project probe after 3; the next wake tells the worker why', async () => {
+  const s = sandbox({ w1: ['park:120', 'ok'] }, { tail: ' | runs: r1 | watch: echo "sqlite3.OperationalError: attempt to write a readonly database" 1>&2; exit 1' });
+  fs.mkdirSync(path.join(s.project, '.relay'), { recursive: true });
+  fs.writeFileSync(path.join(s.project, '.relay', 'project.json'), JSON.stringify({ watch_probe: { cmd: 'cat status.json # {run_ids}', interval_sec: 300 } }));
+  const status = (st) => fs.writeFileSync(path.join(s.project, 'status.json'), JSON.stringify([{ id: 'r1', state: st }]));
+  status('queued');
+  const id = jobId((await toolCall('relay_start', { task: 'watch r1', cwd: s.project, title: 'ReadOnly', read_only: true })).text);
+  const sw = await until(() => { const r = rec(id); return r && r.probe && r.probe.source === 'project' && r.probe.last ? r : null; });
+  assert.deepEqual(sw.probeLog.map((e) => e.decision).slice(0, 4), ['failed', 'failed', 'switched to the project probe', 'baseline'], 'identical failures are not "unchanged"');
+  assert.match(sw.probeSwitch.why, /^the watch command failed 3 times in a row \(exit 1: sqlite3\.OperationalError: attempt to write a readonly database\)$/);
+  assert.equal(sw.probeSwitch.fail.kind, 'command');
+  assert.equal(sw.probeBlind || null, null, 'switched, so not blind');
+  assert.match((await toolCall('relay_poll', { job_ids: [id] })).text, /Watch command replaced: the watch command failed 3 times in a row/);
+  status('running');
+  const done = await until(() => (['done', 'failed'].includes(rec(id).state) ? rec(id) : null));
+  assert.match(done.wakeLog[0].why, /run r1 started \(queued → running\)/);
+  assert.match(done.wakeLog[0].probeSwitch.why, /failed 3 times in a row/);
+  const prompt = s.invocations()[1].prompt;
+  assert.match(prompt, /Relay replaced your watch command .* with the project's probe \(`cat status\.json # 'r1'`\): the watch command failed 3 times/);
+  assert.match(prompt, /Your watch command \(`echo .*`\) failed (in the read-only probe sandbox|when Relay ran it as a watch probe): sqlite3\.OperationalError: attempt to write a readonly database; use `watch: project` or a read-only command\./);
+});
+
+test('ssh connection failures retry with backoff and do not switch at once; after 30 min of them the project probe takes over', async () => {
+  // minute = 200 ms: retries after 200, 400, 800 ms...; the 30-minute limit is 6 s
+  const s = sandbox({ w1: ['park:120', 'ok'] }, { tail: ' | runs: r1 | watch: echo "Connection timed out during banner exchange" 1>&2; exit 255' });
+  fs.mkdirSync(path.join(s.project, '.relay'), { recursive: true });
+  fs.writeFileSync(path.join(s.project, '.relay', 'project.json'), JSON.stringify({ watch_probe: { cmd: 'cat status.json # {run_ids}', interval_sec: 300 } }));
+  fs.writeFileSync(path.join(s.project, 'status.json'), JSON.stringify([{ id: 'r1', state: 'running' }]));
+  const id = jobId((await toolCall('relay_start', { task: 'watch r1', cwd: s.project, title: 'Ssh' })).text);
+  const early = await until(() => { const r = rec(id); return r && r.probe && (r.probe.transient || 0) >= 4 ? r : null; });
+  assert.equal(early.probe.source, 'worker', 'connection failures alone do not switch before 30 min');
+  assert.equal(early.probe.failures || 0, 0, 'and do not count as command failures');
+  assert.ok(early.probeLog.every((e) => e.kind === 'transient' && /^connection failed: retry in \d+ min/.test(e.decision)), JSON.stringify(early.probeLog.map((e) => e.decision)));
+  const gaps = early.probeLog.slice(1).map((e, i) => e.at - early.probeLog[i].at);
+  assert.ok(gaps[gaps.length - 1] > gaps[0] * 1.5, `the retries back off: ${gaps.join(', ')} ms`);
+  assert.match((await toolCall('relay_poll', { job_ids: [id] })).text, /Last probe failure \(connection\): exit 255: Connection timed out during banner exchange; \d+ connection failures in a row, retrying with backoff/);
+  const sw = await until(() => { const r = rec(id); return r && r.probe && r.probe.source === 'project' ? r : null; }, 30000);
+  assert.ok(sw.probeSwitch.at - sw.parkedAt >= 30 * 200, 'only after 30 minutes');
+  assert.match(sw.probeSwitch.why, /^the connection failed for \d+ min \(\d+ tries; last: Connection timed out during banner exchange\)$/);
+  await toolCall('relay_cancel', { job_ids: [id] });
+});
+
+test('without a project probe, lasting connection failures make the probe blind: the timer wakes the job, the probe keeps retrying and a working reading clears it', async () => {
+  // minute = 100 ms: the 30-minute limit is 3 s; park 120 min: timer 12 s, fallback 36 s
+  const s = sandbox({ w1: ['park:120'] }, { minuteMs: 100, tail: ' | watch: cat net.txt; test ! -f down' });
+  fs.writeFileSync(path.join(s.project, 'net.txt'), 'ssh: connect to host h port 22: Connection timed out\n');
+  fs.writeFileSync(path.join(s.project, 'down'), '');
+  const id = jobId((await toolCall('relay_start', { task: 'watch', cwd: s.project, title: 'Blind' })).text);
+  const b = await until(() => { const r = rec(id); return r && r.state === 'parked' && r.probeBlind ? r : null; }, 20000);
+  assert.equal(b.probeBlind.kind, 'transient');
+  assert.equal(b.probe.status, 'active', 'a connection problem keeps retrying');
+  assert.ok(Math.abs(b.wakeAt - (b.parkedAt + 120 * 100)) < 300, 'the timer (the worker\'s estimate), not the ×3 fallback');
+  assert.match(b.parkNote, /Probe blind: the connection failed for \d+ min .*no project probe takes over: the project has no watch_probe/);
+  assert.match((await toolCall('relay_poll', { job_ids: [id] })).text, /Probe blind: the connection failed for/);
+  fs.unlinkSync(path.join(s.project, 'down'));
+  fs.writeFileSync(path.join(s.project, 'net.txt'), 'r1 running\n');
+  const ok = await until(() => { const r = rec(id); return r && r.probe && r.probe.last ? r : null; }, 20000);
+  assert.equal(ok.probeBlind, null, 'a working reading ends the blind state');
+  assert.equal(ok.probe.transient, 0);
+  await toolCall('relay_cancel', { job_ids: [id] });
+});
+
+test('a watch command that read exit 0 and then fails (a job that left the queue) wakes the job at once', async () => {
+  const s = sandbox({ w1: ['park:120', 'ok'] }, { tail: ' | watch: cat st.txt' });
+  fs.writeFileSync(path.join(s.project, 'st.txt'), '4242 R\n');
+  const id = jobId((await toolCall('relay_start', { task: 'launch', cwd: s.project, title: 'Gone' })).text);
+  await until(() => { const r = parkedNo(id, 0); return r && r.probe && r.probe.last ? r : null; });
+  fs.unlinkSync(path.join(s.project, 'st.txt'));
+  const done = await until(() => (['done', 'failed'].includes(rec(id).state) ? rec(id) : null));
+  assert.equal(done.wakeLog[0].trigger, 'probe');
+  assert.match(done.wakeLog[0].why, /^probe exit code 0 → 1 \(the watch command now fails: cat: st\.txt: No such file or directory\)$/);
+  assert.doesNotMatch(s.invocations()[1].prompt, /Your watch command/, 'a probe wake already says what changed');
 });

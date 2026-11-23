@@ -324,10 +324,13 @@ that submit or cancel, HTTP requests that send data, package, build or container
 `source`, or a background `&`. On macOS each run also goes through `sandbox-exec` with writes denied inside the project
 (except `write_paths`) and Relay's home.
 
-**Failures.** After 3 failures in a row (timeout, output over 128 KB, exit 126/127, refused) the probe stops for that
-park and the worker's own estimate wakes the job; the job record and log say so. Any other non-zero exit code is a reading
-(a `test -f` probe exits 1 until the file exists), so a probe that fails for its own reasons (a database it cannot
-open, a login that expired) looks like a steady state: `relay_poll` shows its exit code and last output line.
+**Failures.** Only exit 0 is a reading. A non-zero exit is a failure whatever the output, so a probe that fails for
+its own reasons (a database it cannot open, a login that expired) is never mistaken for a steady state. Connection
+failures (ssh exit 255, `Connection timed out`, `banner exchange`, a timeout) retry with backoff and count only once
+they last over 30 minutes; other failures count at once. After 3 in a row the probe is blind for that park: the
+worker's own estimate wakes the job, `relay_poll` and `relay_status` show `probe blind: <reason>`, and a probe blind for
+over 2 hours goes into Needs action. A worker's own `watch:` command that is blind is replaced by this `watch_probe`
+([park-wake.md › Watch probes](park-wake.md#watch-probes-waking-on-a-change)).
 
 **Try it first.** A tool that opens a SQLite database read-write (journal or WAL files next to it) or keeps a cache
 in the project cannot write there under the sandbox: open the database read-only, or list its folder in `write_paths`.
@@ -336,6 +339,32 @@ Run the probe the way Relay does before relying on it (from the project root, in
 ```bash
 node -e "require('<relay>/src/core/probe').run({ cmd: process.argv[1], timeoutSec: 60 }, { cwd: process.cwd() }).then((r) => console.log(r.exit, r.failed, r.out.slice(-500)))" "bin/researchctl runs status 'alpha-r12' --json"
 ```
+
+#### Adding a watch probe to a project
+
+A project without `.relay/project.json` (or without `watch_probe` in it) has no probe of its own. Parked jobs there are
+watched only by the worker's own `watch:` command, and when that command fails nothing can take over: the timer wakes
+the job. Relay does not create the file. The project's owner adds it:
+
+1. Pick or write a status command that only reads and prints one object per run with a state field, and exits 0
+   whenever it could read the status (also when a run has failed). It must not write anything, not even a ledger,
+   lock or cache inside the project (or list that folder in `write_paths`).
+2. Try it the way Relay runs it (the command under **Try it first** below), from the project root, with a real run id.
+3. Add it to `.relay/project.json` at the project root (create the file if there is none; keep any fields it has):
+
+   ```json
+   {
+     "watch_probe": {
+       "cmd": "bin/runs status {run_ids} --json --read-only",
+       "interval_sec": 300,
+       "run_id_pattern": "\\b(r[0-9]{3,})\\b"
+     }
+   }
+   ```
+
+4. Commit it. New parks pick it up at once: workers are asked to park with `| runs: <run ids> | watch: project`, and a
+   worker's own command that fails or reads no run states is replaced by it. Parks made before the change keep what
+   they had until their next wake.
 
 ### `local_compute`
 

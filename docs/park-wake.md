@@ -94,7 +94,7 @@ least 30 s). No model is called. Each run is compared with the previous one:
 
 | Change | Example `why` |
 |---|---|
-| exit code | `probe exit code 1 → 0` (a `test -f done.flag` probe) |
+| exit code (see Failures below: a non-zero exit is a failure, not a reading) | `probe exit code 1 → 0` (a `test -f done.flag` probe) |
 | a run's state field (JSON `state` / `status` / `phase`, or the project's `state_fields`) | `run r1 started (queued → running)`, `run r1 ended (running → done)` |
 | an end field appears (`ended_at`, `finished_at`, `exit_code`, ...) | `run x ended (weird → ended)` |
 | a run appears or is no longer listed | `run 123.srv no longer listed (was Q)` |
@@ -117,14 +117,50 @@ the prompt), next to the project's `health_checks`.
 
 **Records.** `probe` in the job record holds the command, its source, the interval, status (`active` / `failed`),
 `count`, `failures`, the latest result (`last`: time, exit code, states, counts, output tail) and `queuedSince`.
-`probeLog` keeps the last 50 runs: `{ at, exit, ms, hash, out (output hash), decision, why?, failed? }` with decision
-`baseline`, `unchanged`, `wake`, `failed` or `gave up: the timer wakes the job`. The runner log has one `probe:` line
+`probeLog` keeps the last 50 runs: `{ at, exit, ms, hash, out (output hash), decision, why?, failed?, kind? }` with
+decision `baseline`, `unchanged`, `wake`, `failed`, `connection failed: retry in N min`, `switched to the project probe`
+or `gave up: the timer wakes the job`. `probe.lastFail` holds the latest failure (`kind`, `exit`, `line`, `reason`)
+until a reading works; `probe.transient` counts connection failures in a row. The runner log has one `probe:` line
 per run.
 
-**Failures.** A run that times out, exceeds the output cap, cannot start, exits 126/127 (not found, not executable)
-or is refused is a failure; another non-zero exit code is a reading. After 3 failures in a row the probe stops
-(`status: failed`, `stopWhy`), the wake time goes back to the timer the worker's own estimate gives (`probe.timerAt`,
-or now if that has passed), and the log says so. That wake's `why` is `timer (the watch probe stopped: …)`.
+**Failures.** Only a run that exits 0 is a reading. Every other outcome is a failure, whatever the command printed:
+a command that fails the same way every time (a status tool that tries to write its ledger inside the read-only
+sandbox, a missing script) is not "no change", it is a probe that sees nothing. `probe.failureOf` sorts failures in two
+kinds:
+
+| Kind | What counts | What happens |
+|---|---|---|
+| connection (`transient`) | ssh exit 255; output with `Connection timed out`, `banner exchange`, `kex_exchange_identification`, `Connection refused/reset/closed`, `Could not resolve hostname`, `Network is unreachable`, `No route to host`, ...; a run that timed out | Retried with backoff: 1 min, 2, 4, ... at most max(interval, 15 min). It does not count toward the limit below. Only when it lasts over 30 minutes of awake time (time the Mac slept does not count, from `sleepGaps`) and at least 3 tries is the probe blind. It keeps retrying at the longest backoff, and the first reading that works ends the blind state. |
+| command (`command`) | exit 127 / 126, any other non-zero exit (same output or not), a read-only or permission error (`read-only`, `Operation not permitted`, `Permission denied`), the output cap, a refused command | After 3 in a row (`FAIL_LIMIT`) the probe is blind. |
+
+When the probe is blind:
+- **A worker's own `watch:` command, in a project with a `watch_probe`:** Relay switches to the project's probe for the
+  park's run ids, as it does for a command that reads no run states (below). `probeSwitch.why` names the failure
+  (`the watch command failed 3 times in a row (exit 1: sqlite3.OperationalError: attempt to write a readonly database)`),
+  and the next wake's `wakeLog` entry keeps `probeSwitch`.
+- **Otherwise** (no project probe, or the project's own probe is failing): the wake time goes back to the timer the
+  worker's own estimate gives (`probe.timerAt`, or now if that has passed). A command error stops the probe
+  (`status: failed`, `stopWhy`). The record gets `probeBlind: { since, kind, reason, cmd, source, parkedAt }`.
+  `relay_poll` shows `Probe blind: <reason>` and `relay_status` shows `probe blind: <reason>` for the job. The wake's
+  `why` is `timer (the watch probe stopped: …)` or `timer (the watch probe is blind: …)`, and its `wakeLog` entry
+  keeps `probeBlind`.
+- **Needs action only when it lasts.** A probe blind for over 2 hours puts `probe blind for over 2 h` in Needs action
+  (`relay_ack` resolves it). The 2 hours carry over from park to park while the worker keeps parking with the same
+  failing command.
+
+Two exit-code changes still wake the job, as they did when exit codes were readings: a command that read exit 0 and
+then fails (`probe exit code 0 → 153 (the watch command now fails: …)`, e.g. `qstat` on a job that has left the
+queue), and a command that failed before any reading in this park and then exits 0 (`probe exit code 1 → 0`, a
+`test -f done.flag` probe). Write watch commands that exit 0 whenever they could read the status.
+
+**Telling the worker.** When a worker's own command failed as a command (not a connection problem), the next wake
+prompt says so: "Your watch command (…) failed in the read-only probe sandbox: <the error line>; use `watch: project`
+or a read-only command." (only "a read-only command" in a project without a `watch_probe`). The line is the first
+output line that names an error, else the last one.
+
+**Projects without a probe.** A project without `.relay/project.json` has no `watch_probe`, so nothing can take over a
+blind worker command: the timer wakes the job. Relay never creates that file itself. To add one, see
+[project-config.md › Adding a watch probe to a project](project-config.md#adding-a-watch-probe-to-a-project).
 
 **Why every wake happened.** Every `wakeLog` entry has `trigger` (`probe`, `timer`, `manual`) and `why`: the probe's
 change, `fallback timer (the watch probe saw no change)`, `timer`, the stopped probe, or `manual progress check`. A

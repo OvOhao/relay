@@ -594,7 +594,7 @@ async function runWorker({
     // the commands a check in "default" mode (read-only or lock-free) may run to see live state: the project's probe
     // for this job's run ids, exactly as Relay runs it (the health_checks are allowed as well)
     const wakeCmds = wake && Array.isArray(wake.allowCmds) ? wake.allowCmds.filter((c) => typeof c === 'string' && c.trim()) : [];
-    const wakeOpts = wake ? { manual: !!wake.manual, why: wake.why || '', probeOut: wake.probeOut || '', lockFree, watchProject: !!config.watchProbe, probeSwitch: wake.probeSwitch || null, allowCmds: (readOnly && !codex) || lockFree ? wakeCmds : [] } : null;
+    const wakeOpts = wake ? { manual: !!wake.manual, why: wake.why || '', probeOut: wake.probeOut || '', lockFree, watchProject: !!config.watchProbe, probeSwitch: wake.probeSwitch || null, probeFail: wake.probeFail || '', allowCmds: (readOnly && !codex) || lockFree ? wakeCmds : [] } : null;
     const prompt = wake ? park.wakePrompt(wake.n || 1, wakeOpts) : buildPrompt({
       ...promptBase, task: String(task), resumed: !!existing?.sessionId,
       // an isolated job gets no ledger at all: not even what other threads did meanwhile
@@ -1280,7 +1280,8 @@ function statusText(cwd) {
         : j.lastAccount ? `, no worker yet (last ran on ${label(store.get(j.lastAccount) || { name: j.lastAccount })})` : '';
       const fl = jobsMod.flagItems(j).length ? ` [${jobsMod.flagsLabel(j, { reasonChars: 0 })}]` : '';
       const pr = jobsMod.priorityOf(j);
-      const watching = j.probe ? `, ${j.probe.status === 'active' ? 'watched by its probe' : 'probe stopped, timer only'} (${j.probe.count || 0} probe run${j.probe.count === 1 ? '' : 's'}${j.probe.last && j.probe.last.counts ? `: ${['queued', 'running', 'ended'].filter((k) => j.probe.last.counts[k]).map((k) => `${j.probe.last.counts[k]} ${k}`).join(', ') || 'no run states'}` : ''})` : '';
+      const blindNote = require('./probe').blindNow(j) ? `, probe blind: ${String(j.probeBlind.reason || '').slice(0, 120)}` : '';
+      const watching = blindNote || (j.probe ? `, ${j.probe.status === 'active' ? 'watched by its probe' : 'probe stopped, timer only'} (${j.probe.count || 0} probe run${j.probe.count === 1 ? '' : 's'}${j.probe.last && j.probe.last.counts ? `: ${['queued', 'running', 'ended'].filter((k) => j.probe.last.counts[k]).map((k) => `${j.probe.last.counts[k]} ${k}`).join(', ') || 'no run states'}` : ''})` : '');
       const st = j.state === 'parked' ? `PARKED${who}, wakes ${when(j.wakeAt / 1000)}${j.probe && j.probe.status === 'active' ? ' at the latest' : ''}${jobsMod.isOverdue(j) ? ` (WAKE OVERDUE by ${Math.round(jobsMod.overdueMs(j) / 60000)} min)` : ''}, checks so far ${j.wakes || 0}${watching}${j.noProgress ? `, ${j.noProgress} wake${j.noProgress === 1 ? '' : 's'} in a row without progress` : ''}`
         : `${j.state}${j.state === 'waiting for worker' && j.queuePos ? ` (#${j.queuePos} in line)` : ''}${who}`;
       lines.push(`  - ${j.id} "${j.title || ''}" (${j.project || ''}): ${st} · priority ${pr}${j.handoffs ? ` · handed off (${j.handoffs})` : ''}${fl}`);

@@ -113,7 +113,7 @@ function list() {
 
 // The fields the tray app uses; the heavy ones (report, checks, commands, history, violations, the request) are left out.
 const LIGHT_KEYS = ['id', 'state', 'account', 'title', 'project', 'cwd', 'createdAt', 'finishedAt', 'parkedAt', 'wakeAt', 'wakes', 'pid',
-  'manualChecks', 'acks', 'flags', 'flagAt', 'code', 'concurrentProtected', 'noProgress', 'noRunIds', 'localCompute'];
+  'manualChecks', 'acks', 'flags', 'flagAt', 'code', 'concurrentProtected', 'noProgress', 'noRunIds', 'probeBlind', 'localCompute'];
 const lightOf = (rec) => { const o = {}; for (const k of LIGHT_KEYS) if (rec[k] !== undefined) o[k] = rec[k]; return o; };
 const LIGHT_RESCAN_MS = 60 * 1000; // stat every file at least this often, whatever the folder's mtime says
 const lightCache = { dir: '', dirMtime: -1, at: 0, files: new Map() };
@@ -320,6 +320,8 @@ function flagItems(v) {
   if (!FINISHED.has(v.state) && Number(v.noProgress) >= require('./probe').NO_PROGRESS_FLAG) out.push(require('./probe').NO_PROGRESS_ITEM);
   // a park that asked for the project's probe but named no run ids: nothing is watched
   if (v.state === 'parked' && v.noRunIds) out.push(require('./probe').NO_IDS_ITEM);
+  // a park whose watch probe has been blind (failing, no project probe to take over) for over 2 h
+  if (require('./probe').blindTooLong(v)) out.push(require('./probe').PROBE_BLIND_ITEM);
   // processes the job left running on this computer after it ended (core/localcompute.js; LOCAL_HEAVY_COMPUTE itself
   // is one of its flags)
   if (require('./localcompute').orphansOpen(v)) out.push(require('./localcompute').ORPHANS);
@@ -411,8 +413,10 @@ function watchLines(v) {
     // a non-zero exit is a reading, not a failure: its last output line shows whether the probe itself is broken
     const tail = last && last.exit !== 0 ? String(last.out || '').trim().split('\n').pop() : '';
     if (tail) out.push(`Probe output (exit ${last.exit}), last line: ${clipText(tail, 200)}`);
-    if (p.lastFailure && p.failures) out.push(`Last probe failure: ${clipText(p.lastFailure, 200)}`);
+    if (p.lastFail && (p.failures || p.transient)) out.push(`Last probe failure (${p.lastFail.kind === 'transient' ? 'connection' : 'command'}): ${clipText(p.lastFail.reason || p.lastFailure, 200)}${p.transient ? `; ${p.transient} connection failure${p.transient === 1 ? '' : 's'} in a row, retrying with backoff` : ''}`);
+    else if (p.lastFailure && p.failures) out.push(`Last probe failure: ${clipText(p.lastFailure, 200)}`);
   }
+  if (require('./probe').blindNow(v)) out.push(`Probe blind: ${clipText(v.probeBlind.reason, 200)} (since ${park.localTime(v.probeBlind.since)}); the timer wakes it at ${park.localTime(v.wakeAt)}.${v.probeBlind.source === 'worker' ? ' No project watch_probe took over (docs/project-config.md, watch_probe).' : ''}`);
   if (v.probeSwitch) out.push(`Watch command replaced: ${v.probeSwitch.why}; now watching with the project's probe \`${clipText(v.probeSwitch.to, 200)}\`.`);
   if (Number(v.noProgress) > 0) out.push(`Wakes in a row without progress: ${v.noProgress}${Number(v.noProgress) >= require('./probe').BACKOFF_FROM ? ' (the timer grows 1.5× per wake from the 2nd)' : ''}.`);
   try {

@@ -291,3 +291,62 @@ test('watch: project without any run id: no probe, a park note and the Needs act
   assert.deepEqual(jobs.needsAction(b), []);
   delete process.env.RELAY_PARK_MINUTE_MS;
 });
+
+test('probe failures: any non-zero exit fails; ssh / connection errors are transient, command and read-only errors are not', async () => {
+  const { failureOf, errorLine } = probe();
+  assert.equal(failureOf({ exit: 0, out: 'error: whatever', failed: null }), null, 'exit 0 is a reading, whatever it prints');
+  const ro = failureOf({ exit: 1, out: 'Traceback (most recent call last):\n  File "x.py"\nsqlite3.OperationalError: attempt to write a readonly database\n', failed: null });
+  assert.equal(ro.kind, 'command');
+  assert.equal(ro.readOnly, true);
+  assert.equal(ro.line, 'sqlite3.OperationalError: attempt to write a readonly database');
+  assert.equal(failureOf({ exit: 1, out: 'still going', failed: null }).kind, 'command', 'exit 1 with the same output every time');
+  assert.equal(failureOf({ exit: 2, out: '', failed: null }).reason, 'exit 2');
+  assert.equal(failureOf({ exit: 255, out: '', failed: null }).kind, 'transient', 'ssh exit 255');
+  assert.equal(failureOf({ exit: 1, out: 'ssh: connect to host h port 22: Connection timed out', failed: null }).kind, 'transient');
+  assert.equal(failureOf({ exit: 255, out: 'Connection timed out during banner exchange\nConnection to UNKNOWN port 65535 timed out', failed: null }).kind, 'transient');
+  assert.equal(failureOf({ exit: 255, out: 'Permission denied (publickey).', failed: null }).kind, 'command', 'a refused login is not a passing network problem');
+  assert.equal(failureOf({ exit: null, code: 127, out: 'sh: x: command not found', failed: 'the command could not run (exit 127): sh: x: command not found' }).kind, 'command');
+  assert.equal(failureOf({ exit: null, code: 127, out: '', failed: 'the command could not run (exit 127): x' }).exit, 127);
+  assert.equal(failureOf({ exit: null, out: '', failed: 'timed out after 60 s' }).kind, 'transient');
+  assert.equal(failureOf({ exit: null, out: '', failed: 'output over 128 KB' }).kind, 'command');
+  assert.equal(failureOf({ exit: null, out: '', failed: 'refused: a background job (&)' }).kind, 'command');
+  assert.equal(failureOf({ exit: null, out: '', failed: 'cancelled' }), null);
+  assert.equal(errorLine('a\nb\n'), 'b', 'no error line: the last line');
+  // a real run: the probe's exit code and output make the failure
+  const { project } = home();
+  const r = await probe().run({ cmd: 'echo "attempt to write a readonly database" 1>&2; exit 1', timeoutSec: 10 }, { cwd: project });
+  assert.equal(r.exit, 1);
+  assert.equal(failureOf(r).kind, 'command');
+});
+
+test('connection retries back off from 1 min to max(interval, 15 min); slept time is not counted; blind over 2 h is Needs action', () => {
+  home();
+  process.env.RELAY_PARK_MINUTE_MS = '60000';
+  const p = probe();
+  const min = 60000;
+  assert.deepEqual([1, 2, 3, 4, 5, 6].map((k) => p.retryDelayMs(k, 5 * min) / min), [1, 2, 4, 8, 15, 15]);
+  assert.equal(p.retryDelayMs(9, 60 * min) / min, 60, 'a longer interval is the cap');
+  const t = 1e12;
+  assert.equal(p.sleptSince([{ from: t - 10 * min, gapMs: 15 * min }, { from: t + 20 * min, gapMs: 30 * min }, { from: t - 60 * min, gapMs: min }], t), 35 * min);
+  const jobs = require(`${SRC}/core/jobs`);
+  const now = Date.now();
+  const blind = (sinceMin) => ({ id: 'b1', state: 'parked', parkedAt: now - 5 * min, wakeAt: now + 60 * min, cwd: '/tmp', probeBlind: { since: now - sinceMin * min, parkedAt: now - 5 * min, kind: 'command', reason: 'the watch command failed 3 times in a row (exit 1: boom)', cmd: 'x', source: 'worker' }, flagAt: { [p.PROBE_BLIND_ITEM]: now - sinceMin * min } });
+  assert.deepEqual(jobs.needsAction(blind(90)), [], 'blind for 90 min: a note, not Needs action');
+  assert.deepEqual(jobs.needsAction(blind(130)), ['probe blind for over 2 h']);
+  assert.deepEqual(jobs.needsAction({ ...blind(130), parkedAt: now }), [], 'a blind state from an earlier park does not count');
+  assert.deepEqual(jobs.needsAction({ ...blind(130), acks: [{ at: now, flags: ['probe blind for over 2 h'], resolution: 'checked' }] }), [], 'relay_ack resolves it');
+  const text = jobs.describe(blind(90), { withReport: false });
+  assert.match(text, /Probe blind: the watch command failed 3 times in a row \(exit 1: boom\) \(since .*\); the timer wakes it at .*No project watch_probe took over/);
+  delete process.env.RELAY_PARK_MINUTE_MS;
+});
+
+test('steering: a worker command that failed in the sandbox is named in the wake prompt, with watch: project when the project has a probe', () => {
+  const p = probe();
+  const fail = { kind: 'command', exit: 1, line: 'sqlite3.OperationalError: attempt to write a readonly database', reason: 'exit 1: …' };
+  const withProject = p.steerLine(fail, { cmd: 'bin/runs status r1', sandboxed: true, hasProject: true });
+  assert.equal(withProject, 'Your watch command (`bin/runs status r1`) failed in the read-only probe sandbox: sqlite3.OperationalError: attempt to write a readonly database; use `watch: project` or a read-only command. A watch command must only read (it may not write files, ledgers or databases) and must exit 0 whenever it could read the status.');
+  assert.match(p.steerLine(fail, { cmd: 'x', sandboxed: false, hasProject: false }), /failed when Relay ran it as a watch probe: .*; use a read-only command\./);
+  assert.equal(p.steerLine({ ...fail, kind: 'transient' }, { cmd: 'x' }), '', 'a connection problem is not the worker\'s to fix');
+  const wp = park().wakePrompt(3, { why: 'timer', probeFail: withProject });
+  assert.match(wp, /Woken because: timer\.\nYour watch command \(`bin\/runs status r1`\) failed in the read-only probe sandbox/);
+});

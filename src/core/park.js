@@ -24,7 +24,7 @@ const INSTRUCTIONS = [
   '  then end your reply with this one final line and nothing after it:',
   '  RELAY_PARK: <minutes> | <what to check on wake> | runs: <run ids> | watch: <status command>',
   `  <minutes> is your estimate of the time until the work is done or worth checking (${MIN_MINUTES} to ${MAX_MINUTES}). Relay frees your account meanwhile and resumes this same session at that time with a scheduled check.`,
-  '  When you watch runs or jobs, add `runs:` (their ids, space-separated) and `watch:` with ONE cheap, read-only shell command that prints their status (e.g. a scheduler or run-status query; JSON with a state field per run is best). Relay runs it every few minutes WITHOUT waking you and resumes you as soon as a run starts or ends or its output changes; your minutes then only set a long fallback timer. `watch: project` uses this project\'s own status probe (when it has one; `runs:` fills in its run ids). The command must not write, delete, submit or cancel anything (Relay refuses such commands). Leave both out when there is nothing to watch.',
+  '  When you watch runs or jobs, add `runs:` (their ids, space-separated) and `watch:` with ONE cheap, read-only shell command that prints their status (e.g. a scheduler or run-status query; JSON with a state field per run is best). Relay runs it every few minutes WITHOUT waking you and resumes you as soon as a run starts or ends or its output changes; your minutes then only set a long fallback timer. `watch: project` uses this project\'s own status probe (when it has one; `runs:` fills in its run ids). The command must not write, delete, submit or cancel anything (Relay refuses such commands, and runs it in a sandbox where files and databases are read-only), and must exit 0 whenever it could read the status: a non-zero exit counts as a failed probe. Leave both out when there is nothing to watch.',
   '  Never park while work you could still do is pending, and never park without having verified the launched work is running.',
 ].join('\n');
 
@@ -37,12 +37,14 @@ const PROJECT_WATCH = '  This project has its own status probe. When you park to
 // lockFree: the check starts without the folder lock and with read-only permissions (RELAY_NEED_WRITE asks for both).
 // watchProject: the project has a watch_probe; probeSwitch: Relay replaced the worker's own watch command with it;
 // allowCmds: commands the check may run although it is read-only (the project's probe for its run ids).
-const wakePrompt = (n, { manual = false, why = '', probeOut = '', lockFree = false, watchProject = false, probeSwitch = null, allowCmds = [] } = {}) => [
+// probeFail: why the worker's own watch command failed as a probe (core/probe.js steerLine), so it can fix its watch:.
+const wakePrompt = (n, { manual = false, why = '', probeOut = '', lockFree = false, watchProject = false, probeSwitch = null, probeFail = '', allowCmds = [] } = {}) => [
   manual
     ? `Progress check requested by the user now (wake ${n} of the job), before the scheduled time. Check the status of what you launched.\nStart your reply with one line "Progress: <one or two sentences: where it stands, what is done, what is left>": Relay shows that line in a notification.`
     : `Scheduled check (wake ${n} of the job). Check the status of what you launched.`,
   ...(why && !manual ? [`Woken because: ${why}.`] : []),
   ...(probeSwitch ? [`Relay replaced your watch command (\`${probeSwitch.from}\`) with the project's probe (\`${probeSwitch.to}\`): ${probeSwitch.why}. When you park again, use \`| runs: <run ids> | watch: project\`.`] : []),
+  ...(probeFail ? [probeFail] : []),
   ...(probeOut ? [probeOut] : []),
   ...(allowCmds.length ? [`To see live state you may run exactly: ${allowCmds.map((c) => `\`${c}\``).join(', ')} (and the project's health_checks); other commands may be refused in this read-only check.`] : []),
   'If it has finished: collect and verify the results and write the final report (ending with the relay-summary block, as before).',

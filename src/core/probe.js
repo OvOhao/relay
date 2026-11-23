@@ -27,7 +27,16 @@ const MAX_INTERVAL_SEC = 3600;
 const DEFAULT_TIMEOUT_SEC = 60;
 const MAX_TIMEOUT_SEC = 300;
 const OUTPUT_CAP = 128 * 1024; // stdout + stderr; more than that kills the probe and counts as a failure
-const FAIL_LIMIT = 3; // consecutive failures, then the timer alone wakes the job
+const FAIL_LIMIT = 3; // consecutive command failures, then the project's probe takes over (or the timer alone wakes the job)
+// Connection failures (ssh exit 255, "Connection timed out", "banner exchange"...) are not the command's fault: they
+// retry with backoff (from 1 min, doubling, at most max(interval, 15 min)) and count as a blind probe only after
+// TRANSIENT_LIMIT_MIN minutes of awake time (time the computer slept does not count) and FAIL_LIMIT tries.
+const TRANSIENT_LIMIT_MIN = 30;
+const RETRY_FIRST_SEC = 60;
+const RETRY_CAP_SEC = 900;
+// A park whose probe stays blind longer than this goes into Needs action (PROBE_BLIND_ITEM).
+const BLIND_FLAG_MIN = 120;
+const PROBE_BLIND_ITEM = 'probe blind for over 2 h';
 const LOG_KEEP = 50; // probeLog entries kept in the job record
 const FALLBACK_FACTOR = 3; // with a probe, the worker's estimate x3 is only the fallback
 const MAX_PARK_MIN = 1440;
@@ -188,9 +197,58 @@ function run(spec, { cwd, root = cwd, signal = null } = {}) {
       if (signal) signal.removeEventListener('abort', onAbort);
       // 126/127: the shell could not run the command (not found, not executable): not a reading of anything
       if (!failed && (code === 126 || code === 127)) failed = `the command could not run (exit ${code}): ${clip(out.trim().split('\n').pop(), 160)}`;
-      resolveRun({ exit: failed ? null : code, out, ms: Date.now() - t0, failed });
+      resolveRun({ exit: failed ? null : code, code, out, ms: Date.now() - t0, failed });
     });
   });
+}
+
+// ---- probe failures ----
+// A probe attempt either reads something (exit 0) or fails. A failure is 'transient' (the connection to a server
+// failed: ssh exit 255, timeouts, name resolution; it may work next time) or 'command' (the command itself is broken
+// or cannot run here: exit 127, a non-zero exit with an error, a write refused by the read-only probe sandbox).
+// Whatever a failing command prints, its output is not a reading: identical errors every run are not "no change".
+const READONLY_RE = /read-?only|Operation not permitted|Permission denied|EROFS|EPERM|EACCES/i;
+const TRANSIENT_RE = /Connection timed out|Operation timed out|banner exchange|kex_exchange_identification|Connection (refused|reset|closed)|Could not resolve hostname|Name or service not known|nodename nor servname|Temporary failure in name resolution|Network is unreachable|No route to host|Host is down|ssh: connect to host|Undefined error: 0|Broken pipe|Connection to \S+ closed/i;
+const ERROR_LINE_RE = /error|denied|not permitted|read-?only|not found|no such|cannot|can't|could not|failed|refused|timed out|invalid|unknown/i;
+// The line of a probe's output that says what went wrong: the first one naming an error, else the last line.
+function errorLine(out, n = 200) {
+  const lines = String(out || '').split('\n').map((l) => l.trim()).filter(Boolean);
+  if (!lines.length) return '';
+  return clip(lines.find((l) => ERROR_LINE_RE.test(l) && !/^Traceback\b/.test(l)) || lines[lines.length - 1], n);
+}
+// null (a reading) or { kind: 'transient'|'command', reason, exit, line, readOnly }.
+function failureOf(res) {
+  if (!res) return null;
+  const out = String(res.out || '');
+  const line = errorLine(out);
+  if (res.failed) {
+    if (res.failed === 'cancelled') return null;
+    const kind = /^timed out\b/.test(res.failed) || (!/^refused|^could not start|^output over/.test(res.failed) && TRANSIENT_RE.test(out) && !READONLY_RE.test(out)) ? 'transient' : 'command';
+    return { kind, reason: res.failed, exit: res.code == null ? null : res.code, line, readOnly: READONLY_RE.test(out) };
+  }
+  if (res.exit === 0 || res.exit == null) return null;
+  const readOnly = READONLY_RE.test(out);
+  const kind = !readOnly && (res.exit === 255 || TRANSIENT_RE.test(out)) ? 'transient' : 'command';
+  return { kind, reason: `exit ${res.exit}${line ? `: ${line}` : ''}`, exit: res.exit, line, readOnly };
+}
+// The wait before the next try after k connection failures in a row (ms): 1 min, 2, 4... at most max(interval, 15 min).
+const retryDelayMs = (k, intervalMs) => Math.min(secMs(RETRY_FIRST_SEC) * 2 ** Math.max(0, k - 1), Math.max(intervalMs, secMs(RETRY_CAP_SEC)));
+// Time the computer slept (the runner's sleepGaps) after `since`, in ms.
+const sleptSince = (gaps, since) => (Array.isArray(gaps) ? gaps : []).reduce((sum, g) => {
+  const from = Number(g && g.from) || 0;
+  const end = from + (Number(g && g.gapMs) || 0);
+  return end > since ? sum + (end - Math.max(from, since)) : sum;
+}, 0);
+// Is the job's probe blind now (this park), and has it been for longer than BLIND_FLAG_MIN?
+const blindNow = (v) => !!(v && v.state === 'parked' && v.probeBlind && v.probeBlind.parkedAt === v.parkedAt);
+const blindTooLong = (v, now = Date.now()) => blindNow(v) && now - (Number(v.probeBlind.since) || now) > BLIND_FLAG_MIN * park().minuteMs();
+// What the next wake prompt tells a worker whose own watch command failed as a command (not a connection problem).
+function steerLine(fail, { cmd = '', sandboxed = !!sandboxPath(), hasProject = false } = {}) {
+  if (!fail || fail.kind !== 'command') return '';
+  const where = sandboxed ? 'in the read-only probe sandbox' : 'when Relay ran it as a watch probe';
+  const what = fail.line || fail.reason || `exit ${fail.exit}`;
+  const fix = hasProject ? 'use `watch: project` or a read-only command' : 'use a read-only command';
+  return `Your watch command${cmd ? ` (\`${clip(cmd, 160)}\`)` : ''} failed ${where}: ${clip(what, 200)}; ${fix}. A watch command must only read (it may not write files, ledgers or databases) and must exit 0 whenever it could read the status.`;
 }
 
 // ---- reading the output ----
@@ -450,6 +508,8 @@ module.exports = {
   stateTable, NO_IDS_ITEM, SWITCH_AFTER, PARSER,
   hasRunStates, idsFromText, projectFallback, fromQstatFull, fromQstatTable, fromExitCodes,
   refusal, cleanProjectProbe, resolve, run, signature, compare, profile, planMinutes, madeProgress,
+  failureOf, errorLine, retryDelayMs, sleptSince, blindNow, blindTooLong, steerLine, sandboxed: () => !!sandboxPath(),
+  TRANSIENT_LIMIT_MIN, BLIND_FLAG_MIN, PROBE_BLIND_ITEM,
   recordQueueWaits, queueStats, queueLine, kindOf, secMs,
   DEFAULT_INTERVAL_SEC, WORKER_INTERVAL_SEC, MIN_INTERVAL_SEC, FAIL_LIMIT, LOG_KEEP, FALLBACK_FACTOR, CACHE_WINDOW_MIN, CACHE_CAP_MIN,
   BACKOFF_FROM, BACKOFF_STEP, NO_PROGRESS_FLAG, NO_PROGRESS_ITEM, QUEUE_MIN_SAMPLES, OUTPUT_CAP, MAX_PARK_MIN,
