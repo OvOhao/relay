@@ -71,7 +71,7 @@ const T = {
     never_d: 'Refused for every worker and takeover, however the command is written (a full path, ./, inside cd … && …). Your own window is not affected.',
     never_none: 'None yet.', never_add: 'Add a rule…', never_add_title: 'Never allow a command', never_hint: 'For example: Bash(git push *) · Bash(bin/tool freeze *) · Bash(ssh server *rm *)',
     set_jobs: 'Jobs', jobs_folder: 'One job at a time per folder', jobs_folder_d: 'Off: several workers work in the same folder at once; only jobs that name overlapping folders (scope) wait for each other.',
-    jobs_per: 'Jobs per worker at once', jobs_per_d: 'Each job is its own session; several run side by side on one account, at most 3. Jobs are spread: every worker gets one before any gets a second. With every worker full, a new job waits for the first free slot. Parked jobs take no slot.', jobs_any: 'No limit',
+    jobs_per: 'Jobs per worker at once', jobs_per_d: 'Each job is its own session; several run side by side on one account, at most 3 (a worker’s card can set its own, up to 6). Jobs are spread: every worker gets one before any gets a second. With every worker full, a new job waits for the first free slot. Parked jobs take no slot.', jobs_any: 'No limit',
     set_presets: 'Task presets', presets_d: 'Background a worker gets in its system prompt for a kind of work: picked by the dispatcher, or applied when a job matches the keywords. Write only what is true about your work; a preset gives context, it lifts no limit.',
     preset_auto: 'Automatic', preset_manual: 'When asked', preset_edit: 'Edit', preset_add: 'Add a preset…', preset_title: 'Task preset',
     preset_id: 'Name used by the dispatcher (id)', preset_name: 'Display name', preset_text: 'Background for the worker', preset_kw: 'Keywords (comma separated)',
@@ -102,6 +102,8 @@ const T = {
     // leader as a worker, tiers, progress checks, dispatch
     takes_jobs: 'Leader takes jobs too', takes_jobs_d: 'Off: jobs only go to your other accounts. On: this account takes jobs like any worker, with its own tier and cap, on its own usage.',
     tier: 'Tier', tier_n: (n) => `Tier ${n}`, tier_tip: 'Who gets jobs first: at the same number of running jobs, tier 1 before tier 2 before tier 3. Every worker still gets one job before any gets a second.',
+    max_jobs: (n) => `Up to ${n} job${n === 1 ? '' : 's'}`, max_jobs_less: 'One job fewer at once', max_jobs_more: 'One job more at once',
+    max_jobs_tip: (own) => `The most jobs this account runs at once (1 to 6; ${own ? 'its own setting' : 'Settings › Jobs per worker at once until you change it here'}). With less of its week left per day it takes one fewer, then only one.`,
     check_progress: 'Check progress', check_progress_tip: 'Wake this worker’s parked jobs now: each one checks on its work and reports back.',
     check_none: (x) => `${x} has no parked jobs.`, check_started: (n) => `Checking ${n} parked job${n === 1 ? '' : 's'} now…`,
     checking: (x) => `Checking · ${x}`, check_waiting: (x) => `Waiting for a worker · ${x}`, check_open: 'Open the report', check_title: 'Progress check',
@@ -183,7 +185,7 @@ const T = {
     never_d: '对每个 worker 和接管任务都会拒绝，不管命令怎么写（完整路径、./、放在 cd … && … 里）。不影响你自己的窗口。',
     never_none: '还没有。', never_add: '添加规则…', never_add_title: '禁止一条命令', never_hint: '例如：Bash(git push *) · Bash(bin/tool freeze *) · Bash(ssh 服务器 *rm *)',
     set_jobs: '任务', jobs_folder: '同一文件夹一次只跑一个任务', jobs_folder_d: '关闭时，多个 worker 可以同时在同一个文件夹里工作；只有声明的改动范围（scope）重叠的任务才会互相等待。',
-    jobs_per: '每个 worker 同时接几个任务', jobs_per_d: '每个任务是独立的会话，同一个账号上可以同时跑几个，最多 3 个。任务会先分散开：每个 worker 都分到一个之后，才会有 worker 接第二个。所有 worker 都满了时，新任务会等第一个空位。挂起的任务不占位置。', jobs_any: '不限',
+    jobs_per: '每个 worker 同时接几个任务', jobs_per_d: '每个任务是独立的会话，同一个账号上可以同时跑几个，最多 3 个（在 worker 卡片上可以单独设置，最多 6 个）。任务会先分散开：每个 worker 都分到一个之后，才会有 worker 接第二个。所有 worker 都满了时，新任务会等第一个空位。挂起的任务不占位置。', jobs_any: '不限',
     set_presets: '任务预设', presets_d: '针对某类工作，写进 worker 系统提示里的背景说明：由 leader 指定，或者任务内容命中关键词时自动套用。只写关于你工作的真实情况；预设提供的是背景，不会解除任何限制。',
     preset_auto: '自动', preset_manual: '指定时', preset_edit: '编辑', preset_add: '添加预设…', preset_title: '任务预设',
     preset_id: 'leader 使用的名称（id）', preset_name: '显示名称', preset_text: '给 worker 的背景说明', preset_kw: '关键词（用逗号分隔）',
@@ -212,6 +214,8 @@ const T = {
     n_failed: (p) => `“${p.job.project}”未能完成`, n_needs_login: (p) => `${p.account} 需要重新登录`,
     takes_jobs: '主账号也接任务', takes_jobs_d: '关闭时任务只交给你的其他账号。打开后这个账号也像普通 worker 一样接任务（有自己的档位和上限），用的是它自己的额度。',
     tier: '档位', tier_n: (n) => `${n} 档`, tier_tip: '谁先接任务：正在跑的任务数一样时，1 档先于 2 档，2 档先于 3 档。每个 worker 仍然先各分到一个任务，才会有人接第二个。',
+    max_jobs: (n) => `最多 ${n} 个任务`, max_jobs_less: '同时少接一个任务', max_jobs_more: '同时多接一个任务',
+    max_jobs_tip: (own) => `这个账户同时最多接几个任务（1 到 6；${own ? '这个账户自己的设置' : '在这里改之前用“设置 › 每个 worker 同时接几个任务”'}）。每天剩下的周额度少时，少接一个，再少时只接一个。`,
     check_progress: '检查进度', check_progress_tip: '立刻唤醒这个 worker 挂起的任务：每个任务看一下进展并汇报。',
     check_none: (x) => `${x} 没有挂起的任务。`, check_started: (n) => `正在检查 ${n} 个挂起的任务…`,
     checking: (x) => `正在检查 · ${x}`, check_waiting: (x) => `在等空闲的 worker · ${x}`, check_open: '查看完整报告', check_title: '进度检查',
@@ -608,10 +612,19 @@ function tierSeg(a) {
   return h('div', { class: 'seg tier', role: 'radiogroup', 'aria-label': t('tier'), title: t('tier_tip') },
     [1, 2, 3].map((n) => h('button', { class: 'seg-btn', type: 'button', role: 'radio', 'aria-checked': String(a.tier === n), 'aria-label': t('tier_n', n), tabindex: a.tier === n ? '0' : '-1', 'data-act': 'tier', 'data-name': a.name, 'data-n': String(n) }, String(n))));
 }
+// A worker's own maximum of jobs at once (accounts.json maxJobs, 1 to MAX_JOBS): "Up to N jobs" between − and +.
+const MAX_JOBS = 6;
+function maxJobsCtl(a) {
+  const n = Number(a.maxJobsEff) || 3;
+  const own = a.maxJobs != null;
+  const step = (to, label, text) => h('button', { class: 'step-btn', type: 'button', 'data-act': 'max-jobs', 'data-name': a.name, 'data-n': String(to), 'aria-label': label, title: label, disabled: to < 1 || to > MAX_JOBS || undefined }, text);
+  return h('div', { class: `maxjobs ${own ? 'own' : ''}`.trim(), role: 'group', 'aria-label': t('max_jobs', n), title: t('max_jobs_tip', own), 'data-key': `amj-${a.name}` },
+    step(n - 1, t('max_jobs_less'), '−'), h('span', { class: 'maxjobs-v num' }, t('max_jobs', n)), step(n + 1, t('max_jobs_more'), '+'));
+}
 function workerControls(a) {
   if (!a.worker || a.status === 'login') return null;
   return h('div', { class: 'acct-ctl', 'data-key': `actl-${a.name}` },
-    h('span', { class: 'ctl-k' }, t('tier')), tierSeg(a),
+    h('span', { class: 'ctl-k' }, t('tier')), tierSeg(a), maxJobsCtl(a),
     h('button', { class: 'btn sm push', type: 'button', 'data-act': 'check-progress', 'data-name': a.name, title: t('check_progress_tip') }, icon('refresh', 'ic sm'), t('check_progress')));
 }
 function leaderSwitch(a) {
@@ -1389,6 +1402,15 @@ const ACT = {
     a.tier = n; // shown at once; the server's answer follows through the 'accounts' event
     render();
     await api('/api/accounts/tier', { name: a.name, tier: n });
+  }),
+  'max-jobs': guard(async (el) => {
+    const a = nameOf(el);
+    const n = Number(el.dataset.n);
+    if (!a || !Number.isInteger(n) || n < 1 || n > MAX_JOBS || a.maxJobsEff === n) return;
+    a.maxJobs = n; // shown at once; the server's answer follows through the 'accounts' event
+    a.maxJobsEff = n;
+    render();
+    await api('/api/accounts/max-jobs', { name: a.name, maxJobs: n });
   }),
   'check-progress': guard(async (el) => {
     const a = nameOf(el);

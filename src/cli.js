@@ -10,6 +10,8 @@
 //   relay add-codex <name> <codexHome> --model <id>
 //                             register an existing Codex CLI login (CODEX_HOME=<codexHome> codex login) as a
 //                             read-only worker for relay_run's agent "codex"
+//   relay max-jobs <name> <1-6|default>
+//                             the most jobs that worker runs at once (accounts.json maxJobs); default = Settings' value
 //   relay connect | disconnect       wire Relay into Claude Code (hooks, tool, skill) or take it out again
 //   relay remove-all [--logins]      disconnect; with --logins also delete every saved sign-in, profile and note
 
@@ -91,9 +93,15 @@ async function main() {
       if (!accounts.length) return console.log('No accounts yet. Add one with `relay add`.');
       for (const a of accounts) {
         const state = a.needsLogin ? 'SIGN IN NEEDED' : a.blockedUntil > store.nowSec() ? `limited until ${fmt(a.blockedUntil)} (${a.blockedReason})` : 'ready';
-        console.log(`${a.desktop ? '★' : ' '} ${a.name.padEnd(12)} ${(a.provider || 'claude').padEnd(6)} ${(a.email || '-').padEnd(34)} ${(a.plan || '-').padEnd(6)} ${state}${a.provider === 'codex' ? ` model ${a.model || '(none)'}` : ''}`);
+        console.log(`${a.desktop ? '★' : ' '} ${a.name.padEnd(12)} ${(a.provider || 'claude').padEnd(6)} ${(a.email || '-').padEnd(34)} ${(a.plan || '-').padEnd(6)} ${state}${a.provider === 'codex' ? ` model ${a.model || '(none)'}` : ''}${store.isWorker(a) ? ` · up to ${store.maxJobsOf(a)} at once${store.cleanMaxJobs(a.maxJobs) != null ? ' (own)' : ''}` : ''}`);
       }
       console.log('\n★ = the account your Claude desktop app is signed in to');
+      break;
+    }
+    case 'max-jobs': {
+      if (!rest[0] || rest[1] == null) throw new Error(`usage: relay max-jobs <name> <1-${store.MAX_JOBS_PER_ACCOUNT}|default>`);
+      const r = store.setMaxJobs(rest[0], rest[1]);
+      console.log(`${rest[0]}: up to ${r.maxJobsEff} jobs at once (${r.maxJobs != null ? 'its own setting' : 'Settings\' value'})`);
       break;
     }
     case 'desktop': {

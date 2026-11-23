@@ -190,7 +190,7 @@ function createServer({ shell = {}, takeovers = new Takeovers() } = {}) {
       const now = store.nowSec();
       for (const prov of new Set(all.filter(store.isWorker).map(providerOf))) {
         const ready = all.filter((a) => store.isWorker(a) && !a.needsLogin && providerOf(a) === prov && store.isReady(a, now));
-        openAccounts(ready, { load, cache, now, max }).caps.forEach((c, n) => caps.set(n, { cap: c.cap, max, spare: c.spare == null ? null : Math.round(c.spare * 10) / 10, unknown: !!c.unknown, weekFull: !!c.weekFull, lastResort: !!c.lastResort }));
+        openAccounts(ready, { load, cache, now, max }).caps.forEach((c, n) => caps.set(n, { cap: c.cap, max: c.max, spare: c.spare == null ? null : Math.round(c.spare * 10) / 10, unknown: !!c.unknown, weekFull: !!c.weekFull, lastResort: !!c.lastResort }));
       }
     } catch { /* no caps shown: the card shows the job count alone */ }
     return store.load().map((a) => ({
@@ -204,6 +204,9 @@ function createServer({ shell = {}, takeovers = new Takeovers() } = {}) {
       worker: store.isWorker(a),
       takesJobs: a.takesJobs === true,
       tier: store.tierOf(a),
+      // the jobs it may run at once: its own maximum (accounts.json maxJobs, null = none) and the one in force
+      maxJobs: store.cleanMaxJobs(a.maxJobs),
+      maxJobsEff: store.maxJobsOf(a),
       // the newest health check of this worker (any project): what is wrong, if anything
       health: healthView(a.name),
       healthBusy: healthBusy.has(a.name),
@@ -485,6 +488,13 @@ function createServer({ shell = {}, takeovers = new Takeovers() } = {}) {
       store.update(a.name, { tier });
       pushAccounts();
       return { ok: true, tier };
+    },
+    // A worker's own maximum of jobs at once (accounts.json maxJobs): 1 to 6, or null to use Settings' jobsPerWorker
+    // again. Only for accounts that take jobs (the leader only while "Leader takes jobs too" is on).
+    'POST /api/accounts/max-jobs': (body) => {
+      const r = store.setMaxJobs(body.name, body.maxJobs);
+      pushAccounts();
+      return { ok: true, ...r };
     },
     // "Check progress" on a worker's card: every job parked on it wakes now for a progress check (core/jobs.js wakeNow).
     'POST /api/accounts/check-progress': (body) => {

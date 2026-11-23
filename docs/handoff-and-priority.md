@@ -94,7 +94,8 @@ elsewhere. Before, the thread's stored account silently won over the pin.
 ## Which worker gets a job
 
 The rules: every worker gets one job before any worker gets a second, two before any gets a third;
-no worker runs more than **3 jobs at once**; and an account whose weekly quota is nearly used up, with its reset still
+no worker runs more than **its maximum** at once (3 by default; one account may have its own, up to 6: `maxJobs`
+below); and an account whose weekly quota is nearly used up, with its reset still
 days away, takes fewer jobs than one with quota to spare that resets soon.
 
 **Each worker's own cap.** At every pick, from the latest usage reading of the account's weekly row (Claude: the
@@ -102,15 +103,31 @@ days away, takes fewer jobs than one with quota to spare that resets soon.
 
     daily spare = (100 − weekly % used) / max(days until the weekly reset, 0.25)
 
-| Daily spare | Cap (jobs at once) |
+| Daily spare | Cap (jobs at once), for an account whose maximum is `max` |
 |---|---|
-| 10 %/day or more | 3 |
-| 5 to < 10 %/day | 2 |
+| 10 %/day or more | `max` (3 by default) |
+| 5 to < 10 %/day | `max` − 1, at least 1 (2 by default) |
 | < 5 %/day | 1 |
 | week at 95% used or more | 0: it takes a job (one) only when every other ready worker of its provider is at its own cap |
 | usage unknown (no reading, or no reset time) | 2 |
 
-A cap is never above `jobsPerWorker` in Settings (1, 2 or 3; a higher value, or the old 0 = "no limit", counts as 3).
+A cap is never above the account's maximum: its own `maxJobs`, else `jobsPerWorker` in Settings (1, 2 or 3; a higher
+value, or the old 0 = "no limit", counts as 3).
+
+**One account's own maximum (`maxJobs`).** A worker account may run more (or fewer) jobs at once than the others: the
+field `maxJobs` on its record in `~/.relay/accounts.json`, a whole number from 1 to 6. Without it (or with anything
+else) the account uses `jobsPerWorker`. Set it:
+
+- in the panel: Accounts › the worker's card › "Up to N jobs" (−/+, next to the tier);
+- in a terminal: `relay max-jobs <name> <1-6>`, and `relay max-jobs <name> default` to use Settings again;
+- through the panel's API: `POST /api/accounts/max-jobs` with `{ "name": "<account>", "maxJobs": 4 }` (`null` clears it).
+
+Only accounts that take jobs have one (the leader only while "Leader takes jobs too" is on); any other value is
+refused. The maximum is used everywhere the per-account limit applies: the quota cap above scales from it, a pinned
+account (`account`) may run up to it whatever its quota cap, and the spread is unchanged (fewest jobs in total first,
+so an account with maximum 4 takes its 4th job only when every other ready worker is at its own cap). `relay_status`
+shows `max N at once (its own setting)` or `(Settings)` on every worker line, and `relay list` shows `up to N at
+once`.
 A reading taken before the weekly reset it names counts as a new week (0% used). Example: an
 account at 86% resetting in 4.5 days has 3.1 %/day → cap 1; one at 81% resetting in 1.7 days has 11.2 %/day → cap 3.
 

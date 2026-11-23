@@ -185,7 +185,7 @@ class Engine extends EventEmitter {
     // hands a session to an account whose CLI cannot resume it.
     this.provider = this.provider || DEFAULT_PROVIDER;
     this.maxWait = this.maxWait ?? null; // seconds; refuse to wait for a reset longer than this
-    this.maxPerAccount = this.maxPerAccount ?? null; // jobs one account may run at once (worker runs); null = no limit
+    this.maxPerAccount = this.maxPerAccount ?? null; // jobs one account may run at once (worker runs; an account's own maxJobs wins); null = no limit
     this.pinned = this.pinned ?? null; // an account the caller asked for: while it is ready but full, the run waits for it
     this.busyWaitSec = this.busyWaitSec ?? 1800; // how long to wait for a free worker before giving up
     this.priority = this.priority || 'normal'; // high | normal | low: who gets a freed worker slot first
@@ -230,14 +230,15 @@ class Engine extends EventEmitter {
   }
 
   // The account for the next attempt. Worker runs (maxPerAccount set) give each account its own cap from its weekly
-  // quota (workerCaps: how much of its week is left per day until the reset; never above maxPerAccount): an account at
+  // quota (workerCaps: how much of its week is left per day until the reset; never above its own maximum, accounts.json
+  // maxJobs, else maxPerAccount): an account at
   // its cap is not free (the cap counts running jobs only: a parked job holds no slot). Among the ready accounts under
   // their caps, the preferred one (the account a resumed session lives on) wins (a parked job's wake, this.wakeAffinity:
   // only while it is not WAKE_SLACK or more jobs busier, running + parked, than the least loaded one); otherwise the
   // first in pickOrder (the fewest jobs in total, running + parked, so every worker gets one job before any gets a
   // second; then the tier, a 5-hour window at 95% or more last, the weekly window that resets soonest, the least
   // recently used, registry order). An account the caller pinned (this.pinned) is used
-  // while it is under maxPerAccount, whatever its quota cap (the caller chose it); when it is full the run waits for it.
+  // while it is under its own maximum (maxJobs, else maxPerAccount), whatever its quota cap (the caller chose it); when it is full the run waits for it.
   // When every ready account is at its cap, _pick answers BUSY and the run waits for a slot. Several windows start jobs
   // at the same moment, so choosing and reserving (lastUsed + this run's account in its run file, via onReserve) happen
   // under one cross-process lock: the next window to choose already sees this reservation. The caps are worked out
@@ -254,9 +255,11 @@ class Engine extends EventEmitter {
       const max = this.maxPerAccount;
       const ready = accounts.filter((x) => store.isReady(x, now));
       const openIn = (list, l) => (max == null ? list : openAccounts(list, { load: l, cache, now, max }).open);
-      // A pinned account (the caller's `account`) that is ready: only it, under maxPerAccount.
+      // A pinned account (the caller's `account`) that is ready: only it, under its own maximum.
       const pinnedReady = !!this.pinned && preferred === this.pinned && ready.some((x) => x.name === this.pinned);
-      const pinnedRoom = (l) => max == null || (l.get(this.pinned) || 0) < max;
+      // an account's own maximum (maxJobs), else the global one
+      const maxOf = (name) => store.maxJobsOf(accounts.find((x) => x.name === name) || store.get(name), max);
+      const pinnedRoom = (l) => max == null || (l.get(this.pinned) || 0) < maxOf(this.pinned);
       // written into this run's ticket: the accounts it may use (the queue only counts the ready ones of them)
       this.accepts = pinnedReady ? [this.pinned] : accounts.map((x) => x.name);
       this.pinnedWait = pinnedReady ? this.pinned : null;
@@ -273,7 +276,7 @@ class Engine extends EventEmitter {
           const pool = store.load().filter((y) => providerOf(y) === this.provider && store.isReady(y, now));
           for (const t of ahead) {
             let n = null;
-            if (t.pinned) n = pool.some((x) => x.name === t.pinned) && (seen.get(t.pinned) || 0) < max ? t.pinned : null;
+            if (t.pinned) { const px = pool.find((x) => x.name === t.pinned); n = px && (seen.get(t.pinned) || 0) < store.maxJobsOf(px, max) ? t.pinned : null; }
             else {
               const can = openIn(pool, seen).filter((x) => !Array.isArray(t.accepts) || t.accepts.includes(x.name));
               n = can.length ? pickOrder(can, { load: seen, parked, cache, now })[0].x.name : null;
@@ -653,29 +656,31 @@ function pickOrder(accounts, { load = activeRuns(), parked = parkedLoad(), cache
 
 // ---- each worker's cap from its weekly quota ----
 // Daily spare = (100 - weekly % used) / days until the weekly reset (at least 0.25 day): how much of its week an account
-// can still spend per day. 10 %/day or more: 3 jobs at once; 5 to 10: 2; below 5: 1. A week at 95% or more: 0 (it only
-// takes a job, one, when every other ready worker is at its own cap). Unknown usage: 2. Never above `max` (Settings).
+// can still spend per day. It scales with the account's own maximum `max` (accounts.json maxJobs, else Settings' jobsPerWorker):
+// 10 %/day or more: max jobs at once; 5 to 10: max - 1 (at least 1); below 5: 1. A week at 95% or more: 0 (it only
+// takes a job, one, when every other ready worker is at its own cap). Unknown usage: 2 (never above max).
 const WEEK_FULL = 95;
 const DAY = 86400;
 function dailyCap(u, now, max = 3) {
   let pct = Number(u?.week?.pct);
   const raw = Number(u?.week?.resetsAt);
   const reset = weeklyReset(u, now);
-  if (!Number.isFinite(pct) || reset == null) return { cap: Math.min(2, max), unknown: true, spare: null, pct: null, reset: null };
+  if (!Number.isFinite(pct) || reset == null) return { cap: Math.min(2, max), max, unknown: true, spare: null, pct: null, reset: null };
   if (Number.isFinite(raw) && raw > 0 && raw <= now) pct = 0; // the reading is from before the reset: a new week
   const days = Math.max((reset - now) / DAY, 0.25);
   const spare = (100 - pct) / days;
-  if (pct >= WEEK_FULL) return { cap: 0, weekFull: true, spare, pct, reset, days };
-  return { cap: Math.min(max, spare >= 10 ? 3 : spare >= 5 ? 2 : 1), spare, pct, reset, days };
+  if (pct >= WEEK_FULL) return { cap: 0, max, weekFull: true, spare, pct, reset, days };
+  return { cap: Math.min(max, spare >= 10 ? max : spare >= 5 ? Math.max(1, max - 1) : 1), max, spare, pct, reset, days };
 }
 // The caps of a set of ready accounts of one provider, under a given load: Map name -> dailyCap(...) plus lastResort
-// (an account with a full week that may take one job because every other one is at its cap).
+// (an account with a full week that may take one job because every other one is at its cap). `max`: the global
+// maximum (Settings' jobsPerWorker); an account with its own maxJobs uses that instead (store.maxJobsOf).
 function workerCaps(accounts, { load = activeRuns(), cache = usageCache(), now = store.nowSec(), max = 3 } = {}) {
-  const caps = new Map(accounts.map((x) => [x.name, dailyCap(cache[x.name]?.data || null, now, max)]));
+  const caps = new Map(accounts.map((x) => [x.name, dailyCap(cache[x.name]?.data || null, now, store.maxJobsOf(x, max))]));
   const full = new Map(accounts.map((x) => [x.name, (load.get(x.name) || 0) >= caps.get(x.name).cap]));
   for (const x of accounts) {
     const c = caps.get(x.name);
-    if (c.weekFull && max > 0 && accounts.every((y) => y === x || full.get(y.name))) caps.set(x.name, { ...c, cap: 1, lastResort: true });
+    if (c.weekFull && c.max > 0 && accounts.every((y) => y === x || full.get(y.name))) caps.set(x.name, { ...c, cap: 1, lastResort: true });
   }
   return caps;
 }

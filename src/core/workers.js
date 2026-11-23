@@ -1257,10 +1257,13 @@ function statusText(cwd) {
         p.o.hot ? `5h window at ${Math.round(p.o.pct)}%, used after others with as many jobs` : '',
         p.o.reset ? `week resets ${when(p.o.reset)}` : 'weekly reset unknown',
       ].filter(Boolean).join('; ');
-      const line = !store.isReady(a, now) ? '' : !p ? `full: ${running} of ${c ? c.cap : cap} jobs`
+      const line = !store.isReady(a, now) ? '' : !p ? `full: ${running} of ${c ? c.cap : store.maxJobsOf(a, cap)} jobs`
         : `${p.k === 0 ? 'next in line' : `#${p.k + 1} in line`} (${why})`;
       // its tier (Accounts panel: 1 = most preferred): at the same number of running jobs a lower tier goes first
-      extra = ` · ${running} running, ${parkedHere} parked${capText ? ` · ${capText}` : ` (up to ${cap} at once)`}${line ? ` · ${line}` : ''} · tier ${store.tierOf(a)}`;
+      // its maximum: its own (accounts.json maxJobs, set on its card) or the global Settings value
+      const own = store.cleanMaxJobs(a.maxJobs);
+      const most = own ?? cap;
+      extra = ` · ${running} running, ${parkedHere} parked${capText ? ` · ${capText}` : ` (up to ${most} at once)`}${line ? ` · ${line}` : ''} · max ${most} at once (${own != null ? 'its own setting' : 'Settings'}) · tier ${store.tierOf(a)}`;
     }
     lines.push(`  - ${label(a)} [${kind}] ${state}${bits ? ` (${bits})` : ''}${extra}`);
   }

@@ -490,7 +490,14 @@ dialog.sheet::backdrop { background: var(--backdrop); animation: fade 160ms var(
 
 /* ---------- leader as a worker, tiers, progress checks, dispatch (2026-11-19) ---------- */
 .acct-opt { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin: 8px 0 0 46px; font-size: 12px; color: var(--ink-2); }
-.acct-ctl { display: flex; align-items: center; gap: 8px; margin: 8px 0 0 46px; min-width: 0; }
+.acct-ctl { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin: 8px 0 0 46px; min-width: 0; }
+.maxjobs { display: inline-flex; align-items: center; gap: 2px; flex: none; font-size: 12px; color: var(--ink-2); }
+.maxjobs.own .maxjobs-v { color: var(--ink); }
+.maxjobs-v { padding: 0 4px; white-space: nowrap; }
+.step-btn { width: 20px; height: 20px; border: 0; border-radius: 6px; background: transparent; color: var(--ink-2); font: inherit; line-height: 1; cursor: pointer; }
+.step-btn:hover { background: var(--hover); color: var(--ink); }
+.step-btn:active { background: var(--press); }
+.step-btn:disabled { opacity: 0.35; cursor: default; background: transparent; }
 .ctl-k { font-size: 12px; color: var(--ink-2); }
 .seg.tier { width: 96px; flex: none; }
 .seg.tier .seg-btn { padding-top: 2px; padding-bottom: 2px; }

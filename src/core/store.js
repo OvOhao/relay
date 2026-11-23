@@ -302,6 +302,26 @@ function jobsPerWorker(settings = loadSettings()) {
   const n = Number(settings && settings.jobsPerWorker);
   return Number.isFinite(n) && n >= 1 ? Math.min(Math.floor(n), MAX_JOBS_PER_WORKER) : MAX_JOBS_PER_WORKER;
 }
+// One account's own maximum (accounts.json `maxJobs`, a whole number 1 to MAX_JOBS_PER_ACCOUNT): the jobs that account
+// may run at once, instead of the global jobsPerWorker. Absent (or anything else) = the global value. Its quota cap
+// (core/engine.js dailyCap) scales from it.
+const MAX_JOBS_PER_ACCOUNT = 6;
+const cleanMaxJobs = (v) => { const n = typeof v === 'string' && v.trim() !== '' ? Number(v) : v; return Number.isInteger(n) && n >= 1 && n <= MAX_JOBS_PER_ACCOUNT ? n : null; };
+// The jobs `a` may run at once: its own maxJobs, else `fallback` (the global jobsPerWorker by default).
+const maxJobsOf = (a, fallback = jobsPerWorker()) => cleanMaxJobs(a && a.maxJobs) ?? fallback;
+// Sets (1 to MAX_JOBS_PER_ACCOUNT) or clears (null, '', 'default': back to the global value) one account's own maximum.
+// Only for an account that takes jobs (the leader only while its switch "Leader takes jobs too" is on). Throws on a bad
+// account or value; returns { maxJobs (own, or null), maxJobsEff (in force) }.
+function setMaxJobs(name, value) {
+  const a = get(name);
+  if (!a) throw new Error('Unknown account.');
+  if (!isWorker(a)) throw new Error('This account does not take jobs (the leader takes them only with "Leader takes jobs too" on).');
+  const clear = value === null || value === undefined || value === '' || value === 'default';
+  const n = clear ? null : cleanMaxJobs(value);
+  if (!clear && n == null) throw new Error(`The most jobs at once is a whole number from 1 to ${MAX_JOBS_PER_ACCOUNT} (or "default" for Settings' value).`);
+  update(a.name, { maxJobs: n ?? undefined }); // cleared: the field goes (JSON drops undefined)
+  return { maxJobs: n, maxJobsEff: maxJobsOf(get(a.name)) };
+}
 // Seconds a background job may wait for a worker or its folder (Infinity = no limit; see backgroundMaxWaitMin).
 function backgroundWaitSec(settings = loadSettings()) {
   if (process.env.RELAY_BG_WAIT_SEC) return Number(process.env.RELAY_BG_WAIT_SEC); // tests
@@ -326,5 +346,5 @@ module.exports = {
   PRIORITIES, PRIORITY_RANK, cleanPriority,
   markLimited, markNeedsLogin, markUsed, setDesktop, observeLeader, getLeaderSeen, rememberAccountUuid, emailForUuid, nextAvailable, earliestUnblock,
   isWorker, TIERS, cleanTier, tierOf, backgroundWaitSec,
-  loadSettings, saveSettings, jobsPerWorker, MAX_JOBS_PER_WORKER, postChecksMaxSec, POST_CHECKS_MAX_SEC, cleanAllowedTools, cleanPresets, choosePreset, SECURITY_PRESET, nowSec,
+  loadSettings, saveSettings, jobsPerWorker, MAX_JOBS_PER_WORKER, MAX_JOBS_PER_ACCOUNT, cleanMaxJobs, maxJobsOf, setMaxJobs, postChecksMaxSec, POST_CHECKS_MAX_SEC, cleanAllowedTools, cleanPresets, choosePreset, SECURITY_PRESET, nowSec,
 };
