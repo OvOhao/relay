@@ -3,6 +3,7 @@
 // recognised without the user doing anything. Everything runs in throw-away folders with a fake `claude`.
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const T = require('./helpers/timing');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
@@ -124,8 +125,7 @@ test('panel API: "use my current login" says plainly why it cannot see a desktop
     assert.match(error, /Add account/);
     const state = async () => (await fetch(`${srv.origin}/api/state`, { headers: { cookie } })).json();
     await state(); // starts the background probe of the command-line login; the panel's next refresh sees the answer
-    await new Promise((r) => setTimeout(r, 700));
-    const s = await state();
+    const s = await T.until(async () => { const x = await state(); return x.cli && x.cli.checked && x; }).catch(() => state());
     assert.deepEqual([s.cli.checked, s.cli.loggedIn], [true, false], 'so the panel hides the button instead of offering a dead end');
   } finally {
     delete process.env.FAKE_LOGGED_OUT;

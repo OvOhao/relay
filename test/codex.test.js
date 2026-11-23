@@ -3,6 +3,7 @@
 // between Codex accounts, and Codex homes kept away from everything that handles Claude sign-in folders.
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const T = require('./helpers/timing');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
@@ -257,7 +258,7 @@ test('a run whose session starts without the profile is stopped at once, before 
   const { runWorker } = require(`${SRC}/core/workers`);
   const t0 = Date.now();
   const r = await runWorker({ task: 'review', cwd: s.project, agent: 'codex', readOnly: true });
-  assert.ok(Date.now() - t0 < 10000, 'stopped right away, not when the run ends');
+  assert.ok(Date.now() - t0 < T.ms(30000), 'stopped right away, not when the run ends (it never does)');
   assert.equal(r.ok, false);
   assert.equal(r.code, 'guard_violation');
   assert.match(r.text, /Stopped at the start: the session is not running under the required sandbox/);

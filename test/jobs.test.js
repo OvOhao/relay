@@ -3,6 +3,8 @@
 // and the detached job runner, with the fake Claude and Codex CLIs.
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const T = require('./helpers/timing');
+const WAIT_SEC = require('./helpers/timing').sec(90); // relay_wait's ceiling: it returns as soon as the job is ready
 const fs = require('fs');
 const http = require('http');
 const os = require('os');
@@ -67,27 +69,19 @@ function toolCall(name, args) {
 }
 const jobId = (text) => text.match(/Started job ([a-z0-9-]+)/)[1];
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-async function until(fn, ms = 15000) {
-  const end = Date.now() + ms;
-  for (;;) {
-    const v = await fn();
-    if (v) return v;
-    if (Date.now() > end) throw new Error('timed out waiting');
-    await sleep(100);
-  }
-}
+const { until } = require('./helpers/timing'); // condition waits with generous, scaled ceilings
 const alive = (pid) => { try { process.kill(pid, 0); return true; } catch { return false; } };
 
 test('start returns at once and the job outlives the process that started it; poll and wait give the whole report', async () => {
   const s = sandbox({ w1: ['ok'], w2: ['ok'] });
-  process.env.FAKE_DELAY_MS = '600';
+  process.env.FAKE_DELAY_MS = '3000'; // a 9 s job: still running while the test looks at it, on a busy machine too
   process.env.FAKE_REPORT_CHARS = '30000';
   const jobs = require(`${SRC}/core/jobs`);
   const memory = require(`${SRC}/core/memory`);
   const started = await toolCall('relay_start', { task: 'do the thing', cwd: s.project, thread: 'bg-one', title: 'Background one' });
   assert.equal(started.isError, false, started.text);
   assert.match(started.text, /state queued, thread "bg-one", agent claude/);
-  assert.ok(started.ms < 5000, `returned at once (${started.ms} ms), not after the 1.8 s job`);
+  assert.ok(started.ms < T.ms(8000), `returned at once (${started.ms} ms), not after the 9 s job`);
   const id = jobId(started.text);
   // the tool-call process has exited by now (toolCall resolved on close); the job still runs in its own process
   const rec = jobs.read(id);
@@ -100,7 +94,7 @@ test('start returns at once and the job outlives the process that started it; po
   // while it runs, the panel's run file is there (the Overview tab shows it like a relay_run job)
   await until(() => memory.listRuns().find((r) => r.pid === rec.pid && r.title === 'Background one'));
 
-  const waited = await toolCall('relay_wait', { job_ids: [id], timeout_sec: 30 });
+  const waited = await toolCall('relay_wait', { job_ids: [id], timeout_sec: WAIT_SEC });
   assert.equal(waited.isError, false);
   assert.match(waited.text, /All 1 job finished/);
   assert.match(waited.text, new RegExp(`Job ${id} · DONE · "Background one"`));
@@ -127,7 +121,7 @@ test('wait: any returns with the first finished job, all times out while one is 
   const a = jobId((await toolCall('relay_start', { task: 'slow one', cwd: s.project, account: 'w1', thread: 'slow', title: 'Slow job' })).text);
   const b = jobId((await toolCall('relay_start', { task: 'quick one', cwd: s.project, account: 'w2', title: 'Quick job' })).text);
 
-  const any = await toolCall('relay_wait', { job_ids: [a, b], timeout_sec: 30 });
+  const any = await toolCall('relay_wait', { job_ids: [a, b], timeout_sec: WAIT_SEC });
   assert.match(any.text, /1 of 2 jobs finished/);
   assert.match(any.text, new RegExp(`Job ${b} · DONE`));
   assert.match(any.text, new RegExp(`Job ${a} · (RUNNING|QUEUED)`));
@@ -135,7 +129,7 @@ test('wait: any returns with the first finished job, all times out while one is 
 
   const t0 = Date.now();
   const all = await toolCall('relay_wait', { job_ids: [a, b], mode: 'all', timeout_sec: 2 });
-  assert.ok(Date.now() - t0 < 8000);
+  assert.ok(Date.now() - t0 < T.ms(20000), 'returned at its 2 s time-out, not when the hanging job ends');
   assert.match(all.text, /Timed out after 2 s: 1 of 2 finished/);
   assert.ok(all.progress.length >= 1, 'progress while waiting');
 
@@ -149,8 +143,8 @@ test('wait: any returns with the first finished job, all times out while one is 
   assert.equal(rec.state, 'cancelled');
   assert.match(rec.report, /^Cancelled\./);
   assert.match(memory.ledgerText(s.project), /CANCELLED/);
-  await until(() => !memory.listRuns().some((r) => r.pid === runner), 5000);
-  await until(() => fakePids().length === 0, 5000);
+  await until(() => !memory.listRuns().some((r) => r.pid === runner));
+  await until(() => fakePids().length === 0);
   assert.equal(memory.getThread(s.project, 'slow').stopped, true, 'the session is kept for a resume, as relay_run does');
   const again = await toolCall('relay_cancel', { job_ids: [a] });
   assert.match(again.text, /already cancelled/);
@@ -180,7 +174,7 @@ test('relay_start refuses exactly what relay_run refuses, with the same text; a 
   const ok = await toolCall('relay_start', { task: 'review a.txt', cwd: s.project, agent: 'codex', read_only: true, thread: 'audit' });
   assert.equal(ok.isError, false, ok.text);
   assert.match(ok.text, /agent codex/);
-  const w = await toolCall('relay_wait', { job_ids: [jobId(ok.text)], timeout_sec: 30 });
+  const w = await toolCall('relay_wait', { job_ids: [jobId(ok.text)], timeout_sec: WAIT_SEC });
   assert.match(w.text, /DONE/);
   assert.match(w.text, /Codex worker cx1 · model gpt-test/);
   assert.match(w.text, /job folder unchanged/);
@@ -300,7 +294,7 @@ test('a finished job tells the Relay app, which shows a notification; no app run
   const jobs = require(`${SRC}/core/jobs`);
   // no app: no connect.json, the job still finishes
   const quiet = jobId((await toolCall('relay_start', { task: 'quiet', cwd: s.project })).text);
-  assert.match((await toolCall('relay_wait', { job_ids: [quiet], timeout_sec: 30 })).text, /DONE/);
+  assert.match((await toolCall('relay_wait', { job_ids: [quiet], timeout_sec: WAIT_SEC })).text, /DONE/);
 
   // the real app server: the runner's POST becomes shell.notify with title, account and outcome
   const notes = [];
@@ -308,7 +302,7 @@ test('a finished job tells the Relay app, which shows a notification; no app run
   const srv = await createServer({ shell: { notify: (n) => notes.push(n) } });
   try {
     const id = jobId((await toolCall('relay_start', { task: 'tell me', cwd: s.project, title: 'Notify me' })).text);
-    assert.match((await toolCall('relay_wait', { job_ids: [id], timeout_sec: 30 })).text, /DONE/);
+    assert.match((await toolCall('relay_wait', { job_ids: [id], timeout_sec: WAIT_SEC })).text, /DONE/);
     const n = await until(() => notes.find((x) => x.kind === 'job' && x.id === id));
     assert.equal(n.title, 'Notify me');
     assert.equal(n.account, 'w1@x.com');

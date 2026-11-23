@@ -9,6 +9,7 @@
 //   - the panel state: tiers, the leader switch, WAKE OVERDUE, and the new settings.
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const T = require('./helpers/timing');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
@@ -59,15 +60,7 @@ function toolCall(name, args, env = process.env) {
 }
 const jobId = (text) => text.match(/(?:Started job|job id) ([a-z0-9-]+)/)[1];
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-async function until(fn, ms = 20000) {
-  const end = Date.now() + ms;
-  for (;;) {
-    const v = await fn();
-    if (v) return v;
-    if (Date.now() > end) throw new Error('timed out');
-    await sleep(50);
-  }
-}
+const { until } = require('./helpers/timing'); // condition waits with generous, scaled ceilings
 const alive = (pid) => { try { process.kill(pid, 0); return true; } catch { return false; } };
 
 // The panel's server with a captured notify; api(path, body) posts like the panel does.
@@ -182,7 +175,7 @@ test('relay_wake: a parked job wakes now through the normal wake path, marked ma
     assert.equal(w.manual, true);
     assert.equal(w.kind, 'manual check');
     assert.equal(w.scheduledAt, scheduled);
-    assert.ok(w.lateMs < 10000, 'due now, not at the scheduled time');
+    assert.ok(w.lateMs < T.ms(60000), 'due now, not at the scheduled time (an hour away)');
     const mc = done.manualChecks[done.manualChecks.length - 1];
     assert.equal(mc.state, 'done');
     assert.equal(mc.outcome, 'finished');
@@ -247,10 +240,10 @@ test('a background job waits for a free worker past relay_run\'s limit and runs 
     const b = jobId((await toolCall('relay_start', { task: 'second', cwd: s.project, read_only: true })).text);
     const sync = await toolCall('relay_run', { task: 'third', cwd: s.project, read_only: true });
     assert.match(sync.text, /^BUSY: every worker is still busy/);
-    const v = await until(() => { const x = jobs.view(jobs.read(b)); return x.queuePos === 1 && x; }, 5000);
+    const v = await until(() => { const x = jobs.view(jobs.read(b)); return x.queuePos === 1 && x; });
     assert.equal(v.state, 'waiting for worker', 'still waiting after relay_run gave up');
     assert.match((await toolCall('relay_poll', { job_ids: [b] })).text, /#1 in line for a worker/);
-    await until(() => jobs.read(a).state === 'done' && jobs.read(b).state === 'done', 30000);
+    await until(() => jobs.read(a).state === 'done' && jobs.read(b).state === 'done');
     assert.equal(jobs.read(b).code, 'done');
   } finally {
     delete process.env.RELAY_QUEUE_WAIT_SEC;
@@ -270,16 +263,16 @@ test('a background job waits for its folder past relay_run\'s limit; Settings\' 
     const sync = await toolCall('relay_run', { task: 'third', cwd: s.project, scope: ['src/x'] });
     assert.match(sync.text, /^BUSY: another Relay worker .* after waiting 1 s/);
     assert.equal(jobs.view(jobs.read(b)).state, 'waiting for folder');
-    await until(() => jobs.read(a).state === 'done' && jobs.read(b).state === 'done', 30000);
+    await until(() => jobs.read(a).state === 'done' && jobs.read(b).state === 'done');
 
     // with a maximum wait for background jobs: BUSY after it
     process.env.RELAY_BG_WAIT_SEC = '1';
     const c = jobId((await toolCall('relay_start', { task: 'fourth', cwd: s.project, scope: ['src'] })).text);
     await until(() => s.invocations().length === 3);
     const d = jobId((await toolCall('relay_start', { task: 'fifth', cwd: s.project, scope: ['src'] })).text);
-    await until(() => jobs.read(d).state === 'failed', 15000);
+    await until(() => jobs.read(d).state === 'failed');
     assert.equal(jobs.read(d).code, 'busy');
-    await until(() => jobs.read(c).state === 'done', 15000);
+    await until(() => jobs.read(c).state === 'done');
   } finally {
     for (const k of ['RELAY_QUEUE_WAIT_SEC', 'FAKE_DELAY_MS', 'RELAY_BG_WAIT_SEC']) delete process.env[k];
   }

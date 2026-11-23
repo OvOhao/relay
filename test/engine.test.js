@@ -1,6 +1,7 @@
 'use strict';
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const T = require('./helpers/timing');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
@@ -93,9 +94,9 @@ test('no usable account is a clear error, not a hang', async () => {
 });
 
 test('stop() kills a running attempt', async () => {
-  const { engine } = sandbox({ a: ['hang'] });
+  const { engine, invocations } = sandbox({ a: ['hang'] });
   const p = engine.send({ prompt: 'x' });
-  await new Promise((r) => setTimeout(r, 600));
+  await T.until(() => { try { return engine.running && invocations().length; } catch { return false; } }).catch(() => {}); // the fake worker runs
   assert.equal(engine.running, true);
   engine.stop();
   await p;

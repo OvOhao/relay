@@ -62,7 +62,10 @@ function breakStale(lf, seen, staleMs) {
 
 // stats (optional object): filled with waitMs (until the lock was taken, or until the timeout) and holdMs (fn's run
 // time), for callers that record slow locks.
-function withFileLock(lockPath, fn, { timeoutMs = 10000, staleMs = 15000, stats = null } = {}) {
+// How long a waiter waits for a lock before it gives up (ELOCKTIMEOUT): 10 s. RELAY_LOCK_TIMEOUT_MS overrides it,
+// only for the tests that hammer one lock from many processes on a machine that may be busy with other work.
+const lockTimeoutMs = () => Number(process.env.RELAY_LOCK_TIMEOUT_MS) || 10000;
+function withFileLock(lockPath, fn, { timeoutMs = lockTimeoutMs(), staleMs = 15000, stats = null } = {}) {
   const lf = `${lockPath}.lock`;
   const t0 = Date.now();
   if (stats) Object.assign(stats, { waitMs: 0, holdMs: 0 });

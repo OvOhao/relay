@@ -3,6 +3,7 @@
 // job, across processes (tickets under the pick lock). A parked job keeps its priority when it wakes.
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const WAIT_SEC = require('./helpers/timing').sec(90); // relay_wait's ceiling: it returns as soon as the job is ready
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
@@ -12,15 +13,7 @@ const ROOT = path.join(__dirname, '..');
 const SRC = path.join(ROOT, 'src');
 const FAKE = path.join(__dirname, 'fake-claude.js');
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-async function until(fn, ms = 20000) {
-  const end = Date.now() + ms;
-  for (;;) {
-    const v = await fn();
-    if (v) return v;
-    if (Date.now() > end) throw new Error('timed out waiting');
-    await sleep(50);
-  }
-}
+const { until } = require('./helpers/timing'); // condition waits with generous, scaled ceilings
 
 function sandbox({ plan = {}, delay = 200, minuteMs = 600, names = ['w1'] } = {}) {
   const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'relay-prio-')));
@@ -133,7 +126,7 @@ test('a parked job keeps its priority when it wakes: it goes before an older nor
   process.env.RELAY_BUSY_POLL_MS = '100';
   assert.match(started.text, /priority high/);
   const id = started.text.match(/Started job ([a-z0-9-]+)/)[1];
-  const parked = await toolCall('relay_wait', { job_ids: [id], timeout_sec: 30 });
+  const parked = await toolCall('relay_wait', { job_ids: [id], timeout_sec: WAIT_SEC });
   assert.match(parked.text, /PARKED/);
   assert.match(parked.text, /priority high/);
   const jobs = require(`${SRC}/core/jobs`);
@@ -149,7 +142,7 @@ test('a parked job keeps its priority when it wakes: it goes before an older nor
   assert.match(poll.text, /WAITING FOR WORKER/);
   assert.match(poll.text, /priority normal \(#2 in line for a worker\)/);
   s.unblock();
-  await toolCall('relay_wait', { job_ids: [id, nid], mode: 'all', timeout_sec: 30 });
+  await toolCall('relay_wait', { job_ids: [id, nid], mode: 'all', timeout_sec: WAIT_SEC });
   const inv = s.invocations();
   assert.equal(inv.length, 3);
   assert.equal(inv[1].resume, sid, 'the high-priority wake got the slot first');

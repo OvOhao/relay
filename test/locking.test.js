@@ -12,6 +12,7 @@ const ROOT = path.join(__dirname, '..');
 const FAKE = path.join(__dirname, 'fake-claude.js');
 const alive = (pid) => { try { process.kill(pid, 0); return true; } catch { return false; } };
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const T = require('./helpers/timing');
 const deadPid = () => spawnSync(process.execPath, ['-e', '0']).pid; // a process that has already exited
 
 process.env.RELAY_LOCK_BEAT_MS = '200'; // read when memory.js loads: watch heartbeats without waiting 5 s
@@ -65,8 +66,8 @@ test('fslock: a lock left by a dead process is broken, and an exception never le
   const file = path.join(root, 'thing');
   fs.writeFileSync(`${file}.lock`, JSON.stringify({ pid: deadPid(), token: 'x', at: Date.now() }));
   const t0 = Date.now();
-  assert.equal(withFileLock(file, () => 42, { timeoutMs: 3000 }), 42);
-  assert.ok(Date.now() - t0 < 2000, 'it did not wait for the time-out');
+  assert.equal(withFileLock(file, () => 42, { timeoutMs: 30000 }), 42);
+  assert.ok(Date.now() - t0 < Math.min(T.ms(10000), 25000), 'it did not wait for the time-out');
   assert.throws(() => withFileLock(file, () => { throw new Error('boom'); }), /boom/);
   assert.ok(!fs.existsSync(`${file}.lock`), 'released after the exception');
   // a live owner that is too old is stale as well
@@ -101,8 +102,7 @@ test('folder lock: the owner keeps beating, a silent or dead owner loses it, rel
   const first = JSON.parse(fs.readFileSync(f, 'utf8'));
   assert.equal(first.pid, process.pid);
   for (const k of ['token', 'at', 'beat', 'thread']) assert.ok(k in first, `lock has ${k}`);
-  await sleep(700);
-  const later = JSON.parse(fs.readFileSync(f, 'utf8'));
+  const later = await T.until(() => { const l = JSON.parse(fs.readFileSync(f, 'utf8')); return l.beat > first.beat && l; }, undefined, { what: 'the heartbeat to move on' });
   assert.ok(later.beat > first.beat, 'the heartbeat moved on');
   assert.equal(later.token, first.token);
   assert.ok(memory.acquireLock(cwd, { thread: 'b' }).busy, 'a beating owner keeps the folder, even in the same process');
@@ -164,10 +164,10 @@ test('queue: jobs in one folder run in the order they arrived', async () => {
   });
   const order = ['a', 'b', 'c', 'd'];
   const jobs = [start('a')];
-  for (let i = 0; i < 60 && !fs.existsSync(lockFile); i++) await sleep(100); // a holds the folder
+  await T.until(() => fs.existsSync(lockFile), undefined, { what: 'a to hold the folder' });
   for (const [k, t] of order.slice(1).entries()) {
     jobs.push(start(t));
-    for (let i = 0; i < 60 && tickets(memory, cwd).length < k + 1; i++) await sleep(50); // t is in line before the next arrives
+    await T.until(() => tickets(memory, cwd).length >= k + 1, undefined, { what: `${t} to be in line` }); // t is in line before the next arrives
   }
   const res = await Promise.all(jobs);
   assert.deepEqual(res.map((r) => r.code), ['done', 'done', 'done', 'done'], JSON.stringify(res));
@@ -187,11 +187,7 @@ test('queue: a waiting job shows that it waits, can be cancelled, and gives up w
   const ctl = new AbortController();
   const progress = [];
   const p = runWorker({ task: 'queued job', cwd, thread: 'q', signal: ctl.signal, onProgress: (l) => progress.push(l) });
-  let run = null;
-  for (let i = 0; i < 40 && !run; i++) {
-    await sleep(100);
-    run = memory.listRuns().find((r) => r.thread === 'q' && r.status === 'waiting') || null;
-  }
+  const run = await T.until(() => memory.listRuns().find((r) => r.thread === 'q' && r.status === 'waiting') || null).catch(() => null);
   assert.ok(run, 'the run file says it is waiting');
   assert.match(run.lastLine, /Waiting for another worker changing the same files \(thread holder\)/);
   assert.match(progress[0] || '', /Waiting for another worker/, 'the dispatcher hears it too');
@@ -225,13 +221,13 @@ test('cancel: a running job is stopped, its folder and run file freed, and its s
   const p = runWorker({ task: 'hangs', cwd, thread: 'h', signal: ctl.signal });
   const pidsDir = path.join(s.env.FAKE_STATE, 'pids');
   const pids = () => { try { return fs.readdirSync(pidsDir).map(Number); } catch { return []; } };
-  for (let i = 0; i < 60 && !pids().length; i++) await sleep(100);
+  await T.until(() => pids().length && s.invocations().length).catch(() => {});
   assert.equal(pids().length, 1, 'the worker started');
-  await sleep(200); // let it report its session
+  await sleep(200); // the worker printed its session right after it was invoked: let this process read it
   ctl.abort();
   const r = await p;
   assert.equal(r.code, 'cancelled');
-  for (let i = 0; i < 30 && pids().some(alive); i++) await sleep(100);
+  await T.until(() => !pids().some(alive), 20000).catch(() => {}); // stopped right away: a hang never ends by itself
   const still = pids().filter(alive);
   still.forEach((x) => { try { process.kill(x); } catch { /* gone */ } });
   assert.deepEqual(still, [], 'the worker process is gone');

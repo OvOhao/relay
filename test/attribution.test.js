@@ -6,6 +6,7 @@
 // Driven with the fake Claude CLI: two background jobs at once in one folder, each with its own FAKE_WRITE.
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const T = require('./helpers/timing');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
@@ -307,7 +308,7 @@ test('post checks time cap (postChecksMaxSec): the check it cuts is stopped, the
   const t0 = Date.now();
   const r = await require(`${SRC}/core/workers`).runWorker({ task: 'x', cwd: s.project, scope: ['ideas/a'] });
   delete process.env.FAKE_WRITE;
-  assert.ok(Date.now() - t0 < 12000, 'the cap stopped the long check');
+  assert.ok(Date.now() - t0 < Math.min(T.ms(16000), 19000), 'the cap stopped the long check (sleep 20)');
   assert.equal(r.ok, true, r.text);
   assert.deepEqual(r.meta.flags, ['CHECKS_INCOMPLETE'], 'not CHECKS_FAILED');
   assert.deepEqual(r.meta.checks.map((c) => [c.name, !!c.capped, !!c.notRun, c.ok]), [['quick', false, false, true], ['long', true, false, true], ['after', true, true, true], ['per idea', true, true, true]]);

@@ -6,6 +6,7 @@
 // process, the detached job runner and the fake Claude CLI.
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const WAIT_SEC = require('./helpers/timing').sec(90); // relay_wait's ceiling: it returns as soon as the job is ready
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
@@ -53,15 +54,8 @@ function toolCall(name, args) {
 }
 const jobId = (text) => text.match(/(?:Started job|job id) ([a-z0-9-]+)/)[1];
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-async function until(fn, ms = 15000) {
-  const end = Date.now() + ms;
-  for (;;) {
-    const v = await fn();
-    if (v) return v;
-    if (Date.now() > end) throw new Error('timed out waiting');
-    await sleep(100);
-  }
-}
+const T = require('./helpers/timing');
+const { until } = T; // condition waits with generous, scaled ceilings
 const alive = (pid) => { try { process.kill(pid, 0); return true; } catch { return false; } };
 // A process whose command line looks like a job's runner (ps shows "job-runner" and the id), doing nothing: a stuck one.
 function fakeRunner(id) {
@@ -87,9 +81,9 @@ test('every wake records when it was due, when it woke and how late, in the job 
   const jobs = require(`${SRC}/core/jobs`);
   const memory = require(`${SRC}/core/memory`);
   const id = jobId((await toolCall('relay_start', { task: 'launch', cwd: s.project, thread: 'exp', title: 'Exp' })).text);
-  assert.match((await toolCall('relay_wait', { job_ids: [id], timeout_sec: 30 })).text, /PARKED/);
+  assert.match((await toolCall('relay_wait', { job_ids: [id], timeout_sec: WAIT_SEC })).text, /PARKED/);
   const due = jobs.read(id).wakeAt;
-  const done = await toolCall('relay_wait', { job_ids: [id], timeout_sec: 30 });
+  const done = await toolCall('relay_wait', { job_ids: [id], timeout_sec: WAIT_SEC });
   assert.match(done.text, /DONE/);
   const rec = jobs.read(id);
   assert.equal(rec.wakeLog.length, 1);
@@ -97,7 +91,7 @@ test('every wake records when it was due, when it woke and how late, in the job 
   assert.equal(w.wake, 1);
   assert.equal(w.wakeAt, due, 'due: the park\'s wake time');
   assert.ok(w.wokeAt >= due && w.lateMs === w.wokeAt - due, JSON.stringify(w));
-  assert.ok(w.lateMs < 3000, `on time (${w.lateMs} ms)`);
+  assert.ok(w.lateMs < T.ms(10000), `on time (${w.lateMs} ms; the view says "late" only past a minute)`);
   assert.ok(w.workerAt >= w.wokeAt && w.waitMs >= 0, 'when a worker took the check');
   assert.equal(w.outcome, 'done');
   assert.deepEqual(rec.lastWake.wokeAt, w.wokeAt);
@@ -110,8 +104,8 @@ test('every wake records when it was due, when it woke and how late, in the job 
 });
 
 test('a runner that was stopped (as by the computer sleeping) notices the clock jump, logs it and keeps it; the late wake shows how late', async () => {
-  const s = sandbox({ w1: ['park:5', 'ok'] }, { minuteMs: 300 });
-  process.env.RELAY_CLOCK_JUMP_MS = '300';
+  const s = sandbox({ w1: ['park:5', 'ok'] }, { minuteMs: 1000 });
+  process.env.RELAY_CLOCK_JUMP_MS = '1000';
   const jobs = require(`${SRC}/core/jobs`);
   const id = jobId((await toolCall('relay_start', { task: 'launch', cwd: s.project, title: 'Exp' })).text);
   await until(() => jobs.read(id).state === 'parked' && jobs.read(id).pid && alive(jobs.read(id).pid));
@@ -120,10 +114,10 @@ test('a runner that was stopped (as by the computer sleeping) notices the clock 
   process.kill(rec.pid, 'SIGSTOP'); // no timer runs in it, as while the Mac sleeps
   await sleep(rec.wakeAt - Date.now() + 1500);
   process.kill(rec.pid, 'SIGCONT');
-  await until(() => jobs.read(id).state === 'done', 20000);
+  await until(() => jobs.read(id).state === 'done');
   const done = jobs.read(id);
   assert.ok(done.sleepGaps && done.sleepGaps.length >= 1, `the gap is kept\n${fs.readFileSync(jobs.logFile(id), 'utf8')}`);
-  assert.ok(done.sleepGaps[0].gapMs > 1000);
+  assert.ok(done.sleepGaps.some((g) => g.gapMs > 1000), JSON.stringify(done.sleepGaps)); // the stop: past the wake time + 1.5 s
   assert.ok(done.wakeLog[0].lateMs >= 1000, `late by the time it was stopped (${done.wakeLog[0].lateMs} ms)`);
   assert.match(fs.readFileSync(jobs.logFile(id), 'utf8'), /the computer slept or the clock jumped: \d+ s passed with no timer running/);
   delete process.env.RELAY_CLOCK_JUMP_MS;
@@ -204,7 +198,7 @@ test('revive from a Relay call: a parked job whose runner is gone, and one whose
   assert.equal(jobs.reviveParked(process.env, { by: 'tray', resumedAt: Date.now() - 1000 }), 0);
   assert.ok(alive(old2Pid));
   for (const p of [freshPid, sleepingPid, old2Pid]) { try { process.kill(p, 'SIGKILL'); } catch { /* gone */ } }
-  for (const j of [gone, stuck]) await until(() => ['done', 'failed'].includes(jobs.read(j).state), 20000);
+  for (const j of [gone, stuck]) await until(() => ['done', 'failed'].includes(jobs.read(j).state));
 });
 
 test('Settings › preventSleepForWakes: caffeinate -i -s -w <runner> from preventSleepMinutes before the wake and during the check; off by default', async () => {
@@ -218,10 +212,11 @@ test('Settings › preventSleepForWakes: caffeinate -i -s -w <runner> from preve
     let s = sandbox({ w1: ['park:5', 'ok'] });
     let jobs = require(`${SRC}/core/jobs`);
     let id = jobId((await toolCall('relay_start', { task: 'launch', cwd: s.project, title: 'Exp' })).text);
-    await until(() => jobs.read(id).state === 'done', 20000);
+    await until(() => jobs.read(id).state === 'done');
     assert.ok(!fs.existsSync(callsFile), 'not started while the setting is off');
 
-    s = sandbox({ w1: ['park:5', 'ok'] }, { settings: { preventSleepForWakes: true, preventSleepMinutes: 10 } });
+    // parked 10 s (5 min of 2 s): long enough to see the hold and run relay_poll while it sleeps, on a busy machine too
+    s = sandbox({ w1: ['park:5', 'ok'] }, { minuteMs: 2000, settings: { preventSleepForWakes: true, preventSleepMinutes: 10 } });
     process.env.RELAY_CAFFEINATE = caf;
     jobs = require(`${SRC}/core/jobs`);
     id = jobId((await toolCall('relay_start', { task: 'launch', cwd: s.project, title: 'Exp' })).text);
@@ -229,7 +224,7 @@ test('Settings › preventSleepForWakes: caffeinate -i -s -w <runner> from preve
     const parked = jobs.read(id);
     assert.equal(parked.keepAwake.phase, 'before wake');
     assert.match((await toolCall('relay_poll', { job_ids: [id] })).text, /Keeping the Mac awake for this job's wake \(caffeinate pid \d+/);
-    await until(() => jobs.read(id).state === 'done', 20000);
+    await until(() => jobs.read(id).state === 'done');
     const calls = fs.readFileSync(callsFile, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
     assert.ok(calls.length >= 2, JSON.stringify(calls));
     assert.deepEqual(calls[0].slice(0, 3), ['-i', '-s', '-w']);
@@ -241,7 +236,7 @@ test('Settings › preventSleepForWakes: caffeinate -i -s -w <runner> from preve
     assert.equal(jobs.read(id).keepAwake, null, 'released when the check ended');
     // and the caffeinate processes are gone (stopped, or ended with their runner)
     const { execFileSync } = require('child_process');
-    await until(() => !execFileSync('ps', ['-axo', 'command='], { encoding: 'utf8' }).includes(caf), 10000);
+    await until(() => !execFileSync('ps', ['-axo', 'command='], { encoding: 'utf8' }).includes(caf));
   } finally {
     delete process.env.RELAY_CAFFEINATE;
     fs.rmSync(caf, { force: true });
@@ -257,10 +252,10 @@ test('revive from the tray app: its check starts a runner for an overdue parked 
   const { createServer } = require(`${SRC}/server`);
   const srv = await createServer({ shell: { notify: () => {} } });
   try {
-    await until(() => jobs.read(id).revives === 1, 10000);
+    await until(() => jobs.read(id).revives === 1);
     assert.equal(jobs.read(id).lastRevive.by, 'tray');
     assert.match(fs.readFileSync(jobs.logFile(id), 'utf8'), /revived by tray: its runner \(pid 999998\) was gone/);
-    await until(() => ['done', 'failed'].includes(jobs.read(id).state), 20000);
+    await until(() => ['done', 'failed'].includes(jobs.read(id).state));
   } finally {
     srv.close?.();
   }

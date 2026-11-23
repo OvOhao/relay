@@ -27,6 +27,7 @@ function sandbox() {
 }
 const record = (id, state, extra = {}) => ({ id, state, title: `t-${id}`, project: 'p', cwd: '/tmp/p', createdAt: Date.now(), report: 'x'.repeat(2000), checks: [{ out: 'y'.repeat(2000) }], ...extra });
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const T = require('./helpers/timing');
 
 test('listLight parses a record once and again only when it changes; heavy fields are left out', async () => {
   const { jobs, parses } = sandbox();
@@ -133,10 +134,10 @@ test('the panel server builds nothing while no panel listens, pushes a change to
     const reader = res.body.getReader();
     let text = '';
     const pump = (async () => { try { for (;;) { const { value, done } = await reader.read(); if (done) break; text += Buffer.from(value).toString(); } } catch { /* closed */ } })();
-    await sleep(100);
+    await T.until(() => srv.clientCount() === 1).catch(() => {});
     assert.equal(srv.clientCount(), 1);
     fs.writeFileSync(path.join(runs, 'r1.json'), JSON.stringify({ id: 'r1', pid: process.pid, status: 'running', account: 'w2', updatedAt: Date.now() }));
-    for (let i = 0; i < 60 && !/"type":"runs"/.test(text); i++) await sleep(100);
+    await T.until(() => /"type":"runs"/.test(text)).catch(() => {});
     assert.match(text, /"type":"runs"/);
     assert.ok(built >= 1);
 

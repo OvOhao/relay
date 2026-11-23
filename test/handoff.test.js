@@ -4,6 +4,7 @@
 // Driven with the fake Claude CLI (FAKE_CONTEXT reports the context size; RELAY_HANDOFF prompts get a note).
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const WAIT_SEC = require('./helpers/timing').sec(90); // relay_wait's ceiling: it returns as soon as the job is ready
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
@@ -192,11 +193,11 @@ test('a parked job whose session is full is handed off at its wake; poll shows "
   const jobs = require(`${SRC}/core/jobs`);
   const started = await toolCall('relay_start', { task: 'launch the long run', cwd: s.project, title: 'Long run' });
   const id = started.text.match(/Started job ([a-z0-9-]+)/)[1];
-  const parked = await toolCall('relay_wait', { job_ids: [id], timeout_sec: 30 });
+  const parked = await toolCall('relay_wait', { job_ids: [id], timeout_sec: WAIT_SEC });
   assert.match(parked.text, /PARKED/, parked.text);
   const rec = jobs.read(id);
   assert.equal(rec.context.tokens, 180000);
-  const done = await toolCall('relay_wait', { job_ids: [id], timeout_sec: 30 });
+  const done = await toolCall('relay_wait', { job_ids: [id], timeout_sec: WAIT_SEC });
   assert.match(done.text, new RegExp(`Job ${id} · DONE`), done.text);
   assert.match(done.text, /handed off \(1\)/);
   const inv = s.invocations();

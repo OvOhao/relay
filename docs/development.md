@@ -59,6 +59,21 @@ tree's `node_modules`. If a change needs different dependencies, remove the syml
    nothing, if it does not), runs `launchctl kickstart gui/$UID/dev.relay.app`, then checks that the new process
    listens on the port in `~/.relay/connect.json`.
 
+## Tests on a busy machine
+
+Many tests drive real processes: tool calls, detached job runners and the fake `claude`. On a busy computer every
+process starts later and every timer fires later, so the tests never rely on a fixed pause. They wait for a condition
+with `until()` from `test/helpers/timing.js`, whose ceiling is 60 s by default. The ceiling only decides how long a
+broken run takes to fail. A slow but correct run still passes. Parked jobs that a test watches while they sleep are
+parked long enough (10 to 30 s) to be seen on a loaded machine too. Checks of the form "it took no longer than N ms"
+keep N well below the slow path they rule out (for example, a `sleep 20` that a time cap must stop).
+
+`RELAY_TEST_TIME_SCALE` multiplies every ceiling and margin. It defaults to 1. Set it above 1 on a very slow machine.
+Set it below 1, for example `RELAY_TEST_TIME_SCALE=0.3 npm test`, to see how much margin the suite has left. It never
+changes the timing of the code under test. Tests set that separately, with `RELAY_PARK_MINUTE_MS`, `RELAY_TICK` and
+the like. Each test sets `RELAY_HOME` and `RELAY_HUB` to a temporary folder before it loads `src/`, so no test reads or
+writes your real `~/.relay` or `~/.claude`.
+
 ## What picks up a change, and when
 
 | Part | Loads code | After a promotion |

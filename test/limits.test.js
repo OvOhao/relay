@@ -75,15 +75,7 @@ function sandbox(names = ['a', 'b'], plan = {}) {
 }
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-async function until(fn, ms = 20000) {
-  const t0 = Date.now();
-  for (;;) {
-    const v = fn();
-    if (v) return v;
-    if (Date.now() - t0 > ms) throw new Error('timed out waiting');
-    await sleep(25);
-  }
-}
+const { until } = require('./helpers/timing'); // condition waits with generous, scaled ceilings
 function toolCall(name, args) {
   return new Promise((resolve, reject) => {
     const child = spawn(process.execPath, [path.join(SRC, 'tool-call.js')], { env: process.env, stdio: ['pipe', 'pipe', 'inherit'] });

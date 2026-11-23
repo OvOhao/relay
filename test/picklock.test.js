@@ -53,15 +53,7 @@ function sandbox(plan = { w1: ['ok'] }, env = {}) {
     invocations: () => fs.readFileSync(path.join(process.env.FAKE_STATE, 'invocations.jsonl'), 'utf8').trim().split('\n').map((l) => JSON.parse(l)),
   };
 }
-async function until(fn, ms = 15000) {
-  const end = Date.now() + ms;
-  for (;;) {
-    const v = fn();
-    if (v) return v;
-    if (Date.now() > end) throw new Error('timed out');
-    await sleep(25);
-  }
-}
+const { until } = require('./helpers/timing'); // condition waits with generous, scaled ceilings
 
 test('a queued job keeps waiting while another job holds the pick lock past its timeout, keeps its ticket fresh, and then gets the worker', async () => {
   const s = sandbox();
@@ -72,7 +64,7 @@ test('a queued job keeps waiting while another job holds the pick lock past its 
   s.hold(holder.pid); // and another job holds the queue's lock
   const done = s.engine.send({ prompt: 'x' });
 
-  await sleep(1200); // four lock tries of 300 ms have timed out meanwhile
+  await until(() => s.engine.pickLock && s.engine.pickLock.timeouts >= 3); // three lock tries of 300 ms have timed out meanwhile
   assert.equal(s.engine.status, 'running', 'still waiting, not failed');
   assert.equal(waits.length, 1, 'said once that the queue is busy (at most once a minute)');
   s.letGo();
@@ -84,7 +76,8 @@ test('a queued job keeps waiting while another job holds the pick lock past its 
   // the lock is held again for longer than the ticket would last unrefreshed between picks: the beat goes on
   s.hold(holder.pid);
   const beat0 = ticket.beat;
-  await sleep(700);
+  await sleep(700); // longer than an unrefreshed ticket would last
+  await until(() => { const t = s.tickets(); return !t.length || t[0].token !== ticket.token || t[0].beat > beat0; }); // refreshed, or lost (asserted next)
   const now = s.tickets();
   assert.equal(now.length, 1, 'the ticket is kept');
   assert.equal(now[0].token, ticket.token, 'the same place in line');

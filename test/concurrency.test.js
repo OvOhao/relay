@@ -12,6 +12,7 @@ const ROOT = path.join(__dirname, '..');
 const FAKE = path.join(__dirname, 'fake-claude.js');
 const alive = (pid) => { try { process.kill(pid, 0); return true; } catch { return false; } };
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const T = require('./helpers/timing');
 
 function sandbox({ plan = {}, delay = 150, accounts = [['lead', { desktop: true }], ['w1', {}], ['w2', {}]] } = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'relay-conc-'));
@@ -19,6 +20,8 @@ function sandbox({ plan = {}, delay = 150, accounts = [['lead', { desktop: true 
     RELAY_HOME: path.join(root, 'home'), RELAY_HUB: path.join(root, 'hub'), FAKE_STATE: path.join(root, 'state'),
     FAKE_PLAN: JSON.stringify(plan), FAKE_DELAY_MS: String(delay), RELAY_CLAUDE_CMD: JSON.stringify([process.execPath, FAKE]),
     RELAY_TICK: '0.05', RELAY_SLACK: '0',
+    // many processes take the same file locks here: on a busy machine a waiter may need longer than the usual 10 s
+    RELAY_LOCK_TIMEOUT_MS: String(T.ms(60000)),
   };
   for (const d of [env.FAKE_STATE, env.RELAY_HUB]) fs.mkdirSync(d, { recursive: true });
   Object.assign(process.env, env);
@@ -70,7 +73,7 @@ test('six windows start jobs at the same moment in six folders: all finish, the 
 test('account 1 does A while account 2 starts B: A is not disturbed, both finish on their own accounts', async () => {
   const s = sandbox({ delay: 500 });
   const A = windowProc(s, { mode: 'run', task: 'job A', cwd: s.folder('projA'), thread: 'a', pin: 'w1' });
-  await sleep(700); // A is in the middle of its work
+  await T.until(() => s.invocations().some((i) => i.account === 'w1'), undefined, { what: 'A to start' }); // A is in the middle of its work
   const noise = Array.from({ length: 4 }, (_, k) => windowProc(s, { mode: 'store', account: 'lead', k, n: 20 })); // other windows busy writing the account list
   const B = windowProc(s, { mode: 'run', task: 'job B', cwd: s.folder('projB'), thread: 'b', pin: 'w2' });
   const [a, b] = await Promise.all([A, B]);
@@ -153,11 +156,11 @@ test('closing a Claude window stops its worker and releases its folder', async (
   const m = mcp(s);
   await m.call('initialize', INIT);
   m.call('tools/call', { name: 'relay_run', arguments: { task: 'hangs forever', cwd, thread: 'x' } });
-  for (let i = 0; i < 60 && !fakePids(s).length; i++) await sleep(100);
+  await T.until(() => fakePids(s).length, undefined, { what: 'the worker to start' }).catch(() => {});
   assert.ok(fakePids(s).length, 'the worker started');
   assert.equal(lockFiles(s).length, 1, 'the folder is locked while it runs');
   m.close(); // the window was closed
-  for (let i = 0; i < 50 && (fakePids(s).some(alive) || lockFiles(s).length); i++) await sleep(100);
+  await T.until(() => !(fakePids(s).some(alive) || lockFiles(s).length), 20000).catch(() => {}); // stopped right away: a hang never ends by itself
   const still = fakePids(s).filter(alive);
   const locks = lockFiles(s);
   killAll(still);
@@ -172,10 +175,10 @@ test('stopping a job from the window (cancel) stops its worker and frees the fol
   await m.call('initialize', INIT);
   m.call('tools/call', { name: 'relay_run', arguments: { task: 'hangs forever', cwd, thread: 'y' } });
   const requestId = m.lastId();
-  for (let i = 0; i < 60 && !fakePids(s).length; i++) await sleep(100);
+  await T.until(() => fakePids(s).length, undefined, { what: 'the worker to start' }).catch(() => {});
   assert.ok(fakePids(s).length, 'the worker started');
   m.send({ method: 'notifications/cancelled', params: { requestId, reason: 'user pressed stop' } });
-  for (let i = 0; i < 50 && (fakePids(s).some(alive) || lockFiles(s).length); i++) await sleep(100);
+  await T.until(() => !(fakePids(s).some(alive) || lockFiles(s).length), 20000).catch(() => {}); // stopped right away: a hang never ends by itself
   const still = fakePids(s).filter(alive);
   const locks = lockFiles(s);
   m.close();
@@ -193,10 +196,11 @@ test('a stray error inside the Relay tool process does not take it down: the win
   c.stdout.on('data', (d) => (out += d));
   c.stderr.on('data', (d) => (err += d));
   c.on('exit', (code) => { exited = code; });
-  await sleep(900); // the stray exception and the stray rejection have both happened by now
+  // both strays have happened (and been logged) by now, or the process died of them
+  await T.until(() => exited !== null || (/stray exception/.test(err) && /stray rejection/.test(err))).catch(() => {});
   assert.equal(exited, null, `the tool process is still running (stderr: ${err.slice(-200)})`);
   c.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id: 7, method: 'ping' })}\n`);
-  for (let i = 0; i < 30 && !out.includes('"id":7'); i++) await sleep(100);
+  await T.until(() => out.includes('"id":7') || exited !== null).catch(() => {});
   c.stdin.end();
   assert.ok(out.includes('"id":7'), 'and it still answers the window');
   assert.match(err, /kept running/, 'the error was logged, not swallowed silently');

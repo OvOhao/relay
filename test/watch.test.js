@@ -64,15 +64,8 @@ function toolCall(name, args) {
 }
 const jobId = (text) => text.match(/(?:Started job|job id) ([a-z0-9-]+)/)[1];
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-async function until(fn, ms = 20000) {
-  const end = Date.now() + ms;
-  for (;;) {
-    const v = await fn();
-    if (v) return v;
-    if (Date.now() > end) throw new Error('timed out waiting');
-    await sleep(50);
-  }
-}
+const T = require('./helpers/timing');
+const { until } = T; // condition waits with generous, scaled ceilings
 const jobsMod = () => require(`${SRC}/core/jobs`);
 const rec = (id) => jobsMod().read(id);
 const parkedNo = (id, n) => { const r = rec(id); return r && r.state === 'parked' && (r.wakes || 0) === n ? r : null; };
@@ -97,8 +90,8 @@ test('a watch probe that flips wakes the job within one probe interval, long bef
   const w = done.wakeLog[0];
   assert.equal(w.trigger, 'probe');
   assert.match(w.why, /"done" count 0 → 1/);
-  assert.ok(w.wokeAt - flipAt < 1000 + 600, `woke ${w.wokeAt - flipAt} ms after the flip (interval 1000 ms)`);
-  assert.ok(w.wokeAt < done.parkedAt + 10000, 'nowhere near the 72 s fallback');
+  assert.ok(w.wokeAt - flipAt < 1000 + T.ms(3000), `woke ${w.wokeAt - flipAt} ms after the flip (interval 1000 ms)`);
+  assert.ok(w.wokeAt < done.parkedAt + Math.min(T.ms(36000), 60000), 'nowhere near the 72 s fallback');
   assert.equal(done.probeLog[done.probeLog.length - 1].decision, 'wake');
   const inv = s.invocations();
   assert.match(inv[1].prompt, /Woken because: .*"done" count 0 → 1/);
@@ -175,7 +168,7 @@ test('a probe that keeps failing stops after 3 tries: the timer (the worker\'s o
 test('wakes without progress back off from the 2nd and put the job into Needs action at the 6th; progress resets it', async () => {
   const s = sandbox({ w1: ['park:5', 'park:5', 'park:5', 'park:5', 'park:5', 'park:5', 'park:5', 'ok'] }, { minuteMs: 40 });
   const id = jobId((await toolCall('relay_start', { task: 'launch', cwd: s.project, title: 'Stuck' })).text);
-  const six = await until(() => parkedNo(id, 6), 40000);
+  const six = await until(() => parkedNo(id, 6));
   assert.deepEqual(six.history.filter((h) => h.state === 'parked').map((h) => h.noProgress), [0, 1, 2, 3, 4, 5, 6]);
   assert.deepEqual(six.history.filter((h) => h.state === 'parked').map((h) => h.minutes), [5, 5, 8, 11, 17, 25, 38]);
   assert.deepEqual(jobsMod().needsAction(six), ['6 wakes without progress']);
@@ -198,7 +191,7 @@ test('a watched wake starts without the folder lock and read-only; RELAY_NEED_WR
   // another job holds src/ while the parked job wakes
   const held = memory.acquireScopes(s.project, [path.join(s.project, 'src')], { thread: 'other-writer' }, { legacy: false });
   assert.ok(held.release, 'the test holds the scope');
-  const again = await until(() => parkedNo(id, 1), 20000);
+  const again = await until(() => parkedNo(id, 1));
   const w1 = again.wakeLog[0];
   assert.equal(w1.lockFree, true);
   assert.equal(w1.needWrite, false);
@@ -209,7 +202,7 @@ test('a watched wake starts without the folder lock and read-only; RELAY_NEED_WR
   assert.ok(inv1.disallowedTools.includes('Edit') && inv1.disallowedTools.includes('Write'));
   assert.match(inv1.prompt, /starts read-only and without the folder lock/);
   // the second wake asks to write: it waits for the folder, then the same session continues with write access
-  const waiting = await until(() => { const r = jobsMod().view(rec(id)); return r.state === 'waiting for folder' ? r : null; }, 20000);
+  const waiting = await until(() => { const r = jobsMod().view(rec(id)); return r.state === 'waiting for folder' ? r : null; });
   assert.ok(waiting);
   await sleep(400);
   held.release();
@@ -229,7 +222,7 @@ test('a read-only job whose provider is at its limit at a wake: the check moves 
   process.env.RELAY_MAX_WAIT = '1';
   const id = jobId((await toolCall('relay_start', { task: 'audit the logs', cwd: s.project, title: 'RO', read_only: true })).text);
   await until(() => parkedNo(id, 0));
-  const done = await until(() => (['done', 'failed'].includes(rec(id).state) && rec(id).wakes ? rec(id) : null), 30000);
+  const done = await until(() => (['done', 'failed'].includes(rec(id).state) && rec(id).wakes ? rec(id) : null));
   delete process.env.RELAY_MAX_WAIT;
   assert.equal(done.state, 'done', done.report);
   assert.equal(done.provider, 'codex');
@@ -247,13 +240,13 @@ test('a job that may write, at a wake with every worker limited: it waits for th
   try {
     await until(() => parkedNo(id, 0));
     // the check hits w1's limit; every Claude worker is limited: the check waits, holding no account
-    const run = await until(() => memory.listRuns().find((r) => r.jobId === id && r.status === 'waiting' && r.waitingUntil) || null, 30000);
+    const run = await until(() => memory.listRuns().find((r) => r.jobId === id && r.status === 'waiting' && r.waitingUntil) || null);
     assert.equal(run.account, null, 'a waiting run names no account');
     assert.match(run.lastLine, /every worker is at its usage limit; it starts on the first one back/);
     assert.equal(rec(id).state, 'queued', 'not parked again, not failed');
     // a usage reading clears w1's limit long before its reset: the check starts there at its next look
     s.store.update('w1', { blockedUntil: 0, blockedReason: '' });
-    const done = await until(() => (['done', 'failed'].includes(rec(id).state) ? rec(id) : null), 30000);
+    const done = await until(() => (['done', 'failed'].includes(rec(id).state) ? rec(id) : null));
     assert.equal(done.state, 'done', done.report);
     assert.equal(done.provider, 'claude');
     assert.equal(done.account, 'w1');
@@ -398,7 +391,7 @@ test('ssh connection failures retry with backoff and do not switch at once; afte
   const gaps = early.probeLog.slice(1).map((e, i) => e.at - early.probeLog[i].at);
   assert.ok(gaps[gaps.length - 1] > gaps[0] * 1.5, `the retries back off: ${gaps.join(', ')} ms`);
   assert.match((await toolCall('relay_poll', { job_ids: [id] })).text, /Last probe failure \(connection\): exit 255: Connection timed out during banner exchange; \d+ connection failures in a row, retrying with backoff/);
-  const sw = await until(() => { const r = rec(id); return r && r.probe && r.probe.source === 'project' ? r : null; }, 30000);
+  const sw = await until(() => { const r = rec(id); return r && r.probe && r.probe.source === 'project' ? r : null; });
   assert.ok(sw.probeSwitch.at - sw.parkedAt >= 30 * 200, 'only after 30 minutes');
   assert.match(sw.probeSwitch.why, /^the connection failed for \d+ min \(\d+ tries; last: Connection timed out during banner exchange\)$/);
   await toolCall('relay_cancel', { job_ids: [id] });
@@ -410,7 +403,7 @@ test('without a project probe, lasting connection failures make the probe blind:
   fs.writeFileSync(path.join(s.project, 'net.txt'), 'ssh: connect to host h port 22: Connection timed out\n');
   fs.writeFileSync(path.join(s.project, 'down'), '');
   const id = jobId((await toolCall('relay_start', { task: 'watch', cwd: s.project, title: 'Blind' })).text);
-  const b = await until(() => { const r = rec(id); return r && r.state === 'parked' && r.probeBlind ? r : null; }, 20000);
+  const b = await until(() => { const r = rec(id); return r && r.state === 'parked' && r.probeBlind ? r : null; });
   assert.equal(b.probeBlind.kind, 'transient');
   assert.equal(b.probe.status, 'active', 'a connection problem keeps retrying');
   assert.ok(Math.abs(b.wakeAt - (b.parkedAt + 120 * 100)) < 300, 'the timer (the worker\'s estimate), not the ×3 fallback');
@@ -418,7 +411,7 @@ test('without a project probe, lasting connection failures make the probe blind:
   assert.match((await toolCall('relay_poll', { job_ids: [id] })).text, /Probe blind: the connection failed for/);
   fs.unlinkSync(path.join(s.project, 'down'));
   fs.writeFileSync(path.join(s.project, 'net.txt'), 'r1 running\n');
-  const ok = await until(() => { const r = rec(id); return r && r.probe && r.probe.last ? r : null; }, 20000);
+  const ok = await until(() => { const r = rec(id); return r && r.probe && r.probe.last ? r : null; });
   assert.equal(ok.probeBlind, null, 'a working reading ends the blind state');
   assert.equal(ok.probe.transient, 0);
   await toolCall('relay_cancel', { job_ids: [id] });

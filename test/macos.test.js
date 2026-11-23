@@ -3,6 +3,7 @@
 // the sh hook's raw headers, signing out (Keychain) before a login folder is deleted, and stopping a whole run.
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const T = require('./helpers/timing');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
@@ -145,13 +146,13 @@ test('stopping a run stops what it started too (its own process group)', { skip:
   const { spawnClaude, killTree } = require(`${SRC}/core/claude`);
   const child = spawnClaude([], { env: { ...process.env, GRANDCHILD_PID_FILE: pidFile }, stdio: 'ignore', group: true });
   const exited = new Promise((r) => child.on('exit', r));
-  for (let i = 0; i < 100 && !fs.existsSync(pidFile); i++) await new Promise((r) => setTimeout(r, 50));
+  await T.until(() => fs.existsSync(pidFile) && fs.readFileSync(pidFile, 'utf8').trim()).catch(() => {});
   const g = Number(fs.readFileSync(pidFile, 'utf8'));
   const alive = (pid) => { try { process.kill(pid, 0); return true; } catch { return false; } };
   assert.ok(alive(g));
   killTree(child);
   await exited;
-  for (let i = 0; i < 40 && alive(g); i++) await new Promise((r) => setTimeout(r, 50));
+  await T.until(() => !alive(g), 20000).catch(() => {}); // it never ends by itself: only the kill stops it
   const left = alive(g);
   if (left) process.kill(g, 'SIGKILL');
   assert.equal(left, false, 'the grandchild outlived the run');
@@ -378,7 +379,7 @@ test('two jobs on different scopes run at once on two workers; a third on an ove
       runWorker({ task: 'one', cwd, thread: 'one', scope: ['ideas/i1'] }),
       runWorker({ task: 'two', cwd, thread: 'two', scope: ['ideas/i2'] }),
     ];
-    await new Promise((r) => setTimeout(r, 300));
+    await T.until(() => together).catch(() => {}); // one and two hold their scopes
     jobs.push(runWorker({ task: 'three', cwd, thread: 'three', scope: ['ideas/i1/sub'] }));
     const out = await Promise.all(jobs);
     clearInterval(watch);

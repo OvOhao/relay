@@ -5,6 +5,7 @@
 // there; a resumed thread's account does not. Also: post checks hold no slot, require_scope, relay_help.
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const WAIT_SEC = require('./helpers/timing').sec(90); // relay_wait's ceiling: it returns as soon as the job is ready
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
@@ -226,7 +227,7 @@ function toolCall(name, args) {
     child.stdin.write(`${JSON.stringify({ name, args })}\n`);
   });
 }
-const waitFor = async (fn, ms = 15000) => {
+const waitFor = async (fn, ms = require('./helpers/timing').ms(60000)) => {
   const t0 = Date.now();
   for (;;) {
     const v = fn();
@@ -267,7 +268,7 @@ test('post checks: the worker\'s slot is free while Relay runs them; the job sho
   assert.equal(seen.account, 'a');
   const poll = await toolCall('relay_poll', { job_ids: [id] });
   assert.match(poll.text, /running checks/i);
-  const w = await toolCall('relay_wait', { job_ids: [id], timeout_sec: 30 });
+  const w = await toolCall('relay_wait', { job_ids: [id], timeout_sec: WAIT_SEC });
   assert.match(w.text, /DONE/);
 });
 

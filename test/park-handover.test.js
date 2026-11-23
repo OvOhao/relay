@@ -4,6 +4,7 @@
 // process and detached job runners; the "promotion" is an edit to a copy of src/ that the job runs from.
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const WAIT_SEC = require('./helpers/timing').sec(90); // relay_wait's ceiling: it returns as soon as the job is ready
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
@@ -69,24 +70,17 @@ function toolCall(src, name, args) {
 }
 const jobId = (text) => text.match(/(?:Started job|job id) ([a-z0-9-]+)/)[1];
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-async function until(fn, ms = 15000) {
-  const end = Date.now() + ms;
-  for (;;) {
-    const v = await fn();
-    if (v) return v;
-    if (Date.now() > end) throw new Error('timed out waiting');
-    await sleep(50);
-  }
-}
+const { until } = require('./helpers/timing'); // condition waits with generous, scaled ceilings
 const alive = (pid) => { try { process.kill(pid, 0); return true; } catch { return false; } };
 const logOf = (jobs, id) => { try { return fs.readFileSync(jobs.logFile(id), 'utf8'); } catch { return ''; } };
 const count = (text, re) => (text.match(new RegExp(re.source, 'g')) || []).length;
 
 test('a parked job whose code changes while it sleeps wakes on the new code', async () => {
-  const s = sandbox({ w1: ['park:5', 'ok'] }, { minuteMs: 1000, copy: true });
+  // parked 10 s: the handover on the change comes long before the wake, on a busy machine too
+  const s = sandbox({ w1: ['park:5', 'ok'] }, { minuteMs: 2000, copy: true });
   const jobs = require(`${REPO}/src/core/jobs`);
   const id = jobId((await s.toolCall('relay_start', { task: 'launch', cwd: s.project })).text);
-  assert.match((await s.toolCall('relay_wait', { job_ids: [id], timeout_sec: 30 })).text, /PARKED/);
+  assert.match((await s.toolCall('relay_wait', { job_ids: [id], timeout_sec: WAIT_SEC })).text, /PARKED/);
   const parked = jobs.read(id);
   const v1 = jobs.codeHash(s.src);
   assert.equal(parked.runnerCode, v1, 'the runner records the code it runs');
@@ -100,11 +94,11 @@ test('a parked job whose code changes while it sleeps wakes on the new code', as
   assert.notEqual(v2, v1);
 
   // the sleeping runner notices the change long before the wake time and hands over to a fresh runner
-  await until(() => jobs.read(id).runnerCode === v2 && jobs.read(id).pid !== firstRunner, 4000);
+  await until(() => jobs.read(id).runnerCode === v2 && jobs.read(id).pid !== firstRunner);
   assert.equal(jobs.read(id).state, 'parked', 'still parked: the change does not wake the job early');
-  await until(() => !alive(firstRunner), 4000);
+  await until(() => !alive(firstRunner));
 
-  const w = await s.toolCall('relay_wait', { job_ids: [id], timeout_sec: 30 });
+  const w = await s.toolCall('relay_wait', { job_ids: [id], timeout_sec: WAIT_SEC });
   assert.match(w.text, /DONE/, w.text);
   const done = jobs.read(id);
   assert.equal(done.versionMark, 'v2', 'the wake ran the new job-runner.js');
@@ -124,7 +118,7 @@ test('exactly one runner wakes the job while the sleeping runner hands over and 
   const s = sandbox({ w1: ['park:5', 'ok'] }, { minuteMs: 300 });
   const jobs = require(`${REPO}/src/core/jobs`);
   const id = jobId((await s.toolCall('relay_start', { task: 'launch', cwd: s.project })).text);
-  assert.match((await s.toolCall('relay_wait', { job_ids: [id], timeout_sec: 30 })).text, /PARKED/);
+  assert.match((await s.toolCall('relay_wait', { job_ids: [id], timeout_sec: WAIT_SEC })).text, /PARKED/);
   const { wakeAt } = jobs.read(id);
 
   // around the wake time: the revive path fires all the time, and more runners are started directly
@@ -140,7 +134,7 @@ test('exactly one runner wakes the job while the sleeping runner hands over and 
   for (const dt of [-100, -20, 0, 20, 60, 150, 300]) {
     extra.push(sleep(Math.max(0, wakeAt + dt - Date.now())).then(() => jobs.spawnRunner(id)));
   }
-  const w = await s.toolCall('relay_wait', { job_ids: [id], timeout_sec: 30 });
+  const w = await s.toolCall('relay_wait', { job_ids: [id], timeout_sec: WAIT_SEC });
   await Promise.all(extra);
   stop = true;
   await hammer;
@@ -159,10 +153,12 @@ test('exactly one runner wakes the job while the sleeping runner hands over and 
 });
 
 test('a fresh runner that crashes right after the handover is revived, and the job still wakes once and finishes', async () => {
-  const s = sandbox({ w1: ['park:5', 'ok'] }, { minuteMs: 2000, copy: true });
+  // parked 20 s: the crash, the orphan check and the revive all happen before the wake time, on a busy machine too,
+  // so the revived runner is still asleep when it is checked
+  const s = sandbox({ w1: ['park:5', 'ok'] }, { minuteMs: 4000, copy: true });
   const jobs = require(`${REPO}/src/core/jobs`);
   const id = jobId((await s.toolCall('relay_start', { task: 'launch', cwd: s.project })).text);
-  assert.match((await s.toolCall('relay_wait', { job_ids: [id], timeout_sec: 30 })).text, /PARKED/);
+  assert.match((await s.toolCall('relay_wait', { job_ids: [id], timeout_sec: WAIT_SEC })).text, /PARKED/);
   const sleeper = jobs.read(id).pid;
 
   // the new code makes the next runner die at once (once): the change also makes the sleeper hand over to it
@@ -170,11 +166,11 @@ test('a fresh runner that crashes right after the handover is revived, and the j
   fs.writeFileSync(flag, '1');
   s.edit('job-runner.js', "'use strict';\n", `'use strict';\nif (require('fs').existsSync(${JSON.stringify(flag)})) { require('fs').rmSync(${JSON.stringify(flag)}); process.exit(1); }\n`);
 
-  await until(() => !fs.existsSync(flag) && !alive(sleeper), 5000);
+  await until(() => !fs.existsSync(flag) && !alive(sleeper));
   const orphan = jobs.read(id);
   assert.equal(orphan.state, 'parked');
   assert.notEqual(orphan.pid, sleeper, 'the record names the fresh runner');
-  await until(() => !alive(orphan.pid), 3000);
+  await until(() => !alive(orphan.pid));
   assert.equal(jobs.runnerAlive(orphan), false, 'nobody runs the job now');
 
   await s.toolCall('relay_status', {}); // any Relay call revives it
@@ -182,7 +178,7 @@ test('a fresh runner that crashes right after the handover is revived, and the j
   assert.equal(revived.revives, 1);
   assert.ok(alive(revived.pid), 'a new runner sleeps for it');
 
-  const w = await s.toolCall('relay_wait', { job_ids: [id], timeout_sec: 30 });
+  const w = await s.toolCall('relay_wait', { job_ids: [id], timeout_sec: WAIT_SEC });
   assert.match(w.text, /DONE/, w.text);
   const done = jobs.read(id);
   assert.equal(done.wakes, 1);
@@ -195,12 +191,12 @@ test('a runner whose wake time already passed when it starts wakes the job itsel
   const s = sandbox({ w1: ['park:5', 'ok'] }, { minuteMs: 60000 });
   const jobs = require(`${REPO}/src/core/jobs`);
   const id = jobId((await s.toolCall('relay_start', { task: 'x', cwd: s.project })).text);
-  assert.match((await s.toolCall('relay_wait', { job_ids: [id], timeout_sec: 30 })).text, /PARKED/);
+  assert.match((await s.toolCall('relay_wait', { job_ids: [id], timeout_sec: WAIT_SEC })).text, /PARKED/);
   const pid = jobs.read(id).pid;
   process.kill(pid, 'SIGKILL');
   await until(() => !alive(pid));
   jobs.update(id, (cur) => ({ ...cur, wakeAt: Date.now() - 1000 }));
-  const w = await s.toolCall('relay_wait', { job_ids: [id], timeout_sec: 30 });
+  const w = await s.toolCall('relay_wait', { job_ids: [id], timeout_sec: WAIT_SEC });
   assert.match(w.text, /DONE/);
   assert.equal(jobs.read(id).handovers || 0, 0);
   assert.equal(count(logOf(jobs, id), /waking: 1/), 1);

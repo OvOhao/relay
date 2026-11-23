@@ -212,7 +212,8 @@ test('post checks run on a failed or cancelled job\'s attributed changes too, an
   process.env.FAKE_DELAY_MS = '4000';
   const ac = new AbortController();
   const p = workers().runWorker({ task: 'x', cwd: s.project, scope: ['src', 'runs'], signal: ac.signal });
-  for (let i = 0; i < 100 && !fs.existsSync(path.join(s.project, 'runs/r1/out.json')); i++) await new Promise((r) => setTimeout(r, 50));
+  // the worker writes after its first 4 s pause and then works 8 s more: cancel it in between, however slowly it started
+  await require('./helpers/timing').until(() => fs.existsSync(path.join(s.project, 'runs/r1/out.json')), undefined, { what: 'the half-done write' });
   ac.abort();
   const c = await p;
   delete process.env.FAKE_WRITE;
