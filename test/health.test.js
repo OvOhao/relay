@@ -311,3 +311,52 @@ test('read-only jobs: the same permissions on the leader (taking jobs) as on any
   assert.ok(!(rw.allowedTools || []).some((t) => CHECKS.some((c) => t === `Bash(${c})`)));
   assert.doesNotMatch(rw.prompt, /"default" permission mode/);
 });
+
+test('a check that could not run because the account was at its usage limit is no health problem; it runs again once the account is ready', async () => {
+  const { project, store, invocations } = sandbox({ names: ['w1'] });
+  const h = H();
+  store.markLimited('w1', store.nowSec() + 3600, 'five_hour');
+  await h.run({ cwd: project, force: true });
+  const root = fs.realpathSync(project);
+  const rec = h.latest('w1', root);
+  assert.equal(invocations().length, 0, 'nothing ran: the account was limited');
+  assert.ok(rec.limited && h.isLimitedRecord(rec), 'marked as a check the limit stopped');
+  assert.deepEqual(h.problems(rec), [], 'not a health problem');
+  assert.match(h.summary(rec), /not checked \(the account was at its usage limit at .*; checked again once it is ready\)/);
+  assert.equal(h.isDue(store.get('w1'), root), false, 'not due while the account is still limited');
+  assert.deepEqual(h.limitedReady(), []);
+  // a record from before `limited` existed counts the same (its error says it)
+  const legacy = { ...rec, limited: undefined };
+  assert.equal(h.isLimitedRecord(legacy), true);
+  assert.deepEqual(h.problems(legacy), []);
+
+  // the limit is over: due at once (not after 6 hours), and the tray's look-up lists the account
+  store.markLimited('w1', 0, '');
+  assert.equal(h.isDue(store.get('w1'), root), true);
+  assert.deepEqual(h.limitedReady(), ['w1']);
+  await h.run({ cwd: project, force: false });
+  assert.equal(invocations().length, 1, 'the check ran again without being forced');
+  const again = h.latest('w1', root);
+  assert.equal(h.isLimitedRecord(again), false);
+  assert.deepEqual(h.problems(again), []);
+  assert.deepEqual(h.limitedReady(), []);
+});
+
+test('the panel marks a limited check as such (the card shows no health line for it)', async () => {
+  const { project, store } = sandbox({ names: ['w1'] });
+  store.markLimited('w1', store.nowSec() + 3600, 'five_hour');
+  await H().run({ cwd: project, force: true });
+  const { createServer } = require(`${SRC}/server`);
+  const srv = await createServer({ shell: {} });
+  try {
+    const token = new URL(srv.url).searchParams.get('t');
+    const state = await (await fetch(`${srv.origin}/api/state`, { headers: { cookie: `relay=${token}` } })).json();
+    const w1 = state.accounts.find((a) => a.name === 'w1');
+    assert.equal(w1.health.limited, true);
+    assert.deepEqual(w1.health.problems, []);
+    const app = fs.readFileSync(path.join(__dirname, '..', 'ui', 'app.js'), 'utf8');
+    assert.match(app, /\(!hl \|\| hl\.limited\) && !a\.healthBusy\)+ return null/, 'healthLine hides it');
+  } finally {
+    srv.close?.();
+  }
+});

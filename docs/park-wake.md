@@ -40,12 +40,16 @@ The detached runner (`src/job-runner.js`) loops as follows:
 5. At the wake, `wakes` goes up by one, and `runWorker({ ...request, wake: { sessionId, account, provider, n } })`
    resumes the same session with the scheduled-check prompt. The account it ran on is preferred while it is under its
    cap and not 2 or more jobs (running + parked) busier than the least loaded account the wake could use; otherwise the
-   normal pick runs (fewest jobs including parked ones first; see [Which worker gets a
+   normal pick runs at once (it never waits for its own account while that one is limited or full; fewest jobs
+   including parked ones first; see [Which worker gets a
    job](handoff-and-priority.md#which-worker-gets-a-job)), with `jobsPerWorker` and BUSY waiting as usual. A Claude session is carried to the account that runs the
    check (see [Sessions across accounts](handoff-and-priority.md#sessions-across-accounts)). Codex sessions cannot
    move, so a Codex wake is limited to its own account.
-6. If every worker is busy or limited at a wake, the job parks again for 5 minutes (or until the limit resets).
-   This does not count as a wake.
+6. If every worker is busy at a wake, the check waits for a free slot in the queue (wakes go first, below). If every
+   worker is limited, it waits for the first account back and starts there (see [Waiting for a worker or a
+   folder](#waiting-for-a-worker-or-a-folder)). Only a read-only check that can move to another provider reports the
+   limit instead and parks again, for 5 minutes or until the first limit resets, whichever is sooner, unless it moves
+   (below). Such a retry does not count as a wake.
 7. After 48 wakes (`RELAY_MAX_WAKES`), one more park ends the job as `failed`, with code `too_many_wakes`.
 
 ### Watch probes: waking on a change
@@ -173,8 +177,8 @@ priority still wins; `engine.liveTickets` order).
 **Another provider when every worker is limited.** At a wake where every worker of the job's provider is at its limit,
 a read-only job (`read_only: true`: it changes nothing, so any worker can check) moves to a ready worker of another
 provider: a new session there starts from a handoff note Relay builds from the job's reports (`sessions[].reason:
-provider`), without the job's model. The job then continues on that provider. Every other job keeps the retry
-below (5 minutes, or until the first limit resets).
+provider`), without the job's model. The job then continues on that provider. Every other job waits for the first
+account of its own provider to come back (step 6).
 
 ### A fresh process for every wake
 
@@ -304,6 +308,15 @@ Background jobs (`relay_start`, parked jobs' wakes, jobs started from the panel'
 BUSY: they wait for a free worker or their folder as long as it takes and show their place in line (`#2 in line for a
 worker`, `#1 in line for its folder`). `settings.json` `backgroundMaxWaitMin` (panel: Settings › Jobs; default 0 = no
 limit) bounds that wait. Only `relay_run`, which blocks its window, keeps the 30-minute limit.
+
+With every worker at its usage limit, a background job waits too: it shows when the first account is back (`Waiting
+for a worker: every worker is at its usage limit; it starts on the first one back (about …)`), looks again every 15 s
+and starts on whichever account is back first. It never fails with NO_WORKER_AVAILABLE; `relay_run` still answers that
+after 120 s (`RELAY_MAX_WAIT`).
+
+A health check that could not run because the account was at its usage limit is no health problem: `relay_status`
+says "not checked (the account was at its usage limit …)", the panel's card shows no health line for it, and the tray
+runs it again within 2 minutes once the account is ready (it is due then, whatever the 6-hour rule says).
 
 ## Several jobs per worker
 

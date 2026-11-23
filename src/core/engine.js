@@ -43,6 +43,12 @@ const LOCK_NOTE_MS = 60 * 1000; // a run that keeps finding the pick lock busy s
 const LOCK_SLOW_MS = 2000; // a pick that waited or held the lock this long is kept in the run's pickLock record
 const LOCK_SLOW_KEEP = 10;
 const TICKET_STALE_MS = 30000;
+// A run's ticket is refreshed this often while it exists (it waits for a slot, for a reset, or prepares to start), so it
+// never goes stale while its process lives, whatever the run is doing meanwhile.
+const TICKET_BEAT_MS = () => Number(process.env.RELAY_TICKET_BEAT_MS || 5000);
+// While every account it may use is at its limit, a run looks again this often (the accounts' limits as Relay knows
+// them now: a usage reading or another run may have cleared one before its reset time, or moved it).
+const LIMIT_RECHECK_MS = () => Number(process.env.RELAY_LIMIT_RECHECK_MS || 15000);
 const rankOf = (p) => (Object.prototype.hasOwnProperty.call(store.PRIORITY_RANK, p) ? store.PRIORITY_RANK[p] : store.PRIORITY_RANK.normal);
 // Does ticket a come before ticket b? Higher priority first; at the same priority a parked job's wake (a check whose
 // work is already running somewhere) before a new job; then the one waiting longer, then by token.
@@ -251,7 +257,8 @@ class Engine extends EventEmitter {
       // A pinned account (the caller's `account`) that is ready: only it, under maxPerAccount.
       const pinnedReady = !!this.pinned && preferred === this.pinned && ready.some((x) => x.name === this.pinned);
       const pinnedRoom = (l) => max == null || (l.get(this.pinned) || 0) < max;
-      this.accepts = pinnedReady ? [this.pinned] : ready.map((x) => x.name); // written into this run's ticket
+      // written into this run's ticket: the accounts it may use (the queue only counts the ready ones of them)
+      this.accepts = pinnedReady ? [this.pinned] : accounts.map((x) => x.name);
       this.pinnedWait = pinnedReady ? this.pinned : null;
       let open = openIn(ready, load);
       if (pinnedReady ? !pinnedRoom(load) : ready.length && !open.length) return this._wait(0);
@@ -349,6 +356,29 @@ class Engine extends EventEmitter {
   // Gives back the account _pick reserved for this engine without running anything (a pick that is not followed by a run).
   _unreserve() { activeHere.delete(this); this._dropTicket(); }
 
+  // Takes this run's place in the queue for a worker now, before the caller's own preparation (a job's folder snapshot
+  // can take minutes on a busy computer, with several woken jobs starting at once): a job that starts later cannot
+  // take the slot this one is entitled to while it is still preparing. Worker runs only (maxPerAccount set).
+  enqueue() {
+    if (this.maxPerAccount == null || this.running) return;
+    const now = store.nowSec();
+    const accounts = store.load().filter((x) => this._accepts(x));
+    const pinnedReady = !!this.pinned && this.account === this.pinned && accounts.some((x) => x.name === this.pinned && store.isReady(x, now));
+    this.accepts = pinnedReady ? [this.pinned] : accounts.map((x) => x.name);
+    this.pinnedWait = pinnedReady ? this.pinned : null;
+    this._ensureTicket();
+  }
+  // This run's ticket (taken once, kept fresh by a timer until it is dropped).
+  _ensureTicket() {
+    if (!this.ticket) this.ticket = { pid: process.pid, token: newToken(), priority: this.priority, wake: !!this.wakeAffinity, provider: this.provider, at: Date.now() };
+    try { fs.mkdirSync(ticketsDir(), { recursive: true }); } catch { /* without a ticket it still waits, only without its place */ }
+    this._beatTicket();
+    if (!this.ticketTimer) {
+      this.ticketTimer = setInterval(() => this._beatTicket(), TICKET_BEAT_MS());
+      if (this.ticketTimer.unref) this.ticketTimer.unref();
+    }
+  }
+
   // This run's place in the queue for a free worker (called under the pick lock).
   _me() { return this.ticket || { priority: this.priority, wake: !!this.wakeAffinity, at: Date.now(), token: '~' }; }
   _aheadTickets() {
@@ -358,17 +388,32 @@ class Engine extends EventEmitter {
   _ahead() { return this._aheadTickets().length; }
   // No slot for this run now: take or refresh its ticket, note its position, answer BUSY.
   _wait(ahead) {
-    if (!this.ticket) this.ticket = { pid: process.pid, token: newToken(), priority: this.priority, wake: !!this.wakeAffinity, provider: this.provider, at: Date.now() };
-    try { fs.mkdirSync(ticketsDir(), { recursive: true }); } catch { /* without a ticket it still waits, only without its place */ }
-    this._beatTicket();
+    this._ensureTicket();
     this.queuePos = (ahead || this._ahead()) + 1;
     return BUSY;
   }
   _dropTicket() {
+    if (this.ticketTimer) { clearInterval(this.ticketTimer); this.ticketTimer = null; }
     if (!this.ticket) return;
     try { fs.rmSync(path.join(ticketsDir(), `${this.ticket.token}.json`), { force: true }); } catch { /* stale: ignored after TICKET_STALE_MS */ }
     this.ticket = null;
     this.queuePos = null;
+  }
+
+  // When the next account this run may use is back: { at (seconds), home: true when that is the end of the wait for
+  // the accounts that hold the session }, or null when no account can ever come back (none, or all signed out).
+  _limitWake() {
+    let at = store.earliestUnblock(store.nowSec(), (x) => this._accepts(x));
+    // waiting for the accounts that hold the session: never past the end of that wait
+    const homeEnd = this.sessionHomes && this.homeDeadline > Date.now() ? Math.ceil(this.homeDeadline / 1000) : null;
+    if (homeEnd && (at == null || at > homeEnd)) return { at: homeEnd, home: true };
+    return at == null ? null : { at, home: false };
+  }
+  // Is an account this run may use ready now (its limit over, or cleared by a usage reading)? `slack` after a reset
+  // time, as the wait itself.
+  _anyReady() {
+    const now = store.nowSec() - this.slack / 1000;
+    return store.load().some((x) => this._accepts(x) && store.isReady(x, now));
   }
 
   // An account this run may use: the caller's filter, and the session's provider. While the session could not be
@@ -480,18 +525,26 @@ class Engine extends EventEmitter {
       }
       if (this.waitingFor === 'worker') { busySince = 0; this._state('running', { waitingFor: null }); }
       if (!acct) {
-        let wake = store.earliestUnblock(store.nowSec(), (x) => this._accepts(x));
-        // waiting for the accounts that hold the session: never past the end of that wait
-        const homeEnd = this.sessionHomes && this.homeDeadline > Date.now() ? Math.ceil(this.homeDeadline / 1000) : null;
-        if (homeEnd && (wake == null || wake > homeEnd)) wake = homeEnd;
+        let wake = this._limitWake();
         if (wake == null) throw Object.assign(new Error('No usable account. Add one, or sign in again from the Accounts panel.'), { code: 'no_account' });
-        if (this.maxWait != null && wake !== homeEnd && wake - store.nowSec() > this.maxWait) throw Object.assign(new Error('Every worker account has reached its limit.'), { code: 'workers_limited', until: wake });
-        this._push({ kind: 'notice', level: 'warn', code: 'all_limited', params: { until: wake }, text: `Every account has hit its limit. Resuming automatically at ${hhmm(wake)}.` });
-        this._state('waiting', { waitingUntil: wake });
-        while (!this.stopped && Date.now() < wake * 1000 + this.slack) {
-          await sleep(Math.min(this.tick, Math.max(wake * 1000 + this.slack - Date.now(), 10)), this.abort.signal);
+        if (this.maxWait != null && !wake.home && wake.at - store.nowSec() > this.maxWait) throw Object.assign(new Error('Every worker account has reached its limit.'), { code: 'workers_limited', until: wake.at });
+        this._push({ kind: 'notice', level: 'warn', code: 'all_limited', params: { until: wake.at }, text: `Every account has hit its limit. Resuming automatically at ${hhmm(wake.at)}.` });
+        // Its place in line is kept meanwhile (a worker run: its ticket), so the account that frees first goes to the
+        // run that waited longest (or ranks higher), not to whichever job happens to ask first.
+        if (this.maxPerAccount != null) this._ensureTicket();
+        this._state('waiting', { waitingUntil: wake.at, waitingFor: 'reset' });
+        // Looks again every LIMIT_RECHECK_MS: whichever account it may use is ready first (its reset, a usage reading that
+        // cleared its limit early) ends the wait; a reset that moved changes the time shown.
+        while (!this.stopped) {
+          const left = wake.at * 1000 + this.slack - Date.now();
+          if (left <= 0) break;
+          await sleep(Math.max(10, Math.min(this.tick, LIMIT_RECHECK_MS(), left)), this.abort.signal);
+          if (this.stopped || this._anyReady()) break;
+          const w = this._limitWake();
+          if (w == null) break;
+          if (w.at !== wake.at) { wake = w; this._state('waiting', { waitingUntil: wake.at, waitingFor: 'reset' }); }
         }
-        this._state('running', { waitingUntil: null });
+        this._state('running', { waitingUntil: null, waitingFor: null });
         continue;
       }
 

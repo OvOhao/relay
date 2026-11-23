@@ -270,13 +270,17 @@ function view(job, runs = null) {
   const v = { ...job };
   if (FINISHED.has(job.state) || job.state === 'parked') return v;
   const run = job.pid ? (runs || memory.listRuns()).find((r) => r.pid === job.pid) : null;
-  if (!run) { v.state = 'queued'; return v; }
+  // Until a worker takes it, a job is on no account: the record's account is where its session ran last (a parked
+  // job's wake), not where it waits. It is shown as lastAccount.
+  const noWorker = () => { if (v.account) v.lastAccount = v.account; v.account = null; };
+  if (!run) { v.state = 'queued'; noWorker(); return v; }
   if (run.account) v.account = run.account;
   if (run.model) v.model = run.model;
   if (run.lastLine) v.lastLine = run.lastLine;
   v.state = run.status !== 'waiting' ? 'running' : /^Waiting for another worker changing/.test(run.lastLine || '') ? 'waiting for folder' : 'waiting for worker';
   // the worker has exited and Relay runs the project's post checks: no worker slot is held meanwhile
   if (run.phase === 'checks') { v.state = 'running checks'; if (run.ranOn) v.account = run.ranOn; }
+  else if (v.state !== 'running') noWorker();
   if (run.waitingUntil) v.waitingUntil = run.waitingUntil;
   if (run.queuePos && v.state === 'waiting for worker') v.queuePos = run.queuePos;
   if (run.folderPos && v.state === 'waiting for folder') v.queuePos = run.folderPos;
@@ -351,7 +355,7 @@ function describe(v, { withReport = true } = {}) {
   const r = v.request || {};
   const elapsed = dur((v.finishedAt || Date.now()) - (v.createdAt || Date.now()));
   const bits = [
-    v.account ? `account ${accountLabel(v.account)}` : '',
+    v.account ? `account ${accountLabel(v.account)}` : v.lastAccount ? `no worker yet (last ran on ${accountLabel(v.lastAccount)})` : '',
     r.isolated ? 'isolated' : '',
     Array.isArray(v.writePaths) && v.writePaths.length ? `write only ${v.writePaths.join(', ')}` : '',
     v.outputFile ? `report → ${v.outputFile}` : '',

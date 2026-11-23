@@ -141,7 +141,8 @@ function createServer({ shell = {}, takeovers = new Takeovers() } = {}) {
   const healthView = (name) => {
     try {
       const rec = health.forAccount(name);
-      return rec ? { at: rec.at, project: path.basename(rec.root), root: rec.root, problems: health.problems(rec) } : null;
+      // a check that could not run at a usage limit is no health problem: marked limited (the card shows nothing for it)
+      return rec ? { at: rec.at, project: path.basename(rec.root), root: rec.root, problems: health.problems(rec), ...(health.isLimitedRecord(rec) ? { limited: true } : {}) } : null;
     } catch { return null; }
   };
   // The projects to check: those with health_checks that had a job in the last 7 days or were checked before.
@@ -784,6 +785,14 @@ function createServer({ shell = {}, takeovers = new Takeovers() } = {}) {
       // Worker health: every 30 minutes, the accounts not checked for 6 hours in each project with health_checks.
       later(5 * 60 * 1000, () => { if (!removed) runHealth().catch(() => {}); });
       every(30 * 60 * 1000, () => { if (!removed) runHealth().catch(() => {}); });
+      // A check that could not run because the account was at its usage limit: again once the account is ready (it
+      // is due then, core/health.js isDue), looked for every 2 minutes (a cheap read of the records).
+      every(2 * 60 * 1000, () => {
+        if (removed || healthRound) return;
+        let names = [];
+        try { names = health.limitedReady(); } catch { names = []; }
+        if (names.length) runHealth({ name: names[0] }).catch(() => {});
+      });
       // Finished job records (and their logs) older than the 7-day retention go: once a while after the start, then hourly.
       later(10 * 60 * 1000, () => { try { jobs.prune(); } catch { /* next hour */ } });
       every(60 * 60 * 1000, () => { try { jobs.prune(); } catch { /* next hour */ } });

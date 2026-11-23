@@ -148,13 +148,24 @@ function save(rec) {
   });
 }
 const latest = (account, root) => readAll()[key(account, root)] || null;
+// A check that could not run because the account was at its usage limit says nothing about the account's health: it is
+// no problem, and it is due again as soon as the account is ready (records from before `limited` existed: by their error).
+const LIMITED_ERROR = 'the account is at its usage limit';
+const isLimitedRecord = (rec) => !!rec && (!!rec.limited || rec.error === LIMITED_ERROR);
+// Is this account's check for this project due: never checked, older than EVERY_MS, or it could not run at a usage
+// limit and the account is ready now.
+function isDue(acct, root, now = Date.now()) {
+  const rec = latest(acct.name, root);
+  if (!rec || now - rec.at >= EVERY_MS()) return true;
+  return isLimitedRecord(rec) && store.isReady(acct);
+}
 // The last records (newest first) for one account and project root.
 const history = (account, root, n = HISTORY_MAX) => ((readHistory()[key(account, root)] || []).slice(-n).reverse());
 const rootOf = (cwd, config) => path.resolve((config && config.root) || cwd);
 
 // What a record says, in one line: "ok" or "2 refused (ssh, latexmk), untrusted".
 function problems(rec) {
-  if (!rec) return [];
+  if (!rec || isLimitedRecord(rec)) return [];
   const out = [];
   const refused = (rec.results || []).filter((r) => r.status === 'refused');
   const failed = (rec.results || []).filter((r) => r.status === 'allowed' && r.exit !== 0 && r.exit != null);
@@ -170,7 +181,9 @@ function problems(rec) {
 }
 const hhmm = (ms) => new Date(ms).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hour12: false });
 const modeText = (m) => [m.trusted == null ? 'trust unknown' : m.trusted ? 'trusted' : 'untrusted', m.sandboxed ? 'sandboxed' : 'not sandboxed', `permission mode ${m.permissionMode || 'default'}`].join(', ');
-const summary = (rec) => (rec ? `health: ${problems(rec).join(', ') || 'ok'}, checked ${hhmm(rec.at)}` : 'health: not checked');
+const summary = (rec) => (!rec ? 'health: not checked'
+  : isLimitedRecord(rec) ? `health: not checked (the account was at its usage limit at ${hhmm(rec.at)}; checked again once it is ready)`
+    : `health: ${problems(rec).join(', ') || 'ok'}, checked ${hhmm(rec.at)}`);
 
 // The exact fixes for a record's problems (Relay never applies them itself).
 function fixes(rec, acct) {
@@ -225,7 +238,8 @@ async function runJob(acct, root, checks, permissionMode, { signal = null } = {}
   const notRun = () => checks.map((c) => ({ name: c.name, cmd: c.cmd, status: 'not_run', exit: null, output: '' }));
   if (engine.status === 'error') {
     const e = engine.lastError || {};
-    return { results: notRun(), error: e.code === 'workers_limited' ? 'the account is at its usage limit' : e.code === 'no_account' ? 'the account is not usable (signed out or limited)' : String(e.message || 'the check job failed').slice(0, 200) };
+    if (e.code === 'workers_limited') return { results: notRun(), error: LIMITED_ERROR, limited: { until: Number(e.until) || null } };
+    return { results: notRun(), error: e.code === 'no_account' ? 'the account is not usable (signed out or limited)' : String(e.message || 'the check job failed').slice(0, 200) };
   }
   if (engine.stopped) return { results: notRun(), error: 'cancelled' };
   const report = [...engine.items].reverse().find((i) => i.kind === 'text')?.text || '';
@@ -261,6 +275,7 @@ async function checkOne(acct, cwd, config, { signal = null } = {}) {
   if (toRun.length) {
     const first = await runJob(acct, root, toRun, permissionMode, { signal });
     rec.error = first.error;
+    if (first.limited) rec.limited = { at: Date.now(), until: first.limited.until };
     if (first.extraCalls) rec.extraCalls = first.extraCalls;
     for (const r of first.results) byCmd.set(r.cmd, r);
     // A network command that failed like a dropped connection: once more, about 10 s later.
@@ -300,7 +315,7 @@ async function run({ cwd, account = '', force = true, onProgress = () => {}, sig
     if (!workers.length) return { ok: false, text: `No signed-in Claude worker account "${account}" (relay_status lists them).`, isError: true };
   }
   if (!workers.length) return { ok: false, text: 'No signed-in Claude worker accounts to check.', isError: true };
-  const due = workers.filter((w) => force || !latest(w.name, root) || Date.now() - latest(w.name, root).at >= EVERY_MS());
+  const due = workers.filter((w) => force || isDue(w, root));
   if (due.length) onProgress(`Checking ${due.map((w) => w.email || w.name).join(', ')}…`);
   const recs = await Promise.all(due.map((w) => checkOne(w, cwd, config, { signal }).catch((e) => {
     const rec = { account: w.name, email: w.email || '', root, cwd: path.resolve(cwd), at: Date.now(), results: [], trust: trustOf(w, root), error: e.message };
@@ -387,10 +402,22 @@ function choose({ cwd, config, text, workers }) {
   };
 }
 
+// The accounts (names) that are ready now and whose latest check in some project could not run at a usage limit: the
+// tray checks them again soon instead of showing an old "not run".
+function limitedReady() {
+  const out = new Set();
+  for (const r of Object.values(readAll())) {
+    if (!isLimitedRecord(r) || out.has(r.account)) continue;
+    const a = store.get(r.account);
+    if (a && isClaudeWorker(a) && store.isReady(a)) out.add(r.account);
+  }
+  return [...out];
+}
+
 // For relay_status and the panel: the latest record per account (for one project root, or the newest of any).
 function forAccount(account, root = null) {
   const all = Object.values(readAll()).filter((r) => r.account === account && (!root || r.root === path.resolve(root)));
   return all.sort((a, b) => b.at - a.at)[0] || null;
 }
 
-module.exports = { commandName, checksOf, trustOf, prompt, parseReport, problems, summary, fixes, checkOne, run, runDue, choose, latest, history, forAccount, rootOf, file, historyFile, isNetworkCheck, networkFailure, EVERY_MS, HISTORY_MAX };
+module.exports = { isLimitedRecord, isDue, limitedReady, LIMITED_ERROR, commandName, checksOf, trustOf, prompt, parseReport, problems, summary, fixes, checkOne, run, runDue, choose, latest, history, forAccount, rootOf, file, historyFile, isNetworkCheck, networkFailure, EVERY_MS, HISTORY_MAX };

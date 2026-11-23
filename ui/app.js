@@ -622,7 +622,8 @@ function leaderSwitch(a) {
 // The worker's latest health check (a project's health_checks and workspace trust): one quiet line when it is fine.
 function healthLine(a) {
   const hl = a.health;
-  if (!a.worker || isCodex(a) || (!hl && !a.healthBusy)) return null;
+  // a check that could not run at a usage limit says nothing about the account: nothing shown (it runs again once ready)
+  if (!a.worker || isCodex(a) || ((!hl || hl.limited) && !a.healthBusy)) return null;
   if (a.healthBusy) return h('div', { class: 'acct-health busy', 'data-key': `ah-${a.name}` }, icon('refresh', 'ic xs'), h('span', {}, t('health_checking')));
   const ok = !hl.problems.length;
   return h('div', { class: `acct-health ${ok ? 'ok' : 'bad'}`, 'data-key': `ah-${a.name}`, title: t('health_tip', hl.project, fmtTime(hl.at / 1000)) },

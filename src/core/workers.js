@@ -326,7 +326,7 @@ function checkFlags(checks, capSec) {
 async function runWorker({
   task, context = '', cwd, thread = '', readOnly = false, model = '', effort = '', title = '', account = '', scope = null, preset = '', agent = '',
   isolated = false, hidePaths = null, writePaths = null, outputFile = '', overwrite = false, priority = '',
-  onProgress = () => {}, signal = null, validateOnly = false, wake = null, jobId = '', background = false,
+  onProgress = () => {}, signal = null, validateOnly = false, wake = null, jobId = '', background = false, limitReport = false,
 }) {
   if (!task || !String(task).trim()) return { ok: false, code: 'bad_request', text: 'relay_run needs a task.' };
   const wantAgent = String(agent || '').trim().toLowerCase();
@@ -554,7 +554,10 @@ async function runWorker({
     engine.filter = hc.avoid.size ? (a) => isWorker(a) && !hc.avoid.has(a.name) : isWorker;
     engine.provider = provider; // failover stays on accounts of this provider
     engine.priority = prio; // who gets a freed worker slot first (a parked job's wake keeps its job's priority)
-    engine.maxWait = MAX_WAIT_SEC;
+    // Every worker at its limit: relay_run reports NO_WORKER_AVAILABLE (it blocks its window); a background job waits
+    // for the first account back as long as it takes, and starts on whichever one frees first. limitReport: a background
+    // run that is to report it instead (the job runner's read-only check, which can move to another provider).
+    engine.maxWait = background && !limitReport ? null : MAX_WAIT_SEC;
     // Jobs per worker at once (Settings, never more than 3): with every worker full, the job waits for a free slot.
     engine.maxPerAccount = store.jobsPerWorker(settings);
     engine.busyWaitSec = waitSec;
@@ -612,6 +615,9 @@ async function runWorker({
     if (priorCtx && engine.sessionId && priorCtx.tokens / (priorCtx.window || ctxDefaultWindow) >= handoffAt) handoffDue = priorCtx;
     if (wake) run.lastLine = `${wake.manual ? 'Progress check' : 'Scheduled check'} (wake ${wake.n || 1})…`;
 
+    // Its place in line for a worker counts from now, before the folder snapshot below (minutes in a large folder on a
+    // busy computer): a job that starts later cannot take the free slot first.
+    engine.enqueue();
     noteShared();
     shareTimer = setInterval(noteShared, shareSampleMs());
     if (shareTimer.unref) shareTimer.unref();
@@ -629,7 +635,7 @@ async function runWorker({
     tick();
     // Recorded while the account is chosen (under the cross-process pick lock), so other windows choosing at the
     // same moment already count this run against that account.
-    engine.onReserve = (a) => { run.account = a.name; if (!firstReserveAt) firstReserveAt = Date.now(); tick(); };
+    engine.onReserve = (a) => { run.account = a.name; run.status = 'running'; if (!firstReserveAt) firstReserveAt = Date.now(); tick(); };
     // Many jobs choosing a worker at once on a busy computer: the queue's lock is busy. The job keeps its place and
     // waits; the engine says so at most once a minute.
     engine.on('lockwait', (w) => {
@@ -638,9 +644,15 @@ async function runWorker({
       onProgress(run.lastLine);
     });
     engine.on('state', (st) => {
-      run.account = st.status === 'waiting' && st.waitingFor === 'worker' ? null : st.account;
+      // a waiting run holds no worker slot (for a free worker, for a reset, for the accounts that hold its session):
+      // it names no account, so neither the pick nor the panel counts it on the account it ran on before
+      run.account = st.status === 'waiting' ? null : st.account;
       run.status = st.status === 'waiting' ? 'waiting' : 'running';
       run.waitingUntil = st.waitingUntil;
+      if (st.status === 'waiting' && st.waitingUntil) {
+        run.lastLine = `Waiting for a worker: every worker is at its usage limit; it starts on the first one back (about ${park.localTime(st.waitingUntil * 1000)}).`;
+        if (Date.now() - reported >= WAIT_REPORT_MS) { reported = Date.now(); onProgress(run.lastLine); }
+      }
       if (st.waitingFor === 'worker') {
         run.queuePos = st.queuePos || null;
         run.lastLine = `Waiting for a free worker: every worker is busy with another job…${st.queuePos ? ` #${st.queuePos} in line (priority ${prio}).` : ''}`;
@@ -803,6 +815,7 @@ async function runWorker({
     }
   } finally {
     if (signal) signal.removeEventListener('abort', onAbort);
+    if (engine) engine._unreserve(); // its place in line, if it never got to run (it failed or was cancelled before)
     if (shareTimer) clearInterval(shareTimer);
     noteShared();
     lock.release();
@@ -1260,7 +1273,8 @@ function statusText(cwd) {
   if (live.length) {
     lines.push('', 'Background jobs (relay_poll / relay_wait with their ids):');
     for (const j of live.slice(-20)) {
-      const who = j.account ? ` on ${label(store.get(j.account) || { name: j.account })}` : '';
+      const who = j.account ? ` on ${label(store.get(j.account) || { name: j.account })}`
+        : j.lastAccount ? `, no worker yet (last ran on ${label(store.get(j.lastAccount) || { name: j.lastAccount })})` : '';
       const fl = jobsMod.flagItems(j).length ? ` [${jobsMod.flagsLabel(j, { reasonChars: 0 })}]` : '';
       const pr = jobsMod.priorityOf(j);
       const watching = j.probe ? `, ${j.probe.status === 'active' ? 'watched by its probe' : 'probe stopped, timer only'} (${j.probe.count || 0} probe run${j.probe.count === 1 ? '' : 's'}${j.probe.last && j.probe.last.counts ? `: ${['queued', 'running', 'ended'].filter((k) => j.probe.last.counts[k]).map((k) => `${j.probe.last.counts[k]} ${k}`).join(', ') || 'no run states'}` : ''})` : '';

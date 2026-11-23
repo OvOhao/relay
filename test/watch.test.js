@@ -217,16 +217,29 @@ test('a read-only job whose provider is at its limit at a wake: the check moves 
   assert.equal(execs.length, 1);
 });
 
-test('a job that may write keeps the usual retry when every worker is limited (no provider switch)', async () => {
-  const s = sandbox({ w1: ['park:5', 'limit:7200'], cx1: ['ok'] }, { accounts: [['lead', { desktop: true }], ['w1'], ['cx1', { provider: 'codex' }]] });
-  process.env.RELAY_MAX_WAIT = '1';
+test('a job that may write, at a wake with every worker limited: it waits for the first one back (no provider switch, no failure, no new park) and continues there', async () => {
+  const s = sandbox({ w1: ['park:5', 'limit:7200', 'ok'], cx1: ['ok'] }, { accounts: [['lead', { desktop: true }], ['w1'], ['cx1', { provider: 'codex' }]] });
+  const memory = require(`${SRC}/core/memory`);
   const id = jobId((await toolCall('relay_start', { task: 'change things', cwd: s.project, title: 'RW' })).text);
-  await until(() => parkedNo(id, 0));
-  const retry = await until(() => { const r = rec(id); return r.state === 'parked' && /No free worker at the scheduled check/.test(r.lastLine || '') ? r : null; }, 30000);
-  delete process.env.RELAY_MAX_WAIT;
-  assert.equal(retry.provider, 'claude');
-  assert.equal(s.invocations().filter((i) => i.kind === 'exec').length, 0);
-  await toolCall('relay_cancel', { job_ids: [id] });
+  try {
+    await until(() => parkedNo(id, 0));
+    // the check hits w1's limit; every Claude worker is limited: the check waits, holding no account
+    const run = await until(() => memory.listRuns().find((r) => r.jobId === id && r.status === 'waiting' && r.waitingUntil) || null, 30000);
+    assert.equal(run.account, null, 'a waiting run names no account');
+    assert.match(run.lastLine, /every worker is at its usage limit; it starts on the first one back/);
+    assert.equal(rec(id).state, 'queued', 'not parked again, not failed');
+    // a usage reading clears w1's limit long before its reset: the check starts there at its next look
+    s.store.update('w1', { blockedUntil: 0, blockedReason: '' });
+    const done = await until(() => (['done', 'failed'].includes(rec(id).state) ? rec(id) : null), 30000);
+    assert.equal(done.state, 'done', done.report);
+    assert.equal(done.provider, 'claude');
+    assert.equal(done.account, 'w1');
+    assert.equal(s.invocations().filter((i) => i.kind === 'exec').length, 0, 'no provider switch');
+    assert.doesNotMatch(fs.readFileSync(jobsMod().logFile(id), 'utf8'), /no worker at wake/);
+  } finally {
+    // a failed assertion must not leave its runner waiting for a reset hours away
+    if (!['done', 'failed', 'cancelled'].includes(rec(id).state)) await toolCall('relay_cancel', { job_ids: [id] });
+  }
 });
 
 test('an old parked job without a probe still wakes on its timer (why: timer) and parks again with the new plan', async () => {

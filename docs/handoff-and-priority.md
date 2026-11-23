@@ -159,8 +159,11 @@ the run file, shown in `relay_poll`, `relay_status` and on the panel's job card.
 
 Priority only matters when jobs wait for a free worker (Settings › Jobs per worker, every ready worker full). Then:
 
-- A job that finds no free slot leaves a **ticket** in `~/.relay/pickq/` (its priority, provider and since when it
-  waits) and refreshes it at every try (every 2 s by default).
+- A job takes a **ticket** in `~/.relay/pickq/` (its priority, provider, the accounts it accepts and since when it
+  waits) once it holds its folder and before its folder snapshot (`engine.enqueue`), so its place counts from then: a
+  snapshot of a large folder can take minutes on a busy computer (several woken jobs at once), and a job that started
+  later cannot take the free slot meanwhile. The ticket is refreshed every 5 s (`RELAY_TICKET_BEAT_MS`) for as long as
+  it exists, and also at every try.
 - Every pick runs under the existing cross-process pick lock and first goes through the live tickets of the same
   provider that rank before it: higher priority first, then the one waiting longest. Each of them is given, in turn,
   the slot the normal worker order (above, with each worker's cap) would give it among the accounts it accepts (a
@@ -170,6 +173,14 @@ Priority only matters when jobs wait for a free worker (Settings › Jobs per wo
   the entitled job takes it at its next try.
 - A ticket is removed when its job gets a worker, stops or fails; one whose process died or that was not refreshed for
   30 s is ignored and removed.
+- **Every account limited.** A background job (`relay_start`, a wake, the panel) then waits, with its ticket kept, and
+  looks again every 15 s (`RELAY_LIMIT_RECHECK_MS`) at the accounts' limits as Relay knows them then (a usage reading,
+  every few minutes, clears a limit that is over early or moves one). It starts on whichever account it may use is
+  back first; the time it shows is the earliest real reset and follows it when it moves. It never fails with
+  NO_WORKER_AVAILABLE; only `relay_run`, which blocks its window, still reports that after `RELAY_MAX_WAIT` (120 s).
+- A job that waits (for a slot, a reset, or the accounts that hold its session) names no account in its run file, so
+  neither the pick nor the panel counts it on the account it ran on before. Job views show it as `no worker yet (last
+  ran on …)`, never as queued on that account.
 - While waiting, the job's progress line says its place: `Waiting for a free worker … #2 in line (priority normal).`
 - **A busy pick lock never fails a waiting job.** With many jobs waiting on a busy computer, the lock may be taken
   when a job tries. A job tries for 5 s at a time (`RELAY_PICK_LOCK_TRY_MS`), so its process stays responsive. If the

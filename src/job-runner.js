@@ -244,6 +244,14 @@ async function notify(job, check = null, alert = null) {
 }
 
 // A ready worker of another provider than the job's (for a read-only job's check when its own provider is limited).
+// Is there a signed-in worker of another provider at all (ready or not)?
+function hasOtherProvider(cur) {
+  const store = require('./core/store');
+  const { providerOf } = require('./core/backends');
+  const mine = cur.provider || 'claude';
+  return store.load().some((x) => store.isWorker(x) && !x.needsLogin && providerOf(x) !== mine);
+}
+
 function otherProvider(cur) {
   const store = require('./core/store');
   const { providerOf } = require('./core/backends');
@@ -374,6 +382,9 @@ async function main() {
             jobId: id,
             wake: w,
             background: true, // waits for a worker and its folder as long as it takes (Settings: backgroundMaxWaitMin)
+            // ...and, with every worker at its limit, for the first one back. Only a read-only check that can move to
+            // another provider's worker reports the limit instead (below), so it can move.
+            limitReport: !!(w && cur.request.readOnly && !w.switchProvider && hasOtherProvider(cur)),
             signal: controller.signal,
             onProgress: (line) => {
               if (Date.now() - lastSave < 2000) return; // the live line is in the run file; the record keeps a recent one
@@ -455,7 +466,10 @@ async function main() {
       }
       // At a scheduled check every worker was busy or limited: try again a little later (this does not count as a wake).
       if (wake && ['busy', 'workers_limited'].includes(out.code) && !controller.signal.aborted) {
-        const at = Math.max(Date.now() + park.RETRY_MINUTES * park.minuteMs(), out.until ? out.until * 1000 + 5000 : 0);
+        // never later than RETRY_MINUTES from now: an account may be back before its reset time (a usage reading
+        // cleared its limit), and the next try sees it
+        const retry = Date.now() + park.RETRY_MINUTES * park.minuteMs();
+        const at = out.code === 'workers_limited' && out.until ? Math.min(retry, Math.max(Date.now() + park.minuteMs(), out.until * 1000 + 5000)) : retry;
         if (wake.manual) {
           try { jobs.update(id, (c) => ({ ...c, manualChecks: (c.manualChecks || []).map((m) => (m.wake === wake.n && m.wokeAt === wake.wokeAt ? { ...m, state: 'waiting', note: `no free worker (${out.code}); trying again at ${park.localTime(at)}` } : m)) })); } catch { /* only a note */ }
         }
