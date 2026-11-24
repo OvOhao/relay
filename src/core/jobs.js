@@ -36,24 +36,40 @@ const jobFile = (id) => path.join(dir(), `${id}.json`);
 const cancelFile = (id) => path.join(dir(), `${id}.cancel`);
 const logFile = (id) => path.join(dir(), `${id}.log`);
 
+// A boolean option as older clients send it: true / false, or the strings "true" / "false" (any case, spaces
+// around). Any other value keeps its old meaning (truthy / falsy).
+function booleanOption(value) {
+  if (typeof value === 'string' && /^\s*(true|false)\s*$/i.test(value)) return value.trim().toLowerCase() === 'true';
+  return !!value;
+}
+
 // The worker request from a tool call's arguments: one place, so relay_run and relay_start read them the same way.
 function workerRequest(args = {}) {
+  // Older clients send `then` as a JSON string: an object in it is used; anything else (invalid JSON, an array, a
+  // primitive) is kept as it was, so cleanThen refuses it with its usual message.
+  let then = args.then;
+  if (typeof then === 'string') {
+    try {
+      const parsed = JSON.parse(then);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) then = parsed;
+    } catch { /* cleanThen reports the invalid value */ }
+  }
   return {
-    task: args.task, cwd: args.cwd, context: args.context, thread: args.thread ? String(args.thread).trim() : '', readOnly: !!args.read_only, model: args.model ? String(args.model).trim() : '',
+    task: args.task, cwd: args.cwd, context: args.context, thread: args.thread ? String(args.thread).trim() : '', readOnly: booleanOption(args.read_only), model: args.model ? String(args.model).trim() : '',
     effort: args.effort ? String(args.effort).trim() : '',
     title: args.title ? String(args.title) : '', account: args.account ? String(args.account).trim() : '', scope: args.scope ?? null,
     preset: args.preset ? String(args.preset).trim() : '',
     agent: args.agent ? String(args.agent).trim() : '',
     // path rules (checked by runWorker): an isolated review, paths it may not read, the only paths it may write, and
     // a file Relay saves its report to
-    isolated: !!args.isolated, hidePaths: args.hide_paths ?? null, writePaths: args.write_paths ?? null,
-    outputFile: args.output_file == null ? '' : args.output_file, overwrite: !!args.overwrite,
+    isolated: booleanOption(args.isolated), hidePaths: args.hide_paths ?? null, writePaths: args.write_paths ?? null,
+    outputFile: args.output_file == null ? '' : args.output_file, overwrite: booleanOption(args.overwrite),
     // who gets a freed worker slot first when jobs wait for one: high, normal (default), low
     priority: args.priority == null ? '' : String(args.priority).trim(),
     // a write-capable Codex job's network (off unless asked for), and the follow-up job started when it ends
     // (core/followup.js; checked by runWorker)
-    ...(args.network ? { network: true } : {}),
-    ...(args.then != null ? { then: args.then } : {}),
+    ...(booleanOption(args.network) ? { network: true } : {}),
+    ...(then != null ? { then } : {}),
   };
 }
 
@@ -1052,7 +1068,7 @@ function notifyFinished(job, { timeoutMs = 3000, check = null, alert = null } = 
 
 module.exports = {
   wakeNow, wake, parkedOn, shortReport, lastManual, manualLine,
-  workerRequest, withMeta, prepareFollowUp, launchFollowUp, followUpAfterRun, followUpLines, needsAction, needsActionLine, flagItems, flagStates, flagsLabel, ackOf, ack, ackStamp, callerIdentity, isErrorResult, start, poll, wait, cancel, notifyFinished, prune, read, update, list, view, describe,
+  workerRequest, booleanOption, withMeta, prepareFollowUp, launchFollowUp, followUpAfterRun, followUpLines, needsAction, needsActionLine, flagItems, flagStates, flagsLabel, ackOf, ack, ackStamp, callerIdentity, isErrorResult, start, poll, wait, cancel, notifyFinished, prune, read, update, list, view, describe,
   jobFile, cancelFile, logFile, dir, FINISHED, KEEP_MS, priorityOf,
   listLight, listParked, listRecent, peekState,
   spawnRunner, runnerAlive, reviveOne, reviveParked, overdueMs, isOverdue, overdueGraceMs, logLine, codeHash, handOver, parkedRecord, planPark, adoptParked, cancelParked, newPark, watchLines,

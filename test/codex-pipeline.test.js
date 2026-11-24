@@ -235,6 +235,25 @@ test('follow-up input: compact and structured, on success and on failure; then i
   assert.equal(s.invocations().length, 0, 'nothing was started');
 });
 
+test('older clients can send boolean strings, and invalid string follow-ups retain their refusal', async () => {
+  const s = sandbox({});
+  const { workerRequest } = require(`${SRC}/core/jobs`);
+  const { cleanThen } = require(`${SRC}/core/followup`);
+  for (const value of ['true', 'false']) {
+    assert.equal(cleanThen({ task: 'review', read_only: value }).then.read_only, value === 'true');
+    const req = workerRequest({ read_only: value, isolated: value, overwrite: value, network: value });
+    assert.deepEqual([req.readOnly, req.isolated, req.overwrite, req.network ?? false], Array(4).fill(value === 'true'));
+  }
+  const { booleanOption } = require(`${SRC}/core/jobs`);
+  assert.deepEqual(['FALSE', ' false ', 'True', '', 'no', 0, 1, undefined].map(booleanOption), [false, false, true, false, true, false, true, false], 'any case and spaces; other values as before');
+  for (const then of ['{', 'null', '[]', '"task"']) {
+    const result = await toolCall('relay_start', { task: 'build', cwd: s.project, then });
+    assert.equal(result.isError, true);
+    assert.match(result.text, /then must be an object/);
+  }
+  assert.equal(s.invocations().length, 0);
+});
+
 test('codex builds, claude analyses: relay_wait on the codex job returns with the follow-up\'s report; the follow-up got the compact input', async () => {
   const s = sandbox({ cx1: ['build'], w1: ['ok'] });
   const st = await toolCall('relay_start', { task: 'Add input validation, run npm test.', cwd: s.project, agent: 'codex', scope: ['src'], title: 'Build validation', then: { agent: 'claude', task: 'Review the change and the test results.', effort: 'low' } });
@@ -296,9 +315,10 @@ test('a failed codex job still gets its follow-up, with the failure; then.on "su
 
 test('relay_run with then: the first job\'s result now, the follow-up in the background', async () => {
   const s = sandbox({ cx1: ['build'], w1: ['ok'] });
-  const r = await toolCall('relay_run', { task: 'build', cwd: s.project, agent: 'codex', scope: ['src'], then: { task: 'Analyse the results.' } });
+  const r = await toolCall('relay_run', { task: 'build', cwd: s.project, agent: 'codex', scope: ['src'], network: 'true', read_only: 'false', then: JSON.stringify({ task: 'Analyse the results.' }) });
   assert.equal(r.isError, false, r.text);
   assert.match(r.text, /Built by cx1/);
+  assert.match(r.text, /network on \(asked for\)/);
   const kidId = r.text.match(/Follow-up \(then\): job ([a-z0-9-]+) \(agent claude\) started/)[1];
   const w = await toolCall('relay_wait', { job_ids: [kidId], timeout_sec: WAIT_SEC });
   assert.match(w.text, /\[relay\] worker w1@x\.com · model fake-model finished/);

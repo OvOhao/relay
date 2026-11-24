@@ -29,7 +29,7 @@ function cleanThen(raw) {
   const on = raw.on == null || raw.on === '' ? 'always' : String(raw.on).trim().toLowerCase();
   if (!ON.includes(on)) return { error: `then.on must be "always" (default: also after a failure) or "success" (got: ${clip(String(raw.on), 40)}).` };
   const names = (v) => (Array.isArray(v) ? v : [v]).some((x) => x != null && String(x).trim() !== '');
-  const readOnly = raw.read_only == null ? !(names(raw.scope) || names(raw.write_paths)) : !!raw.read_only;
+  const readOnly = raw.read_only == null ? !(names(raw.scope) || names(raw.write_paths)) : require('./jobs').booleanOption(raw.read_only);
   return { then: { ...raw, agent, on, read_only: readOnly } };
 }
 
