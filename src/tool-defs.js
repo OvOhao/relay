@@ -36,11 +36,11 @@ const TOOLS = [
           type: 'string', enum: ['claude', 'codex'],
           description: 'Optional: which agent runs the job. "claude" (default) or "codex" (an OpenAI Codex CLI account; its usage is not Claude usage). ' +
             'Route by kind of work: Codex for writing and refactoring code, writing tests, running local unit tests and scripts, and launching server jobs through the project\'s own commands; Claude for planning, deciding, analysing results, research writing and reviews. ' +
-            'A Codex job is either read-only (read_only: true: reviews, audits; the folder must stay unchanged) or write-capable: give scope and/or write_paths, and it runs in Codex\'s sandbox with only those folders writable (scope: the whole cwd; write_paths: their folders), protected paths read-only, the home folder unreadable and the network off (network: true to allow it). What it changed is then checked like a Claude job\'s (write_paths, protected paths, post checks). Pair it with `then` to have a Claude job analyse its results. A thread stays on the agent it started on.',
+            'A Codex job is either read-only (read_only: true: reviews, audits; the folder must stay unchanged) or write-capable: give scope and/or write_paths, and it runs in Codex\'s sandbox with only those folders writable (scope: the whole cwd; write_paths: their folders), protected paths read-only, the repository\'s git data writable (commits work, also in a linked worktree), the home folder unreadable and the network loopback only (network: true for the internet). What it changed is then checked like a Claude job\'s (write_paths, protected paths, post checks). Pair it with `then` to have a Claude job analyse its results. A thread stays on the agent it started on.',
         },
         network: {
-          type: 'boolean',
-          description: 'Optional, write-capable Codex jobs only (agent "codex" with scope or write_paths): allow network access in its sandbox, e.g. for ssh to a server or package installs. Off by default. Risk: with the network on, code the job runs can send files it can read (the job folder) anywhere and download and run anything; the home folder stays unreadable, so keys under ~/.ssh are not available to it (ssh needs keys or an agent it can reach).',
+          anyOf: [{ type: 'boolean' }, { type: 'string', enum: ['local', 'on', 'off'] }],
+          description: 'Optional, write-capable Codex jobs only (agent "codex" with scope or write_paths). Default "local": loopback only, so tests may start servers on 127.0.0.1 / localhost but nothing outside this computer is reachable. true / "on": full network, e.g. for package installs or downloads. false / "off": no network at all, not even loopback. Risk of "on": code the job runs can send files it can read (the job folder) anywhere and download and run anything; the home folder stays unreadable, so keys under ~/.ssh are not available to it (ssh usually does not work).',
         },
         then: {
           type: 'object',
@@ -227,13 +227,14 @@ const WORKER_RULE = 'Which worker gets a job: each worker has its own cap of job
   'relay_status shows each worker\'s tier, daily spare, cap and place in line.';
 
 // Which agent for which work (also in docs/codex-pipeline.md).
-const ROUTING = 'Which agent for which work: Codex (agent "codex", its own usage) for writing and refactoring code, writing tests, running local unit tests and scripts, and launching server jobs through the project\'s own commands; give it scope or write_paths so it may change files (its sandbox then writes only there, network off unless network: true). ' +
+const ROUTING = 'Which agent for which work: Codex (agent "codex", its own usage) for writing and refactoring code, writing tests, running local unit tests and scripts, and launching server jobs through the project\'s own commands; give it scope or write_paths so it may change files (its sandbox then writes only there and in the repository\'s git data; network loopback only unless network: true). ' +
   'Claude for planning, deciding, analysing results, research writing and reviews. To keep Claude\'s tokens for understanding: relay_start a Codex job with then: {"agent": "claude", "task": "Analyse ..."}; the Claude job gets the Codex job\'s report, changed files, commands with exit codes and Relay\'s checks, not its transcript. ' +
   'Example: relay_start {"agent": "codex", "cwd": "/abs/project", "scope": ["src/parser"], "task": "Add input validation to src/parser, write tests in src/parser/test, run npm test.", "then": {"agent": "claude", "task": "Review the change and the test results; say what is wrong or missing."}}.';
 
 const HELP_ORDER = ['relay_run', 'relay_start', 'relay_wait', 'relay_poll', 'relay_cancel', 'relay_ack', 'relay_wake', 'relay_health', 'relay_status', 'relay_ledger'];
 function typeOf(p) {
   if (!p) return 'any';
+  if (Array.isArray(p.anyOf)) return p.anyOf.map(typeOf).join(' or ');
   if (p.type === 'array') return `list of ${(p.items && p.items.type) || 'any'}`;
   return Array.isArray(p.enum) ? `${p.type}: ${p.enum.map((e) => JSON.stringify(e)).join(' | ')}` : p.type || 'any';
 }

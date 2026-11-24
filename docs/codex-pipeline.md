@@ -53,7 +53,7 @@ A Codex job may change files only when it says what it changes:
 
 - **`scope`** (the folders it changes, relative to cwd): the whole job folder is writable in Codex's sandbox. A scope is a
   lock, not a rule, exactly as for Claude jobs: two jobs whose scopes overlap run one after the other.
-- **`write_paths`**: only the folders these paths name are writable in the sandbox. For a path that does not exist yet,
+- **`write_paths`**: only the folders these paths name (and the repository's git data) are writable in the sandbox. For a path that does not exist yet,
   the nearest existing folder above it is writable, so the worker can create it. Any change outside `write_paths`, also
   one made by a shell command, fails the job with `WRITE_PATHS_VIOLATED`, as for a Claude job.
 - Without either: refused, unless `read_only: true` is given (a review).
@@ -64,30 +64,60 @@ Every write-capable run gets:
   profile: the home folder is unreadable (`~/.ssh`, `~/.codex`, every Claude login and Relay's own folder included),
   and the job folder and the program folders Codex needs are readable. On top of that, the writable folders above get
   `write`.
+- **The repository's git data**, writable, so `git add` and `git commit` work. Relay resolves
+  `git rev-parse --absolute-git-dir --git-common-dir` for the job folder. In a linked worktree, `.git` is a file that
+  points to `<main>/.git/worktrees/<name>`, and the common `<main>/.git` lies outside the job folder. Without those two
+  folders writable, every git command that writes failed with exit 128. Only real git dirs are accepted: a path segment
+  ending in `.git`, with `HEAD` or `objects` inside, never home or a credentials folder. Their `hooks/` and `config`
+  stay read-only, because a hook or a config change would run code in your later git commands outside the job. An
+  isolated job gets no git dirs (its git data is hidden).
+- **Its own temporary folder** as `TMPDIR` (`<system temp>/relay-codex-<job>`), writable and emptied after the run. The
+  system's per-user temp folder itself is not writable in the sandbox, and many tools and test suites write there.
+- **System files common tools need, readable** (in the read-only profile too): `/System/Library/OpenSSL` (node, curl
+  and python read `openssl.cnf` at start-up; node refused to start without it), `/private/etc` (certificates, hosts),
+  `/private/var/db/timezone`, `/usr/share`, and the Command Line Tools or Xcode folder that `/usr/bin/git` runs from.
+  None of them is under home.
+- **PATH for its commands** without the folders under home the sandbox cannot read (except the program folders it
+  can), and the program folders on PATH outside home readable: their install prefix for a `bin` folder, e.g.
+  `/opt/anaconda3` or a `Python.framework` version. Node's `execvp` gives up with `EPERM` at the first unreadable PATH
+  folder, so a test that ran `rm` or `ls` from node failed. `/System/Cryptexes` is left off PATH, because the sandbox
+  cannot traverse it.
 - The project's protected paths (`protected_paths` in `.relay/project.json`, the literal part of each pattern) set back
   to read-only under those folders, so the sandbox refuses writes there. `append_only` paths stay writable. Relay's
   `PROTECTED PATH CHANGED` check judges them afterwards.
-- The network **off**, unless the job passes `network: true`.
+- The network **loopback only** by default (see below).
 - The canary check before the run (`codex sandbox` with exactly this profile, no model call). It must show that Relay's
   canary file, `~/.ssh`, the keychains, `~/.claude`, the account's `CODEX_HOME` and Relay's accounts folder are
-  unreadable, and that the job folder is readable.
+  unreadable, and that the job folder is readable. With the network off or loopback only, a direct connection out
+  (`nc` to a public address) must also fail. If it works, the job is refused.
 - A check of the session after the run (the rollout file's `turn_context` for every turn). The profile must be
   `relay-write` (or the read-only `relay-review`, for a read-only part such as a handoff note), the home folder must be
-  denied, writable entries and `writable_roots` must lie inside the folders Relay gave, and the network must be off
-  unless it was asked for. A session that is wrong at its first turn is stopped at once. Either failure gives
+  denied, and writable entries and `writable_roots` must lie inside the folders Relay gave: the job's own, its git dirs
+  and its `TMPDIR`. The network must be off unless it was asked for. Loopback only shows there as "enabled", which is
+  why the preflight checks it. A session that is wrong at its first turn is stopped at once. Either failure gives
   `guard_violation`.
 - Relay's usual checks afterwards, the same as for a Claude job that may write: what changed (git status and the
   folder snapshot), attribution to this job's scope when other jobs ran in the same folder, `write_paths`, protected
   paths and the project's `post_checks`.
 
-The worker is told in its prompt what its sandbox allows. It is also told to end its reply with three headings:
-"What changed", "Commands run" (with exit codes) and "Outputs" (where the results, logs and run ids are). Its
-`relay-summary` block follows them.
+The worker is told in its prompt what its sandbox allows: the folders, git, `TMPDIR`, the network mode, the delete
+rule and what cannot run. It is also told to end its reply with three headings: "What changed", "Commands run" (with
+exit codes) and "Outputs" (where the results, logs and run ids are). Its `relay-summary` block follows them.
 
-### The network (`network: true`)
+### The network (`network`)
 
-The network is off by default. A job can ask for it when it needs downloads, package installs or a server API. The risks
-are these:
+| `network` | What the job's commands can reach |
+|---|---|
+| `"local"` (default) | Loopback only: listeners on 127.0.0.1, `::1`, `0.0.0.0` and `localhost` work. DNS lookups, raw TCP and HTTP(S) to anything outside this computer are refused. |
+| `true` / `"on"` | Everything, for package installs, downloads or a server API. |
+| `false` / `"off"` | Nothing, not even loopback: a test that starts a local server cannot listen. The worker is told to run the tests that need no listener and to name the others in its report. |
+
+Loopback only is Codex's network proxy (`--enable network_proxy`, a feature flag of codex-cli 0.170.0) with an empty
+domain list and `allow_local_binding`. It was checked live with `codex sandbox`: a listener on 127.0.0.1, `::1` and
+0.0.0.0 accepted connections, while DNS, `nc` and `curl` to public hosts were refused. Without `allow_local_binding`,
+or with the network disabled, a listen fails with `EPERM`. With only `enabled = true`, the internet is open too.
+
+Risks of `true`:
 
 - With the network on, any code the job runs (its own scripts, tests, package install scripts) can send whatever it can
   read anywhere. That means the job folder. The home folder stays unreadable.
@@ -95,6 +125,23 @@ are these:
 - ssh normally does **not** work even with the network on, because `~/.ssh` (keys, config, known_hosts) is inside the
   unreadable home folder. To launch server jobs from a Codex job, use the project's own commands that do not need your
   keys, or have a Claude job (or the follow-up) do the ssh step.
+
+### What a Codex write job still cannot do
+
+- **`rm -f` and `rm -rf`.** This is not the sandbox: `rm -rf` inside a writable folder works there, as the live test
+  shows. Codex's own command safety rule ("rm -f style commands are not permitted") asks for a human approval. Relay
+  runs Codex with `approval_policy = "never"`, so nobody can give it and the command is rejected. The rule is built into
+  Codex, and Relay's `--ignore-rules` does not reach it. The worker is told to delete with `rm` or `rm -r` without `-f`,
+  `find <dir> -delete`, or a short script.
+- **List processes (`ps`).** The sandbox refuses to run it (`execvp() of '/bin/ps' failed`). Tests that inspect
+  processes fail.
+- **Start a nested sandbox (`sandbox-exec`).** It fails with `sandbox_apply: Operation not permitted`. Relay's own watch
+  probe tests need it, for example.
+- **Use programs under home** (`~/.bun`, `~/.cargo`, `~/Library/pnpm`, a user-level nvm), except the folder Codex
+  itself runs from. They are left off PATH.
+- **Read your global git config** (`~/.gitconfig`): `GIT_CONFIG_GLOBAL=/dev/null`. Commits need
+  `git -c user.name=... -c user.email=...` or a repository-level identity.
+- **Change `.git/hooks` or `.git/config`** (read-only, see above).
 
 ### Commands Settings forbids (`deniedTools`)
 

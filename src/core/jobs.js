@@ -43,6 +43,12 @@ function booleanOption(value) {
   return !!value;
 }
 
+// A job's network as its request asked for it ('' when it did not ask).
+function networkLabel(v) {
+  const n = require('./workers').cleanNetwork(v);
+  return n === true ? 'network on' : n === 'local' ? 'network loopback only' : n === 'off' ? 'network off' : '';
+}
+
 // The worker request from a tool call's arguments: one place, so relay_run and relay_start read them the same way.
 function workerRequest(args = {}) {
   // Older clients send `then` as a JSON string: an object in it is used; anything else (invalid JSON, an array, a
@@ -66,9 +72,9 @@ function workerRequest(args = {}) {
     outputFile: args.output_file == null ? '' : args.output_file, overwrite: booleanOption(args.overwrite),
     // who gets a freed worker slot first when jobs wait for one: high, normal (default), low
     priority: args.priority == null ? '' : String(args.priority).trim(),
-    // a write-capable Codex job's network (off unless asked for), and the follow-up job started when it ends
-    // (core/followup.js; checked by runWorker)
-    ...(booleanOption(args.network) ? { network: true } : {}),
+    // a write-capable Codex job's network (loopback only unless asked for: true / "on", "local", false / "off"; checked
+    // by runWorker), and the follow-up job started when it ends (core/followup.js)
+    ...(args.network != null && args.network !== '' ? { network: typeof args.network === 'string' && /^\s*(true|false)\s*$/i.test(args.network) ? booleanOption(args.network) : args.network } : {}),
     ...(then != null ? { then } : {}),
   };
 }
@@ -402,7 +408,7 @@ function describe(v, { withReport = true } = {}) {
     `priority ${priorityOf(v)}${v.queuePos ? ` (#${v.queuePos} in line for ${v.state === 'waiting for folder' ? 'its folder' : 'a worker'})` : ''}`,
     v.via === 'panel' ? 'dispatched from the panel' : '',
     v.parentId ? `follow-up of job ${v.parentId}` : '',
-    r.network ? 'network on' : '',
+    networkLabel(r.network),
     r.thread ? `thread "${r.thread}"` : 'one-off (no thread)',
     v.handoffs ? `handed off (${v.handoffs})` : '',
     v.context && v.context.tokens ? `context ${Math.round((100 * v.context.tokens) / (v.context.window || 200000))}%` : '',
@@ -779,7 +785,7 @@ async function start(args, { env = process.env, via = '' } = {}) {
   update(id, (cur) => (cur.pid ? null : { ...cur, pid: child.pid }));
   return {
     text: [
-      `Started job ${id}${title ? ` ("${title}")` : ''}: state queued, ${req.thread ? `thread "${req.thread}"` : 'one-off (no thread)'}, agent ${check.provider}, priority ${job.priority}${req.network ? ', network on' : ''}.`,
+      `Started job ${id}${title ? ` ("${title}")` : ''}: state queued, ${req.thread ? `thread "${req.thread}"` : 'one-off (no thread)'}, agent ${check.provider}, priority ${job.priority}${networkLabel(req.network) ? `, ${networkLabel(req.network)}` : ''}.`,
       ...(check.healthWarning ? [check.healthWarning] : []),
       ...(req.then ? [`Then: when it ends${req.then.on === 'success' ? ' successfully' : ' (done or failed)'}, Relay starts a ${req.then.agent || 'claude'} job with its results (report, changed files, commands with exit codes, checks). relay_wait on ${id} returns once that follow-up finishes, with the follow-up's full report and this job's in short.`] : []),
       'It runs in the background, also if this window closes. Collect it with relay_wait (job_ids: ["' + id + '"]) or check it with relay_poll; stop it with relay_cancel.',

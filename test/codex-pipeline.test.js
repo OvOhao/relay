@@ -138,7 +138,7 @@ test('a write-capable codex job (scope): writes inside, runs its tests, verified
   const r = await runWorker({ task: 'add input validation and run npm test', cwd: s.project, agent: 'codex', scope: ['src'], thread: 'build' });
   assert.equal(r.ok, true, r.text);
   assert.match(r.text, /Built by cx1/);
-  assert.match(r.text, /Codex sandbox: writable \., network off\. Session check: verified \(profile "relay-write"/);
+  assert.match(r.text, /Codex sandbox: writable \., network loopback only\. Session check: verified \(profile "relay-write".*network loopback only \(outbound checked before the run\)/);
   assert.match(r.text, /Preflight canary check: passed/);
   assert.match(r.text, /Tokens: 5\.7k tokens \(in 5\.0k, 3\.0k of them cached; out 700, 200 reasoning\)/);
   assert.ok(r.files.some((f) => /src\/feature\.js$/.test(f)), r.files.join(', '));
@@ -191,8 +191,8 @@ test('network: true is passed to the sandbox; a session with the network on when
   assert.equal(r.ok, true, r.text);
   assert.ok(perms(s.execs()[0].args).endsWith('network={enabled=true}}}'));
   assert.match(r.text, /network on \(asked for\)/);
-  assert.match(s.execs()[0].prompt, /the network is ON/);
-  const b = await runWorker({ task: 'build', cwd: s.project, agent: 'codex', scope: ['src'] });
+  assert.match(s.execs()[0].prompt, /The network is ON/);
+  const b = await runWorker({ task: 'build', cwd: s.project, agent: 'codex', scope: ['src'], network: false });
   assert.equal(b.code, 'guard_violation');
   assert.match(b.text, /network enabled/);
 });

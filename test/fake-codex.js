@@ -4,6 +4,7 @@
 //   FAKE_STATE : dir for counters + invocation log (invocations.jsonl; Codex runs have kind "exec" or "sandbox")
 //   FAKE_PLAN  : JSON { "<CODEX_HOME folder name>": ["ok", "limit", ...] } (one entry per exec run)
 //   FAKE_CODEX_PREFLIGHT=fail : the sandbox canary check fails (exit 10: the canary was readable)
+//   FAKE_CODEX_PREFLIGHT=net  : a write job's check finds a direct connection out (exit 30)
 //   FAKE_CODEX_SIGNED_OUT     : comma-separated CODEX_HOME folder names without a login
 //   FAKE_CODEX_DELAY_MS       : the review takes this long (after the rollout is written, before it reports)
 //   FAKE_CODEX_NO_ROLLOUT     : no rollout file is written (the session's sandbox cannot be verified)
@@ -48,8 +49,10 @@ if (args[0] === 'app-server') {
 
 if (args[0] === 'sandbox') {
   const i = args.indexOf('--');
-  log({ kind: 'sandbox', args: args.slice(0, i), probe: args.slice(i + 1, i + 3) });
+  log({ kind: 'sandbox', args: args.slice(0, i), probe: args.slice(i + 1, i + 3), last: args[args.length - 1] });
   if (process.env.FAKE_CODEX_PREFLIGHT === 'fail') process.exit(10);
+  // FAKE_CODEX_PREFLIGHT=net: a direct connection out worked (the probe's "nonet" check)
+  if (process.env.FAKE_CODEX_PREFLIGHT === 'net' && args[args.length - 1] === 'nonet') process.exit(30);
   console.log('RELAY-PREFLIGHT-OK');
   process.exit(0);
 }
@@ -83,7 +86,7 @@ process.stdin.on('end', async () => {
   const active = sFlag ? null : ['relay-review', 'relay-write'].includes(profName) && !behaviour.startsWith('badprofile') ? { id: profName } : { id: ':workspace' };
   const perms = cfg('permissions') || '';
   const writes = [...perms.matchAll(/"((?:[^"\\]|\\.)*)"="write"/g)].map((m) => JSON.parse(`"${m[1]}"`));
-  const netOn = /network=\{enabled=true\}/.test(perms) || behaviour === 'badnet';
+  const netOn = /network=\{enabled=true/.test(perms) || behaviour === 'badnet'; // on, or loopback only (also "enabled")
   const mode = JSON.parse(cfg('sandbox_mode') || '"read-only"');
   const entries = [{ path: { type: 'path', path: os.homedir() }, access: 'deny' }, { path: { type: 'path', path: process.cwd() }, access: behaviour.startsWith('badprofile') ? 'write' : 'read' }, ...writes.map((w) => ({ path: { type: 'path', path: w }, access: 'write' }))];
   // codex-cli 0.170.0 also lists :minimal as a special path and adds a read entry of its own, for its per-run helper

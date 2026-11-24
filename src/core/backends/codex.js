@@ -4,8 +4,11 @@
 //   - read-only (permissionMode 'plan': reviews, audits): profile "relay-review", nothing writable, sandbox read-only;
 //   - write-capable (the job names scope or write_paths; the caller passes sandbox.write): profile "relay-write", the
 //     same read-deny rules plus `write` on the given folders inside the job folder (the job folder itself for a scope
-//     job, the write_paths folders for a write_paths job), `read` on protected paths inside them (the sandbox refuses
-//     writes there), sandbox workspace-write, and the network off unless the job asked for it (sandbox.network).
+//     job, the write_paths folders for a write_paths job), `write` on the repository's git dirs when they lie outside
+//     the job folder (a linked worktree's .git/worktrees/<name> and the common .git), `write` on a temporary folder of
+//     its own (TMPDIR), `read` on protected paths and on the git dirs' hooks/ and config (the sandbox refuses writes
+//     there), sandbox workspace-write, and the network loopback-only by default (sandbox.network 'local'; true: on;
+//     false / 'off': off).
 //     What the job changed is judged afterwards by Relay's usual checks (attribution, write_paths, protected paths,
 //     post checks), exactly as for a Claude job.
 // Every run, new or resumed, gets:
@@ -22,6 +25,17 @@
 // turn_context shows active_permission_profile "relay-write", sandbox_policy { type: "workspace-write", writable_roots,
 // network_access }, and permission_profile.network "restricted" (network={enabled=false}) or "enabled"; `codex sandbox`
 // with a `write` entry under a `read` parent writes there and gets "Operation not permitted" next to it.
+// Live probes (codex-cli 0.170.0, `codex sandbox`, no model call), 2026-11-25:
+//   - loopback only: `--enable network_proxy` with network={enabled=true,domains={},allow_local_binding=true}: a
+//     listener on 127.0.0.1, ::1 or 0.0.0.0 accepts connections; DNS lookups, raw TCP (nc to a public address) and
+//     curl to a public host are refused. Without allow_local_binding a listen fails (EPERM); with enabled=false a listen
+//     fails whatever else is set; enabled=true alone opens the internet too. The session's rollout records this mode
+//     only as network "enabled", so the preflight checks that a direct outbound connection fails.
+//   - `rm -rf <dir>` inside a writable folder works in the sandbox. A Codex job that saw "rm -rf" rejected met Codex's
+//     own command safety rule ("rm -f style commands are not permitted"), which needs a human approval: with
+//     approval_policy "never" nobody can give it, and Relay cannot turn it off. The worker is told to delete otherwise.
+//   - node (OpenSSL) reads /System/Library/OpenSSL/openssl.cnf and /usr/bin/git (the Xcode shim) reads the Command Line
+//     Tools folder and writes an xcrun cache in TMPDIR: both now readable / provided (SYSTEM_READ, the job's TMPDIR).
 // Not available: Settings' deniedTools (Claude rules) have no Codex equivalent Relay can pass without writing into the
 // Codex home (execpolicy .rules files live there, and --ignore-rules is on), so Relay checks a Codex job's commands
 // against the Bash(...) deny rules afterwards and flags DENIED_COMMAND (deniedCommandHits).
@@ -41,6 +55,69 @@ const WRITE_PROFILE = 'relay-write';
 // A write-capable run: the caller's sandbox names the folders it may write (absolute, inside the job folder).
 const writeMode = (sandbox) => !!(sandbox && Array.isArray(sandbox.write) && sandbox.write.length);
 const profileName = (sandbox) => (writeMode(sandbox) ? WRITE_PROFILE : PROFILE);
+// A write job's network: 'on' (sandbox.network true), 'local' (loopback only) or 'off' (anything else).
+const netMode = (sandbox) => (!writeMode(sandbox) ? 'off' : sandbox.network === true ? 'on' : sandbox.network === 'local' ? 'local' : 'off');
+const NET_TOML = { off: 'network={enabled=false}', on: 'network={enabled=true}', local: 'network={enabled=true,domains={},allow_local_binding=true}' };
+const NET_TEXT = { off: 'off', on: 'on (asked for)', local: 'loopback only' };
+// System files common tools need, readable in every profile (none under home): OpenSSL's config (node, curl, python),
+// /etc (ssl certificates, hosts, the shell's profile), time zones, /usr/share, and the Command Line Tools / Xcode
+// folder the /usr/bin/git shim runs from.
+let systemReadCache = null;
+function systemReads() {
+  if (systemReadCache) return systemReadCache;
+  const out = ['/System/Library/OpenSSL', '/private/etc', '/private/var/db/timezone', '/usr/share', '/Library/Developer/CommandLineTools'];
+  try {
+    const dev = require('child_process').execFileSync('xcode-select', ['-p'], { encoding: 'utf8', timeout: 5000, stdio: ['ignore', 'pipe', 'ignore'] }).trim();
+    const m = /^(\/Applications\/[^/]+\.app)(\/|$)/.exec(dev);
+    if (m) out.push(m[1]);
+  } catch { /* no developer tools */ }
+  systemReadCache = out.filter((p) => { try { return fs.existsSync(p) && !inside(p, os.homedir()) && !inside(os.homedir(), p); } catch { return false; } });
+  return systemReadCache;
+}
+// A folder outside the job folder a write job may write: a git dir (a path segment ending in ".git" and a HEAD or
+// objects inside), or its own temporary folder (relay-codex-* in the system temp folder). Never home or above it,
+// never a folder holding credentials or Relay's data.
+function extraWritable(p, kind) {
+  if (!p || !path.isAbsolute(p)) return false;
+  const h = os.homedir();
+  if (inside(h, p)) return false;
+  for (const s of [store.home(), path.join(h, '.codex'), path.join(h, '.ssh'), path.join(h, '.claude'), path.join(h, '.config'), path.join(h, 'Library'), path.join(h, '.aws'), path.join(h, '.gnupg')]) if (inside(p, s) || inside(s, p)) return false;
+  if (kind === 'tmp') return /^relay-codex-/.test(path.basename(p)) && [os.tmpdir(), '/tmp', '/private/tmp'].some((t) => inside(p, t) || inside(p, real(t)));
+  return p.split(path.sep).some((seg) => /\.git$/.test(seg)) && ['HEAD', 'objects'].some((n) => fs.existsSync(path.join(p, n)));
+}
+// PATH for a write job's commands: the PATH Codex gets, without the folders under home the sandbox cannot read (a
+// program found there cannot run, and node's execvp stops at the first one with EPERM: live probe, `rm` from node
+// failed while ~/.bun/bin came first). The readable program folders (programPaths) stay.
+function sandboxPath(raw = process.env.PATH || '') {
+  const h = os.homedir();
+  const keep = new Set(programPaths());
+  return [...new Set(String(raw).split(path.delimiter).filter(Boolean))].filter((d) => (!inside(d, h) || keep.has(path.resolve(d))) && !MOUNTED.some((m) => inside(d, m)) && fs.existsSync(d)).join(path.delimiter);
+}
+// The program folders on PATH outside home, readable for a write job (its commands find their programs there): a
+// .../bin or .../sbin folder gives its install prefix (python and conda need their lib/ next to bin/), anything else
+// the folder itself; never a top-level folder such as /usr, /opt or /Applications as a whole (live probe: /opt/anaconda3,
+// a Python.framework version and an app's Resources folder on PATH were unreadable, so their programs could not run,
+// and node's execvp gave up with EPERM at the first unreadable folder).
+// System mounts the sandbox cannot traverse with a read entry (live probe: /System/Cryptexes/App/usr/bin stayed
+// unreadable; it holds only Safari's safaridriver): left off PATH.
+const MOUNTED = ['/System/Cryptexes', '/System/Volumes'];
+const BROAD = new Set(['/', '/usr', '/opt', '/var', '/private', '/private/var', '/Applications', '/Library', '/System', '/Users', '/Volumes', '/etc', '/tmp', '/private/tmp']);
+function pathReads(raw = process.env.PATH || '') {
+  const h = os.homedir();
+  const out = new Set();
+  for (const d of String(raw).split(path.delimiter).filter((x) => x && path.isAbsolute(x))) {
+    const dir = path.resolve(d);
+    if (inside(dir, h) || inside(h, dir)) continue;
+    const root = /[\\/]s?bin$/.test(dir) ? path.dirname(dir) : dir;
+    if (BROAD.has(root) || inside(store.home(), root) || inside(root, store.home()) || !fs.existsSync(root)) continue;
+    if (MOUNTED.some((m) => inside(dir, m))) continue;
+    out.add(root);
+  }
+  return [...out];
+}
+// A write job's writable folders besides its own: its git dirs (inside or outside cwd) and its TMPDIR, as checked.
+const extraRoots = (sandbox) => (!writeMode(sandbox) ? [] : [...(sandbox.gitDirs || []).filter((p) => extraWritable(p, 'git')), ...(sandbox.tmp && extraWritable(sandbox.tmp, 'tmp') ? [sandbox.tmp] : [])]);
+const writeRoots = (sandbox) => (!writeMode(sandbox) ? [] : [...sandbox.write, ...extraRoots(sandbox)]);
 // A Codex session lives in one CODEX_HOME's sessions/ folder: it cannot be resumed under another account.
 const resumeAcrossAccounts = false;
 const FEATURES_OFF = ['plugins', 'apps', 'browser_use', 'computer_use'];
@@ -129,13 +206,18 @@ function profileEntries(cwd, hidePaths = [], sandbox = null) {
   const h = os.homedir();
   const e = { ':minimal': 'read', ':workspace_roots': 'read' };
   for (const p of ['/opt/homebrew', '/usr/local']) if (fs.existsSync(p)) e[p] = 'read'; // git, rg, node, python
+  for (const p of systemReads()) e[p] = 'read';
   e[h] = 'deny';
   e[path.resolve(store.home())] = 'deny'; // Relay's own folder, also when RELAY_HOME is outside home
   for (const p of programPaths()) e[p] = 'read';
   if (cwd) e[path.resolve(cwd)] = 'read'; // the job folder, also on resume (no -C there)
   if (cwd && writeMode(sandbox)) {
+    for (const p of pathReads()) if (!(p in e)) e[p] = 'read';
     for (const p of sandbox.write) if (inside(p, cwd)) e[path.resolve(p)] = 'write';
-    for (const p of sandbox.readOnly || []) if (inside(p, cwd) && !(path.resolve(p) in e && e[path.resolve(p)] !== 'write')) e[path.resolve(p)] = 'read';
+    const extra = extraRoots(sandbox);
+    for (const p of extra) e[path.resolve(p)] = 'write';
+    // protected paths, and the git dirs' hooks/ and config, back to read under a writable folder
+    for (const p of sandbox.readOnly || []) if ((inside(p, cwd) || extra.some((x) => inside(p, x))) && !(path.resolve(p) in e && e[path.resolve(p)] !== 'write')) e[path.resolve(p)] = 'read';
   }
   for (const p of hidePaths || []) e[path.resolve(p)] = 'deny';
   return e;
@@ -145,8 +227,8 @@ const tomlStr = (s) => JSON.stringify(String(s)); // a JSON string is a valid TO
 function profileArgs(cwd, hidePaths = [], sandbox = null) {
   const fsTable = Object.entries(profileEntries(cwd, hidePaths, sandbox)).map(([p, a]) => `${tomlStr(p)}=${tomlStr(a)}`).join(',');
   const name = profileName(sandbox);
-  // a write job states the network either way (off unless asked for); the read-only profile is left as it always was
-  const net = writeMode(sandbox) ? `,network={enabled=${sandbox.network ? 'true' : 'false'}}` : '';
+  // a write job states the network either way (loopback only, off or on); the read-only profile has no network key
+  const net = writeMode(sandbox) ? `,${NET_TOML[netMode(sandbox)]}` : '';
   return ['-c', `permissions={${name}={filesystem={${fsTable}}${net}}}`, '-c', `default_permissions=${tomlStr(name)}`];
 }
 
@@ -155,10 +237,11 @@ function isolationArgs(cwd, hidePaths = [], sandbox = null) {
   return [
     '--ignore-user-config', '--ignore-rules', '--skip-git-repo-check',
     ...FEATURES_OFF.flatMap((f) => ['--disable', f]),
+    ...(netMode(sandbox) === 'local' ? ['--enable', 'network_proxy'] : []), // loopback only: Codex's proxy, no domain allowed
     '-c', 'approval_policy="never"',
     '-c', 'mcp_servers={}',
     '-c', `sandbox_mode=${tomlStr(writeMode(sandbox) ? 'workspace-write' : 'read-only')}`,
-    '-c', 'shell_environment_policy.set={GIT_CONFIG_GLOBAL="/dev/null"}',
+    '-c', `shell_environment_policy.set={GIT_CONFIG_GLOBAL="/dev/null"${writeMode(sandbox) && sandbox.tmp && extraWritable(sandbox.tmp, 'tmp') ? `,TMPDIR=${tomlStr(sandbox.tmp)}` : ''}${writeMode(sandbox) ? `,PATH=${tomlStr(sandboxPath())}` : ''}}`,
     ...profileArgs(cwd, hidePaths, sandbox),
   ];
 }
@@ -414,12 +497,15 @@ const PROBE = [
   'ls "$6" >/dev/null 2>&1 && exit 15', // Relay's Claude sign-in folders
   'ls "$7" >/dev/null 2>&1 || exit 20', // the job folder: must be listable
   '[ -z "$8" ] || cat "$8" >/dev/null 2>&1 || exit 21', // and a file in it readable
+  // a write job without the network (off, or loopback only): a direct connection out must fail
+  '[ "$9" = "nonet" ] && command -v nc >/dev/null 2>&1 && nc -z -w 3 1.1.1.1 443 >/dev/null 2>&1 && exit 30',
   'echo RELAY-PREFLIGHT-OK',
 ].join('\n');
 const PROBE_FAIL = {
   10: 'Relay\'s canary file under ~/.relay was readable', 11: '~/.ssh was listable', 12: '~/Library/Keychains was listable',
   13: '~/.claude was listable', 14: 'the account\'s CODEX_HOME was listable', 15: 'Relay\'s accounts folder was listable',
   20: 'the job folder was not listable', 21: 'a file in the job folder was not readable',
+  30: 'a direct connection to the internet worked although the job\'s network is off or loopback only (pass network: true to allow it, or check the Codex CLI version)',
 };
 
 async function preflight(acct, { cwd, sandbox = null } = {}) {
@@ -434,7 +520,8 @@ async function preflight(acct, { cwd, sandbox = null } = {}) {
   const probeArgs = [canary, path.join(h, '.ssh'), path.join(h, 'Library', 'Keychains'), path.join(h, '.claude'), acct.configDir, path.join(store.home(), 'accounts'), cwd, sampleFile(cwd)];
   // the exact profile the run gets (a write job: its writable folders and network setting too)
   const sb = writeMode(sandbox) ? sandbox : null;
-  const args = ['sandbox', ...profileArgs(cwd, [], sb), '-P', profileName(sb), '-C', cwd, '--', '/bin/sh', '-c', PROBE, 'relay-preflight', ...probeArgs];
+  const nm = netMode(sb);
+  const args = ['sandbox', ...(nm === 'local' ? ['--enable', 'network_proxy'] : []), ...profileArgs(cwd, [], sb), '-P', profileName(sb), '-C', cwd, '--', '/bin/sh', '-c', PROBE, 'relay-preflight', ...probeArgs, sb && nm !== 'on' ? 'nonet' : ''];
   const r = await runCmd(args, acct, { cwd, timeoutMs: Number(process.env.RELAY_PREFLIGHT_TIMEOUT_MS || 30000) });
   if (r.error) return bad(r.error);
   if (r.timedOut) return bad('the check timed out');
@@ -468,7 +555,8 @@ function verifyRun(acct, sid, { sinceTurns = 0, sandbox = null } = {}) {
   const write = writeMode(sandbox);
   // a write job's session may also hold read-only turns (a lock-free wake check, a handoff note): strictly less access
   const want = write ? [WRITE_PROFILE, PROFILE] : [PROFILE];
-  const roots = write ? sandbox.write.map(real) : [];
+  const roots = write ? writeRoots(sandbox).map(real) : [];
+  const nm = netMode(sandbox);
   const inRoots = (p) => !!p && roots.some((r) => inside(real(p), r));
   if (!sid) return { status: 'unverifiable', text: 'no session id' };
   const file = findRollout(acct.configDir, sid);
@@ -500,11 +588,12 @@ function verifyRun(acct, sid, { sinceTurns = 0, sandbox = null } = {}) {
     }
     // the network: a write job that did not ask for it must not have it (the read-only profile never sets it)
     const net = t.sandbox_policy?.network_access === true || t.permission_profile?.network === 'enabled';
-    if (net && !(write && sandbox.network)) problems.push(`turn ${i + 1}: network enabled`);
+    // (loopback only shows as "enabled" there: the preflight checked that nothing gets out)
+    if (net && !(write && (nm === 'on' || nm === 'local'))) problems.push(`turn ${i + 1}: network enabled`);
   });
   if (problems.length) return { status: 'violation', text: problems.join('; '), turns: turns.length };
   const n = turns.length - sinceTurns;
-  if (write) return { status: 'ok', text: `profile "${WRITE_PROFILE}" with home denied, writable only inside ${roots.length} folder${roots.length === 1 ? '' : 's'} of the job, network ${sandbox.network ? 'on (asked for)' : 'off'}, on ${n} turn(s)`, turns: turns.length };
+  if (write) return { status: 'ok', text: `profile "${WRITE_PROFILE}" with home denied, writable only inside ${roots.length} folder${roots.length === 1 ? '' : 's'} Relay gave, network ${NET_TEXT[nm]}${nm === 'local' ? ' (outbound checked before the run)' : ''}, on ${n} turn(s)`, turns: turns.length };
   return { status: 'ok', text: `profile "${PROFILE}" with home denied and nothing writable, on ${n} turn(s)`, turns: turns.length };
 }
 
@@ -566,7 +655,7 @@ async function register({ name, codexHome, model }) {
 }
 
 module.exports = {
-  id, PROFILE, WRITE_PROFILE, resumeAcrossAccounts, buildArgs, deniedCommandHits, commandParts, env, spawn, killTree, prepare, parseEvent, sessionIdFrom, limitFromEvent,
+  id, PROFILE, WRITE_PROFILE, NET_TEXT, netMode, systemReads, extraWritable, sandboxPath, pathReads, resumeAcrossAccounts, buildArgs, deniedCommandHits, commandParts, env, spawn, killTree, prepare, parseEvent, sessionIdFrom, limitFromEvent,
   resultFrom, outcome, detectLimit, detectAuth, readUsage, loginStatus, preflight, verifyRun, register,
   // for tests and the docs
   codexCmd, profileEntries, profileArgs, isolationArgs, programPaths, unsafeCwd, parseCodexReset, rowsFromRateLimits, isClaudeModel, canaryFile, findRollout,

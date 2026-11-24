@@ -131,12 +131,46 @@ function pickCommandResults(all) {
   for (let i = all.length - 1; i >= 0 && keep.size < 30; i--) keep.add(i);
   return [...keep].sort((a, b) => a - b).map((i) => ({ ...all[i], index: i + 1 })).map((c) => ({ ...c, tail: clip(c.tail, 3000) }));
 }
-// A write-capable Codex job's sandbox (backends/codex.js): { write, readOnly, network }, absolute paths.
+// The repository's git dirs for cwd (absolute, real paths): the worktree's own (`git rev-parse --absolute-git-dir`)
+// and the common one (--git-common-dir; a linked worktree's lie in the main repository's .git, outside cwd). [] when
+// cwd is not in a git repository.
+function gitDirsOf(cwd) {
+  try {
+    const out = require('child_process').execFileSync('git', ['-C', cwd, 'rev-parse', '--absolute-git-dir', '--git-common-dir'], { encoding: 'utf8', timeout: 15000, stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true });
+    const [own, common] = out.split('\n').map((x) => x.trim()).filter(Boolean);
+    const abs = [own, common].filter(Boolean).map((p) => path.resolve(cwd, p)).map((p) => { try { return fs.realpathSync(p); } catch { return p; } });
+    return [...new Set(abs)];
+  } catch { return []; }
+}
+// The network a Codex job asked for: null (not given: a write job is loopback only), true (on), 'local' (loopback
+// only), 'off'; undefined when the value means nothing.
+function cleanNetwork(v) {
+  if (v == null || v === '') return null;
+  if (v === true) return true;
+  if (v === false) return 'off';
+  const t = String(v).trim().toLowerCase();
+  if (t === 'true' || t === 'on') return true;
+  if (t === 'false' || t === 'off') return 'off';
+  if (t === 'local' || t === 'loopback') return 'local';
+  return undefined;
+}
+// A Codex job's own temporary folder (its TMPDIR): the same path for the same job, thread or call (a resumed session's
+// earlier turns name it), emptied after each run.
+function codexTmpFor({ cwd, jobId, thread, runId }) {
+  const key = jobId ? `job-${jobId}` : thread ? `thread-${require('crypto').createHash('sha256').update(`${path.resolve(cwd)}\0${thread}`).digest('hex').slice(0, 16)}` : `run-${runId}`;
+  let base = os.tmpdir();
+  try { base = fs.realpathSync(base); } catch { /* as it is */ }
+  return path.join(base, `relay-codex-${String(key).replace(/[^A-Za-z0-9._-]+/g, '-').slice(0, 80)}`);
+}
+// A write-capable Codex job's sandbox (backends/codex.js): { write, gitDirs, tmp, readOnly, network }, absolute paths.
+// gitDirs: the repository's git dirs (commits work, also in a linked worktree whose git data lies outside cwd), with
+// their hooks/ and config read-only (a hook or a config change would run code in later git commands outside the job);
+// not for an isolated job (its git data is hidden). tmp: its own TMPDIR.
 // write_paths: the folder each one names (its literal part: the folder itself when it exists, else the nearest folder
 // above it that does, so the worker can create it); a glob from the top (e.g. "*.md") or a plain scope: the whole job
 // folder. readOnly: the project's protected paths (literal part) inside the job folder, which the sandbox then refuses
 // to write. Relay's checks afterwards still judge every change.
-function codexSandboxFor({ cwd, writeOnly = [], config, network = false }) {
+function codexSandboxFor({ cwd, writeOnly = [], config, network = 'local', isolated = false, tmp = '' }) {
   const root = path.resolve(cwd);
   const nearestDir = (abs) => {
     let p = abs;
@@ -159,7 +193,9 @@ function codexSandboxFor({ cwd, writeOnly = [], config, network = false }) {
     const abs = path.resolve(config.root || root, lit);
     if (within(abs, root) && abs !== root) readOnly.push(abs);
   }
-  return { write, readOnly: [...new Set(readOnly)], network: !!network };
+  const gitDirs = isolated ? [] : gitDirsOf(root);
+  for (const g of gitDirs) readOnly.push(path.join(g, 'hooks'), path.join(g, 'config'));
+  return { write, gitDirs, ...(tmp ? { tmp } : {}), readOnly: [...new Set(readOnly)], network };
 }
 // cwd's path inside its git repository ("" at the top, "sub/dir/" below it); null = not a git project.
 function gitPrefix(cwd) {
@@ -177,7 +213,19 @@ function gitPathAbs(cwd, prefix, rel) {
 // isolated: an independent review or audit; the worker gets no project ledger (no other workers' results).
 // hidePaths / writePaths / protectedPaths / outputFile: the job's path rules, told to the worker (Relay enforces them).
 // What a Codex worker is told about its sandbox (a write job) and how to end its report (every Codex job).
-const codexSandboxNote = ({ write, network }) => `Your shell commands run in Codex's sandbox: you can write only inside ${write.map((w) => (w === '.' ? 'the current folder' : w)).join(', ')} (writes elsewhere are refused), your home folder is unreadable, and the network is ${network ? 'ON (this job asked for it: downloads and package installs work; ssh only with keys you can read, and ~/.ssh is in your unreadable home)' : 'OFF (no ssh, no package downloads; say so in your report if the task needs them)'}. If the folder already holds changes from an earlier attempt of this same job (Relay starts a Codex job again from its beginning after an account switch), continue from them instead of redoing them.`;
+const NETWORK_NOTE = {
+  local: 'LOOPBACK ONLY: tests and servers may listen on and connect to 127.0.0.1 / localhost, but nothing outside this computer is reachable (no downloads, no package installs, no ssh; DNS lookups fail). If the task needs the internet, say so in your report',
+  on: 'ON (this job asked for it): downloads and package installs work; ssh only with keys you can read, and ~/.ssh is in your unreadable home',
+  off: 'OFF, also for 127.0.0.1: tests that start a local server cannot listen. Run the tests that need no listener, and list the others in your report (by name, with the command) so the follow-up can run them',
+};
+const netModeOf = (sb) => require('./backends').getBackend('codex').netMode(sb);
+const codexSandboxNote = ({ write, network = 'local', git = false }) => [
+  `Your shell commands run in Codex's sandbox: you can write only inside ${write.map((w) => (w === '.' ? 'the current folder' : w)).join(', ')} (writes elsewhere are refused)${git ? ' and the repository\'s git data (git add / commit work; its hooks and config are read-only)' : ''}, plus your own temporary folder ($TMPDIR, emptied after the run). Your home folder is unreadable.`,
+  `The network is ${NETWORK_NOTE[network] || NETWORK_NOTE.local}.`,
+  'Codex itself refuses `rm -f` and `rm -rf` (its own safety rule, not the sandbox: nobody can approve it in this job). To delete, use `rm` or `rm -r` without -f, `find <dir> -delete`, or a one-line script (e.g. node -e "require(\'fs\').rmSync(\'dir\', { recursive: true })").',
+  'Listing processes (`ps`) and starting a nested sandbox (`sandbox-exec`) are not permitted here either: tests that need them fail in this sandbox; name them in your report instead of trying workarounds.',
+  'If the folder already holds changes from an earlier attempt of this same job (Relay starts a Codex job again from its beginning after an account switch), continue from them instead of redoing them.',
+].join(' ');
 const CODEX_REPORT = 'End your final reply with a short, factual summary under these headings: "What changed" (each file, one line on what and why), "Commands run" (every test, script or build that matters, each with its exit code), and "Outputs" (where results, logs and run ids are). A Claude worker may analyse your results next from this summary and the files themselves, so do not paste long outputs: give paths.';
 const ISOLATED_NOTE = 'This is an ISOLATED job (an independent review or audit): Relay gives you no project ledger and no results or conclusions of other workers, and you must not look for them (not in Relay\'s files either). Form your own judgment from the material itself.';
 // handoff: { note, n } when this is the first prompt of a new session that continues a thread whose context was full.
@@ -395,7 +443,7 @@ function checkFlags(checks, capSec) {
 
 async function runWorker({
   task, context = '', cwd, thread = '', readOnly = false, model = '', effort = '', title = '', account = '', scope = null, preset = '', agent = '',
-  isolated = false, hidePaths = null, writePaths = null, outputFile = '', overwrite = false, priority = '', network = false, then = null,
+  isolated = false, hidePaths = null, writePaths = null, outputFile = '', overwrite = false, priority = '', network = null, then = null,
   onProgress = () => {}, signal = null, validateOnly = false, wake = null, jobId = '', background = false, limitReport = false,
 }) {
   if (!task || !String(task).trim()) return { ok: false, code: 'bad_request', text: 'relay_run needs a task.' };
@@ -427,8 +475,10 @@ async function runWorker({
   if (codex && !readOnly && !given(scope) && !given(writePaths)) {
     return { ok: false, code: 'bad_request', text: 'A Codex job that changes files must say what it changes: pass scope (the folders it changes, relative to cwd) or write_paths; or read_only: true for a review or audit. Nothing was started.' };
   }
-  if (network && !codex) return { ok: false, code: 'bad_request', text: 'network only applies to agent "codex" (a Claude worker\'s network follows Claude Code\'s own settings). Nothing was started.' };
-  if (network && readOnly) return { ok: false, code: 'bad_request', text: 'network is for write-capable Codex jobs (with scope or write_paths); a read-only Codex job keeps its sandbox as it is. Nothing was started.' };
+  const net = cleanNetwork(network);
+  if (net === undefined) return { ok: false, code: 'bad_request', text: `network must be "local" (loopback only, the default for a Codex job that writes), true / "on", or false / "off" (got: ${clip(String(network), 40)}). Nothing was started.` };
+  if ((net === true || net === 'local') && !codex) return { ok: false, code: 'bad_request', text: 'network only applies to agent "codex" (a Claude worker\'s network follows Claude Code\'s own settings). Nothing was started.' };
+  if ((net === true || net === 'local') && readOnly) return { ok: false, code: 'bad_request', text: 'network is for write-capable Codex jobs (with scope or write_paths); a read-only Codex job keeps its sandbox as it is. Nothing was started.' };
   // A follow-up job (then) is checked now, exactly as if it were started on its own (core/followup.js).
   if (then != null && !wake) {
     const ft = await require('./followup').checkThen(then, { cwd, parentTitle: title || deriveTitle(task) });
@@ -671,9 +721,13 @@ async function runWorker({
 
     // A write-capable Codex job's sandbox: writable folders (write_paths' folders, else the whole job folder: a scope
     // is a lock, not a rule, as for Claude jobs), protected paths back to read under them, the network as asked.
-    if (codex && !readOnly) codexSandbox = codexSandboxFor({ cwd, writeOnly, config, network: !!network });
+    if (codex && !readOnly) {
+      const tmp = codexTmpFor({ cwd, jobId: jobId || (wake && wake.jobId) || '', thread, runId });
+      try { fs.mkdirSync(tmp, { recursive: true, mode: 0o700 }); } catch { /* the run still works, without its own TMPDIR */ }
+      codexSandbox = codexSandboxFor({ cwd, writeOnly, config, network: net === true ? true : net === 'off' ? 'off' : 'local', isolated: isolatedJob, tmp: fs.existsSync(tmp) ? tmp : '' });
+    }
     const promptBase = {
-      codexInfo: codex ? { write: codexSandbox ? codexSandbox.write.map((w) => path.relative(cwd, w).split(path.sep).join('/') || '.') : [], network: !!network } : null,
+      codexInfo: codex ? { write: codexSandbox ? codexSandbox.write.map((w) => path.relative(cwd, w).split(path.sep).join('/') || '.') : [], network: codexSandbox ? netModeOf(codexSandbox) : 'off', git: !!(codexSandbox && codexSandbox.gitDirs.length) } : null,
       context: String(context || ''), scopes: run.scopes,
       isolated: isolatedJob, readOnly: !!readOnly, claudeDefault: !!readOnly && !codex, hidePaths: hide, writePaths: writeOnly, outputFile: out ? out.rel : '',
       protectedPaths: readOnly ? null : config.protected.map((p) => `${p.pattern}${p.appendOnly ? ' (new files may be added)' : ''}`),
@@ -943,6 +997,8 @@ async function runWorker({
   const sharedList = shared.length ? `${shared.slice(0, 5).map((t) => `"${clip(t, 40)}"`).join(', ')}${shared.length > 5 ? ` (+${shared.length - 5} more)` : ''}` : '';
 
   const acct = engine.account && store.get(engine.account);
+  // a Codex job's own TMPDIR is scratch: emptied once the worker has exited
+  if (codexSandbox && codexSandbox.tmp) { try { fs.rmSync(codexSandbox.tmp, { recursive: true, force: true }); } catch { /* the system cleans its temp folder */ } }
   // The provider's token usage of this call, for relay_status's 24-hour totals (the job record keeps it in meta).
   if (tokens) require('./tokens').record({ provider, account: engine.account || '', jobId: jobId || (wake && wake.jobId) || '', tokens });
   // Codex: the session must show the profile Relay gave was applied (read-only, or the write job's sandbox); a
@@ -971,7 +1027,7 @@ async function runWorker({
   const runMeta = {
     ...(tokens ? { tokens } : {}),
     ...(cmdResults.length ? { commandResults: pickCommandResults(cmdResults) } : {}),
-    ...(codexSandbox ? { codexSandbox: { write: codexSandbox.write.map((w) => path.relative(cwd, w).split(path.sep).join('/') || '.'), network: !!codexSandbox.network } } : {}),
+    ...(codexSandbox ? { codexSandbox: { write: codexSandbox.write.map((w) => path.relative(cwd, w).split(path.sep).join('/') || '.'), gitDirs: codexSandbox.gitDirs, network: netModeOf(codexSandbox) } } : {}),
     ...deniedMeta,
   };
   const picked = pickReport(runItems);
@@ -1295,7 +1351,7 @@ async function runWorker({
   const presetLabel = usedPresets.length === 1 ? ` · preset "${usedPresets[0].id}"` : usedPresets.length ? ` · presets ${usedPresets.map((p) => `"${p.id}"`).join(', ')}` : '';
 
   const codexLines = !codex ? [] : codexSandbox ? [
-    `Codex sandbox: writable ${runMeta.codexSandbox.write.join(', ')}, network ${codexSandbox.network ? 'on (asked for)' : 'off'}. Session check: ${sandboxCheck ? (sandboxCheck.status === 'ok' ? `verified (${sandboxCheck.text})` : `UNVERIFIED (${sandboxCheck.text})`) : 'not checked'}. Preflight canary check: ${preflight ? (preflight.ok ? 'passed' : 'failed') : 'not run'}.`,
+    `Codex sandbox: writable ${runMeta.codexSandbox.write.join(', ')}${codexSandbox.gitDirs.length ? ` and the repository's git data (${codexSandbox.gitDirs.length} folder${codexSandbox.gitDirs.length === 1 ? '' : 's'})` : ''}, network ${require('./backends').getBackend('codex').NET_TEXT[netModeOf(codexSandbox)]}. Session check: ${sandboxCheck ? (sandboxCheck.status === 'ok' ? `verified (${sandboxCheck.text})` : `UNVERIFIED (${sandboxCheck.text})`) : 'not checked'}. Preflight canary check: ${preflight ? (preflight.ok ? 'passed' : 'failed') : 'not run'}.`,
     ...(tokens ? [`Tokens: ${require('./tokens').fmt(tokens)}.`] : []),
   ] : [
     `Read-only guard: ${guard ? (guardUnverified ? `UNVERIFIABLE folder comparison (${guard.unverifiable}); passed on the session check alone (verified read-only on every turn, no file changes of its own)` : guardConcurrent ? `passed: the folder changed only by other jobs running here at the same time (${guardOthers.length}; this session verified read-only)` : guard.complete ? 'job folder unchanged' : 'no change found, but the folder was too large to fingerprint completely') : 'not run'}. ` +
@@ -1469,4 +1525,4 @@ function statusText(cwd) {
   return lines.join('\n');
 }
 
-module.exports = { runWorker, pickReport, statusText, buildPrompt, deriveTitle, cleanScopes, HANDOFF_PROMPT, fallbackNote, saveHandoffNote, handoffDir, codexSandboxFor, CODEX_REPORT };
+module.exports = { runWorker, pickReport, statusText, buildPrompt, deriveTitle, cleanScopes, HANDOFF_PROMPT, fallbackNote, saveHandoffNote, handoffDir, codexSandboxFor, gitDirsOf, cleanNetwork, codexTmpFor, CODEX_REPORT };
