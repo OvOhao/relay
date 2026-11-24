@@ -28,8 +28,11 @@ async function callTool(name, args, { onProgress = () => {}, signal = null } = {
     const req = jobs.workerRequest(args);
     const out = await runWorker({ ...req, signal, onProgress });
     // The worker parked (RELAY_PARK): relay_run answers now, and the job continues as a background job.
+    // (A follow-up, then, starts when that background job ends.)
     if (out.ok && out.park) return { text: jobs.adoptParked(req, out).text, isError: false };
-    return { text: out.text, isError: jobs.isErrorResult(out) };
+    // then: the follow-up job starts now in the background, with this job's results (not after a refusal or a cancel)
+    const fu = req.then != null && out.code !== 'bad_request' && !(signal && signal.aborted) ? jobs.followUpAfterRun(req, out) : '';
+    return { text: fu ? `${out.text}\n\n${fu}` : out.text, isError: jobs.isErrorResult(out) };
   }
   // Background jobs: start returns at once; poll, wait and cancel work on the job records (see core/jobs.js).
   if (name === 'relay_start') { const r = await jobs.start(args); return { text: r.text, isError: !!r.isError }; }

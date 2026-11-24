@@ -127,6 +127,8 @@ process.stdin.on('end', async () => {
   const usage = ctxTokens ? { input_tokens: 10, cache_creation_input_tokens: 0, cache_read_input_tokens: ctxTokens - 10, output_tokens: 50 } : undefined;
   const out = (o) => {
     if (o.type === 'assistant' && usage) o = { ...o, message: { ...o.message, usage } };
+    // the run's token usage, as Claude Code's result event carries it (FAKE_NO_USAGE: none)
+    if (o.type === 'result' && !o.usage && !process.env.FAKE_NO_USAGE) o = { ...o, usage: { input_tokens: 100, cache_creation_input_tokens: 0, cache_read_input_tokens: 400, output_tokens: 20 }, total_cost_usd: 0.01 };
     if (o.type === 'result' && ctxTokens) o = { ...o, modelUsage: { ...(process.env.FAKE_SIDE_WINDOW ? { 'side-model': { inputTokens: 3, contextWindow: Number(process.env.FAKE_SIDE_WINDOW) } } : {}), 'fake-model': { inputTokens: 10, contextWindow: Number(process.env.FAKE_CONTEXT_WINDOW || 200000) } } }; // FAKE_SIDE_WINDOW: a second model in the run
     console.log(JSON.stringify({ session_id: sid, ...o }));
   };

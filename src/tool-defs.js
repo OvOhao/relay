@@ -15,7 +15,8 @@ const TOOLS = [
       'A project can add rules in .relay/project.json (rules_file appended to every worker\'s instructions, protected_paths no job may change, post_checks Relay runs after each job that may change files (a read-only job runs none, or with output_file only on that file): a failure flags the job CHECKS_FAILED, checks cut by the time cap or skipped past 50 files CHECKS_INCOMPLETE; failed and cancelled jobs are checked too; the worker\'s account is free for the next job while they run; require_scope: true refuses a job that may change files without scope, write_paths or output_file, and a scope of "." / cwd / the git root; isolated_hide_paths are hidden from every isolated job; local_compute: {"max_cores": 1.0, "window_sec": 180, "action": "flag"} sets the limit for LOCAL_HEAVY_COMPUTE and tells its Claude workers to run experiments on servers). Relay flags LOCAL_HEAVY_COMPUTE on any job whose processes on this computer use more than 1 core over 3 min (or 3+ busy python/R/julia processes), and LOCAL_ORPHANS for processes a job left running after it ended (pids and commands in relay_poll); it never stops them. relay_poll, relay_wait and relay_status start with a "Needs action:" line listing every flag to act on; once you have looked into a flag and resolved it (e.g. proven a false positive), record that with relay_ack so it leaves the line. ' +
       'Long-running work (e.g. an experiment on a server): the worker may launch it, verify it runs and PARK the job (RELAY_PARK) instead of watching it; relay_run then returns at once with its report, the wake time and a job id, the worker account is freed, and the job wakes by itself to check and finish (collect it with relay_poll / relay_wait). A worker that watches runs adds a read-only status command (watch:, or the project\'s watch_probe in .relay/project.json): Relay runs it every few minutes without the model and wakes the job as soon as a run starts or ends. ' +
       'Long threads: when a thread\'s session nears its context limit (70% by default) or fails with "Prompt is too long", Relay asks it for a handoff note and continues the thread in a new session that gets the note (shown as "handed off (n)"). ' +
-      'Worker health: when the task names a command a worker refused at its last health check (relay_health), or the worker has not trusted the project, Relay picks a healthy worker; with none, the job runs with a HEALTH WARNING.',
+      'Worker health: when the task names a command a worker refused at its last health check (relay_health), or the worker has not trusted the project, Relay picks a healthy worker; with none, the job runs with a HEALTH WARNING. ' +
+      'Saving Claude usage: give code writing, refactoring, tests and running scripts to agent "codex" (with scope or write_paths), and add then: {"agent": "claude", "task": "..."} so a Claude worker only analyses the results. relay_poll shows each job\'s token usage as its provider reported it, relay_status the last 24 h by provider.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -33,7 +34,27 @@ const TOOLS = [
         title: { type: 'string', description: 'A 3-8 word label saying what this job is, shown in Relay\'s panel, e.g. "Build promo website". Max 60 characters.' },
         agent: {
           type: 'string', enum: ['claude', 'codex'],
-          description: 'Optional: which agent runs the job. "claude" (default) or "codex" (an OpenAI Codex CLI account, a different model family for an independent second opinion). Codex jobs must be read-only (read_only: true): reviews, audits, investigation. They run sandboxed with the home folder unreadable, and fail if the folder changed. A thread stays on the agent it started on.',
+          description: 'Optional: which agent runs the job. "claude" (default) or "codex" (an OpenAI Codex CLI account; its usage is not Claude usage). ' +
+            'Route by kind of work: Codex for writing and refactoring code, writing tests, running local unit tests and scripts, and launching server jobs through the project\'s own commands; Claude for planning, deciding, analysing results, research writing and reviews. ' +
+            'A Codex job is either read-only (read_only: true: reviews, audits; the folder must stay unchanged) or write-capable: give scope and/or write_paths, and it runs in Codex\'s sandbox with only those folders writable (scope: the whole cwd; write_paths: their folders), protected paths read-only, the home folder unreadable and the network off (network: true to allow it). What it changed is then checked like a Claude job\'s (write_paths, protected paths, post checks). Pair it with `then` to have a Claude job analyse its results. A thread stays on the agent it started on.',
+        },
+        network: {
+          type: 'boolean',
+          description: 'Optional, write-capable Codex jobs only (agent "codex" with scope or write_paths): allow network access in its sandbox, e.g. for ssh to a server or package installs. Off by default. Risk: with the network on, code the job runs can send files it can read (the job folder) anywhere and download and run anything; the home folder stays unreadable, so keys under ~/.ssh are not available to it (ssh needs keys or an agent it can reach).',
+        },
+        then: {
+          type: 'object',
+          description: 'Optional follow-up job, started by Relay when this job ends (done or failed; not when cancelled or refused): typically {"agent": "claude", "task": "Analyse the test results and decide ..."} after a Codex job that wrote code. ' +
+            'The follow-up gets a compact input instead of the first job\'s transcript: its final report, git diff --stat and the changed files (paths only: it reads what it needs), the commands it ran with exit codes and their last ~50 lines, the run ids and outputs it reported, and Relay\'s flags and post-check results. ' +
+            'Fields: task (required), agent ("claude" default or "codex"), thread, model, effort, title, priority, account, context, read_only (default true unless scope or write_paths is given), scope, write_paths, on ("always" default, or "success": skip it when the first job failed). One level only. ' +
+            'The follow-up\'s job id appears in the first job\'s output, relay_poll and relay_status; relay_wait on the first job\'s id returns when the follow-up finishes (with the follow-up\'s full report and the first job in short). relay_run with then returns the first job\'s result and starts the follow-up in the background (collect it with relay_wait).',
+          properties: {
+            task: { type: 'string' }, agent: { type: 'string', enum: ['claude', 'codex'] }, thread: { type: 'string' }, model: { type: 'string' },
+            effort: { type: 'string', enum: ['low', 'medium', 'high', 'xhigh', 'max'] }, title: { type: 'string' }, priority: { type: 'string', enum: ['high', 'normal', 'low'] },
+            account: { type: 'string' }, context: { type: 'string' }, read_only: { type: 'boolean' }, scope: { type: 'array', items: { type: 'string' } }, write_paths: { type: 'array', items: { type: 'string' } },
+            on: { type: 'string', enum: ['always', 'success'] },
+          },
+          required: ['task'],
         },
         preset: {
           type: 'string',
@@ -62,7 +83,7 @@ const TOOLS = [
         },
         write_paths: {
           type: 'array', items: { type: 'string' },
-          description: 'Optional: write-limited job. The worker may create or change files ONLY under these paths (relative to cwd, globs allowed); edits elsewhere are refused, and any change outside them (also by a shell command) makes the job FAILED with the list of files (nothing is reverted). Not with read_only; not for Codex (use output_file).',
+          description: 'Optional: write-limited job. The worker may create or change files ONLY under these paths (relative to cwd, globs allowed); edits elsewhere are refused (Codex: its sandbox can only write their folders), and any change outside them (also by a shell command) makes the job FAILED with the list of files (nothing is reverted). Not with read_only.',
         },
       },
       required: ['task', 'cwd'],
@@ -99,7 +120,7 @@ TOOLS.push(
   {
     name: 'relay_start',
     description:
-      'Start a Relay worker job in the background and return at once with its job id. Same parameters, checks and behaviour as relay_run (thread memory, ledger, scope locks, waiting for a free worker, agent "codex" read-only), ' +
+      'Start a Relay worker job in the background and return at once with its job id. Same parameters, checks and behaviour as relay_run (thread memory, ledger, scope locks, waiting for a free worker, agent "codex", then), ' +
       'but you are not blocked: start several jobs (one call each, in the same turn), keep talking to the user, then collect results with relay_wait (or check with relay_poll). ' +
       'Prefer it to relay_run for several jobs in parallel or any long job. The job keeps running if this window closes; its result stays available for 7 days. Invalid requests are refused at once with relay_run\'s message.',
     inputSchema: TOOLS[0].inputSchema,
@@ -109,7 +130,8 @@ TOOLS.push(
     description:
       'Wait for background jobs from relay_start. Returns as soon as ANY of them finishes (default) or when ALL have (mode "all"), or after timeout_sec; ' +
       'finished jobs come with their full report (exactly what relay_run would have returned), the others with their state. A timeout does not stop the jobs: call relay_wait again for the rest. ' +
-      'A job that PARKS (its worker launched long-running work and will check back at a set time, holding no worker meanwhile) also counts as an event: it is returned once with its report and wake time, unless include_parked is false.',
+      'A job that PARKS (its worker launched long-running work and will check back at a set time, holding no worker meanwhile) also counts as an event: it is returned once with its report and wake time, unless include_parked is false. ' +
+      'A job started with `then` counts as finished once its follow-up has: it comes back in short (its summary and the follow-up\'s id) with the follow-up\'s full report (relay_poll shows the first job\'s full report).',
     inputSchema: {
       type: 'object',
       properties: {
@@ -204,6 +226,11 @@ const WORKER_RULE = 'Which worker gets a job: each worker has its own cap of job
   '(running + parked) busier than the least loaded one it could use, otherwise its session is carried to that one; an explicit `account` is used up to 3 jobs whatever its cap, and the job waits when it is full. ' +
   'relay_status shows each worker\'s tier, daily spare, cap and place in line.';
 
+// Which agent for which work (also in docs/codex-pipeline.md).
+const ROUTING = 'Which agent for which work: Codex (agent "codex", its own usage) for writing and refactoring code, writing tests, running local unit tests and scripts, and launching server jobs through the project\'s own commands; give it scope or write_paths so it may change files (its sandbox then writes only there, network off unless network: true). ' +
+  'Claude for planning, deciding, analysing results, research writing and reviews. To keep Claude\'s tokens for understanding: relay_start a Codex job with then: {"agent": "claude", "task": "Analyse ..."}; the Claude job gets the Codex job\'s report, changed files, commands with exit codes and Relay\'s checks, not its transcript. ' +
+  'Example: relay_start {"agent": "codex", "cwd": "/abs/project", "scope": ["src/parser"], "task": "Add input validation to src/parser, write tests in src/parser/test, run npm test.", "then": {"agent": "claude", "task": "Review the change and the test results; say what is wrong or missing."}}.';
+
 const HELP_ORDER = ['relay_run', 'relay_start', 'relay_wait', 'relay_poll', 'relay_cancel', 'relay_ack', 'relay_wake', 'relay_health', 'relay_status', 'relay_ledger'];
 function typeOf(p) {
   if (!p) return 'any';
@@ -227,6 +254,8 @@ function helpText() {
       'whatever your tool list shows (checked live: a session opened before the update passed isolated and priority and both took effect).',
     '',
     WORKER_RULE,
+    '',
+    ROUTING,
   ];
   for (const name of HELP_ORDER) {
     const t = TOOLS.find((x) => x.name === name);

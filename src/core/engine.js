@@ -91,17 +91,18 @@ function sleep(ms, signal) {
 async function runOnce(acct, opts, onEvent, setChild) {
   const backend = backendFor(acct);
   if (backend.preflight) {
-    const pf = await backend.preflight(acct, { cwd: opts.cwd });
+    const pf = await backend.preflight(acct, { cwd: opts.cwd, sandbox: opts.sandbox || null });
     if (onEvent.preflight) onEvent.preflight(acct, pf);
     if (!pf.ok) return { kind: 'error', code: pf.code || 'preflight_failed', sid: opts.sessionId, text: pf.text };
   }
   return spawnRun(backend, acct, opts, onEvent, setChild);
 }
 
-function spawnRun(backend, acct, { prompt, cwd, sessionId, extraArgs, allowedTools = [], deniedTools = [], appendSystemPrompt = '', permissionMode, model, effort, hidePaths = [], isolated = false }, onEvent, setChild) {
+// sandbox: a write-capable Codex run's sandbox ({ write, readOnly, network }; see backends/codex.js); other backends ignore it.
+function spawnRun(backend, acct, { prompt, cwd, sessionId, extraArgs, allowedTools = [], deniedTools = [], appendSystemPrompt = '', permissionMode, model, effort, hidePaths = [], isolated = false, sandbox = null }, onEvent, setChild) {
   return new Promise((resolve, reject) => {
     backend.prepare(acct);
-    const args = backend.buildArgs({ sessionId, model, effort, permissionMode, allowedTools, deniedTools, appendSystemPrompt, extraArgs, cwd, hidePaths, isolated });
+    const args = backend.buildArgs({ sessionId, model, effort, permissionMode, allowedTools, deniedTools, appendSystemPrompt, extraArgs, cwd, hidePaths, isolated, sandbox });
     // an isolated job: the backend's own switches for it (Claude: auto memory off), if it has any
     const isoEnv = isolated && typeof backend.isolatedEnv === 'function' ? backend.isolatedEnv() : {};
 
@@ -123,7 +124,7 @@ function spawnRun(backend, acct, { prompt, cwd, sessionId, extraArgs, allowedToo
     let early = null; // a backend's early check found the run is not sandboxed as required: it was stopped
     // Backends that can check a running session's sandbox (Codex: the rollout's turn_context, written when the turn
     // starts) are checked as soon as the session is known, and the run is stopped at once if it is wrong.
-    const before = backend.verifyRun && sessionId ? (backend.verifyRun(acct, sessionId).turns || 0) : 0;
+    const before = backend.verifyRun && sessionId ? (backend.verifyRun(acct, sessionId, { sandbox }).turns || 0) : 0;
     let watching = false;
     const watch = (id) => {
       watching = true;
@@ -131,7 +132,7 @@ function spawnRun(backend, acct, { prompt, cwd, sessionId, extraArgs, allowedToo
       const tick = () => {
         if (closed) return;
         let v = null;
-        try { v = backend.verifyRun(acct, id, { sinceTurns: before }); } catch { v = null; }
+        try { v = backend.verifyRun(acct, id, { sinceTurns: before, sandbox }); } catch { v = null; }
         if (v && v.turns > before) {
           if (v.status === 'violation') { early = v; backend.killTree(child); }
           return;
@@ -465,7 +466,7 @@ class Engine extends EventEmitter {
   // The commands workers may run and any extra arguments come from Settings unless the caller passes its own.
   // hidePaths: absolute paths the run may not read, for backends that enforce that in their sandbox (Codex).
   // isolated: an isolated job (the backend turns off what would carry other sessions' knowledge in, e.g. auto memory).
-  async send({ prompt, cwd, permissionMode, extraArgs, allowedTools, deniedTools, appendSystemPrompt = '', hidePaths = [], isolated = false, hidden = false }) {
+  async send({ prompt, cwd, permissionMode, extraArgs, allowedTools, deniedTools, appendSystemPrompt = '', hidePaths = [], isolated = false, sandbox = null, hidden = false }) {
     if (this.running) throw new Error('A task is already running');
     if (cwd && !fs.existsSync(cwd)) throw new Error(`Folder not found: ${cwd}`);
     if (permissionMode && !PERMISSION_MODES.includes(permissionMode)) throw new Error(`Unknown permission mode: ${permissionMode}`);
@@ -488,6 +489,7 @@ class Engine extends EventEmitter {
         appendSystemPrompt,
         hidePaths,
         isolated,
+        sandbox,
       });
       activeHere.delete(this);
       this._dropTicket();
@@ -511,7 +513,7 @@ class Engine extends EventEmitter {
     }
   }
 
-  async _loop({ prompt, cwd, permissionMode, extraArgs, allowedTools, deniedTools, appendSystemPrompt, hidePaths = [], isolated = false }) {
+  async _loop({ prompt, cwd, permissionMode, extraArgs, allowedTools, deniedTools, appendSystemPrompt, hidePaths = [], isolated = false, sandbox = null }) {
     let next = prompt;
     let preferred = this.account;
     let busySince = 0;
@@ -554,7 +556,8 @@ class Engine extends EventEmitter {
       const backend = backendFor(acct);
       if (preferred && acct.name !== preferred) {
         // Some CLIs (Codex) keep a session inside one account's home: it cannot move. Start it again on the new
-        // account from the original prompt instead (only read-only jobs run there, so a fresh start is safe).
+        // account from the original prompt instead (a write job's changes so far stay in the folder: the prompt says the
+        // job may have started, see workers.js CODEX_RESTART).
         const fresh = backend.resumeAcrossAccounts === false && !!this.sessionId;
         if (fresh) { this.sessionId = null; next = prompt; }
         this._push({ kind: 'notice', level: 'switch', code: 'switch', params: { from: preferred, to: acct.name }, text: fresh ? `Switched account: ${preferred} → ${acct.name}. Its sessions cannot move between accounts, so the job starts again there.` : `Switched account: ${preferred} → ${acct.name}. Continuing the same session.` });
@@ -580,7 +583,7 @@ class Engine extends EventEmitter {
       onEvent.preflight = (a, pf) => this.emit('preflight', { account: a.name, ok: !!pf.ok, code: pf.code || null, text: pf.text || '' });
       const out = await runOnce(
         acct,
-        { prompt: next, cwd, sessionId: this.sessionId, extraArgs, allowedTools, deniedTools, appendSystemPrompt, permissionMode, model, effort: this.effort || '', hidePaths, isolated },
+        { prompt: next, cwd, sessionId: this.sessionId, extraArgs, allowedTools, deniedTools, appendSystemPrompt, permissionMode, model, effort: this.effort || '', hidePaths, isolated, sandbox },
         onEvent,
         (c) => { this.child = c; if (c && c.pid) this.emit('child', c.pid); }, // the model client's pid: core/localcompute.js
       );

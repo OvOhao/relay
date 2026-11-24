@@ -1,15 +1,31 @@
 'use strict';
 // The OpenAI Codex CLI backend: a worker is a `codex exec --json` run, scoped to one ChatGPT login by CODEX_HOME.
-// READ-ONLY jobs only. Every run, new or resumed, gets:
+// Two kinds of job:
+//   - read-only (permissionMode 'plan': reviews, audits): profile "relay-review", nothing writable, sandbox read-only;
+//   - write-capable (the job names scope or write_paths; the caller passes sandbox.write): profile "relay-write", the
+//     same read-deny rules plus `write` on the given folders inside the job folder (the job folder itself for a scope
+//     job, the write_paths folders for a write_paths job), `read` on protected paths inside them (the sandbox refuses
+//     writes there), sandbox workspace-write, and the network off unless the job asked for it (sandbox.network).
+//     What the job changed is judged afterwards by Relay's usual checks (attribution, write_paths, protected paths,
+//     post checks), exactly as for a Claude job.
+// Every run, new or resumed, gets:
 //   - its own CODEX_HOME (the account's configDir) and GIT_CONFIG_GLOBAL=/dev/null;
 //   - the read-deny permission profile below (home denied, the job folder and the few program folders Codex needs
-//     readable, nothing writable) and sandbox read-only, re-passed on every resume (resume forgets them);
+//     readable) and its sandbox mode, re-passed on every resume (resume forgets them);
 //   - $CODEX_HOME/config.toml ignored, execpolicy rules ignored, plugins / apps / browser / computer use off, no MCP
 //     servers, approvals never. Never any --dangerously-bypass-* flag.
 // Relay never writes into a Codex home: everything is passed with -c. Before each run a canary check (`codex sandbox`
 // with the same profile, no model call) must show that credentials cannot be read and the job folder can; after it,
-// the session's rollout file is checked for the profile that was really applied.
-// Interface: see ./index.js. Extras: preflight, verifyRun, resumeAcrossAccounts, register.
+// the session's rollout file is checked for the profile that was really applied (for a write job: writable entries only
+// inside the folders Relay gave, and the network as asked).
+// Live probe (codex-cli 0.170.0, a session with no login, so no model call): with profile "relay-write" the rollout's
+// turn_context shows active_permission_profile "relay-write", sandbox_policy { type: "workspace-write", writable_roots,
+// network_access }, and permission_profile.network "restricted" (network={enabled=false}) or "enabled"; `codex sandbox`
+// with a `write` entry under a `read` parent writes there and gets "Operation not permitted" next to it.
+// Not available: Settings' deniedTools (Claude rules) have no Codex equivalent Relay can pass without writing into the
+// Codex home (execpolicy .rules files live there, and --ignore-rules is on), so Relay checks a Codex job's commands
+// against the Bash(...) deny rules afterwards and flags DENIED_COMMAND (deniedCommandHits).
+// Interface: see ./index.js. Extras: preflight, verifyRun, resumeAcrossAccounts, register, deniedCommandHits.
 
 const fs = require('fs');
 const os = require('os');
@@ -21,6 +37,10 @@ const { cleanEnv, killTree } = require('../claude');
 
 const id = 'codex';
 const PROFILE = 'relay-review';
+const WRITE_PROFILE = 'relay-write';
+// A write-capable run: the caller's sandbox names the folders it may write (absolute, inside the job folder).
+const writeMode = (sandbox) => !!(sandbox && Array.isArray(sandbox.write) && sandbox.write.length);
+const profileName = (sandbox) => (writeMode(sandbox) ? WRITE_PROFILE : PROFILE);
 // A Codex session lives in one CODEX_HOME's sessions/ folder: it cannot be resumed under another account.
 const resumeAcrossAccounts = false;
 const FEATURES_OFF = ['plugins', 'apps', 'browser_use', 'computer_use'];
@@ -103,7 +123,9 @@ function unsafeCwd(cwd) {
 
 // path -> access, in the order written. The more specific path wins; equal paths: deny > write > read.
 // `hidePaths`: absolute paths inside the job folder the job may not read (hide_paths), denied after the folder itself.
-function profileEntries(cwd, hidePaths = []) {
+// `sandbox` (a write job): `write` folders writable, then `readOnly` paths (protected) back to read under them; only
+// paths inside the job folder are ever made writable.
+function profileEntries(cwd, hidePaths = [], sandbox = null) {
   const h = os.homedir();
   const e = { ':minimal': 'read', ':workspace_roots': 'read' };
   for (const p of ['/opt/homebrew', '/usr/local']) if (fs.existsSync(p)) e[p] = 'read'; // git, rg, node, python
@@ -111,26 +133,33 @@ function profileEntries(cwd, hidePaths = []) {
   e[path.resolve(store.home())] = 'deny'; // Relay's own folder, also when RELAY_HOME is outside home
   for (const p of programPaths()) e[p] = 'read';
   if (cwd) e[path.resolve(cwd)] = 'read'; // the job folder, also on resume (no -C there)
+  if (cwd && writeMode(sandbox)) {
+    for (const p of sandbox.write) if (inside(p, cwd)) e[path.resolve(p)] = 'write';
+    for (const p of sandbox.readOnly || []) if (inside(p, cwd) && !(path.resolve(p) in e && e[path.resolve(p)] !== 'write')) e[path.resolve(p)] = 'read';
+  }
   for (const p of hidePaths || []) e[path.resolve(p)] = 'deny';
   return e;
 }
 
 const tomlStr = (s) => JSON.stringify(String(s)); // a JSON string is a valid TOML basic string
-function profileArgs(cwd, hidePaths = []) {
-  const fsTable = Object.entries(profileEntries(cwd, hidePaths)).map(([p, a]) => `${tomlStr(p)}=${tomlStr(a)}`).join(',');
-  return ['-c', `permissions={${PROFILE}={filesystem={${fsTable}}}}`, '-c', `default_permissions=${tomlStr(PROFILE)}`];
+function profileArgs(cwd, hidePaths = [], sandbox = null) {
+  const fsTable = Object.entries(profileEntries(cwd, hidePaths, sandbox)).map(([p, a]) => `${tomlStr(p)}=${tomlStr(a)}`).join(',');
+  const name = profileName(sandbox);
+  // a write job states the network either way (off unless asked for); the read-only profile is left as it always was
+  const net = writeMode(sandbox) ? `,network={enabled=${sandbox.network ? 'true' : 'false'}}` : '';
+  return ['-c', `permissions={${name}={filesystem={${fsTable}}${net}}}`, '-c', `default_permissions=${tomlStr(name)}`];
 }
 
 // Flags every run gets, new or resumed.
-function isolationArgs(cwd, hidePaths = []) {
+function isolationArgs(cwd, hidePaths = [], sandbox = null) {
   return [
     '--ignore-user-config', '--ignore-rules', '--skip-git-repo-check',
     ...FEATURES_OFF.flatMap((f) => ['--disable', f]),
     '-c', 'approval_policy="never"',
     '-c', 'mcp_servers={}',
-    '-c', 'sandbox_mode="read-only"',
+    '-c', `sandbox_mode=${tomlStr(writeMode(sandbox) ? 'workspace-write' : 'read-only')}`,
     '-c', 'shell_environment_policy.set={GIT_CONFIG_GLOBAL="/dev/null"}',
-    ...profileArgs(cwd, hidePaths),
+    ...profileArgs(cwd, hidePaths, sandbox),
   ];
 }
 
@@ -142,15 +171,17 @@ const fail = (code, message) => Object.assign(new Error(message), { code });
 
 // isolated (an isolated job): the repository's git data is denied too (history would show other reviews). Home is
 // denied anyway, but a .git inside the job folder (cwd is the git root) or a repository outside home is not.
-function buildArgs({ sessionId, model, effort, permissionMode, appendSystemPrompt = '', cwd, hidePaths = [], isolated = false } = {}) {
-  if (permissionMode !== 'plan') throw fail('codex_read_only', 'Codex workers only run read-only jobs (read_only: true).');
+// sandbox (a write job): { write: [absolute folders it may write], readOnly: [protected paths under them], network }.
+function buildArgs({ sessionId, model, effort, permissionMode, appendSystemPrompt = '', cwd, hidePaths = [], isolated = false, sandbox = null } = {}) {
+  if (permissionMode !== 'plan' && !writeMode(sandbox)) throw fail('codex_read_only', 'A Codex job is read-only (read_only: true) unless it names what it changes (scope or write_paths).');
+  if (permissionMode === 'plan') sandbox = null; // a read-only run never gets a writable entry
   if (!model) throw fail('codex_model_required', 'This Codex account has no model set: Codex needs one (e.g. `relay add-codex <name> <home> --model <id>`).');
   if (isClaudeModel(model)) throw fail('codex_model', `"${model}" is a Claude model; a Codex worker needs a Codex model id.`);
   const common = [
     '--json', '-m', model,
     ...(effort ? ['-c', `model_reasoning_effort=${tomlStr(effort)}`] : []),
     ...(appendSystemPrompt ? ['-c', `developer_instructions=${tomlStr(appendSystemPrompt)}`] : []),
-    ...isolationArgs(cwd, isolated && cwd ? [...(hidePaths || []), ...require('../project').gitDataDirs(cwd)] : hidePaths),
+    ...isolationArgs(cwd, isolated && cwd ? [...(hidePaths || []), ...require('../project').gitDataDirs(cwd)] : hidePaths, sandbox),
   ];
   if (sessionId) return ['exec', 'resume', ...common, sessionId, '-']; // started in the job folder: resume has no -C
   // No `-s read-only` here: the -s flag overrides default_permissions, and the run then gets the stock read-only
@@ -161,11 +192,17 @@ function buildArgs({ sessionId, model, effort, permissionMode, appendSystemPromp
 
 // ---- events ----
 const short = (s, n = 160) => String(s || '').replace(/\s+/g, ' ').trim().slice(0, n);
+// The last `lines` lines of a command's output (at most 3000 characters).
+const outputTail = (s, lines = 50) => String(s || '').replace(/\s+$/, '').split('\n').slice(-lines).join('\n').slice(-3000);
 function parseEvent(ev, acct, ctx = {}) {
   const account = acct.name;
   const seen = ctx.seen || (ctx.seen = new Set());
   if (ev.type === 'thread.started') return [{ kind: 'init', account, model: ctx.model || '' }];
-  if (ev.type === 'turn.completed') return [{ kind: 'result', account, ok: true }];
+  if (ev.type === 'turn.completed') {
+    // the turn's token usage as Codex reports it (core/tokens.js), for the job record and relay_status
+    const used = require('../tokens').fromCodex(ev.usage);
+    return [...(used ? [{ kind: 'usage', account, tokens: used }] : []), { kind: 'result', account, ok: true }];
+  }
   if (ev.type === 'turn.failed') return [{ kind: 'result', account, ok: false }];
   if (ev.type === 'error') return [{ kind: 'notice', level: 'warn', code: 'codex_error', text: short(ev.message, 300) }];
   if (!/^item\.(started|updated|completed)$/.test(ev.type || '') || !ev.item) return [];
@@ -174,8 +211,13 @@ function parseEvent(ev, acct, ctx = {}) {
   switch (it.type) {
     case 'agent_message':
       return ev.type === 'item.completed' && String(it.text || '').trim() ? [{ kind: 'text', account, text: it.text }] : [];
-    case 'command_execution':
-      return once(`cmd:${it.id}`) ? [{ kind: 'tool', account, name: 'Bash', summary: short(it.command), input: { command: String(it.command || '').slice(0, 4000) } }] : [];
+    case 'command_execution': {
+      // the call once (when it starts), and its exit code with the last lines of its output once it ends: the input a
+      // follow-up job gets (core/followup.js). `error` stays false: a command that ran and failed was not refused.
+      const call = once(`cmd:${it.id}`) ? [{ kind: 'tool', account, name: 'Bash', summary: short(it.command), id: it.id || null, input: { command: String(it.command || '').slice(0, 4000) } }] : [];
+      const done = ev.type === 'item.completed' && once(`cmdr:${it.id}`) ? [{ kind: 'tool_result', account, id: it.id || null, error: false, text: '', exitCode: it.exit_code == null ? null : Number(it.exit_code), tail: outputTail(it.aggregated_output) }] : [];
+      return [...call, ...done];
+    }
     case 'file_change':
       return once(`fc:${it.id}`) ? (it.changes || []).map((c) => ({ kind: 'tool', account, name: 'Edit', summary: short(c.path), input: { file_path: String(c.path || '') } })) : [];
     case 'mcp_tool_call':
@@ -380,7 +422,7 @@ const PROBE_FAIL = {
   20: 'the job folder was not listable', 21: 'a file in the job folder was not readable',
 };
 
-async function preflight(acct, { cwd } = {}) {
+async function preflight(acct, { cwd, sandbox = null } = {}) {
   const bad = (text) => ({ ok: false, code: 'codex_sandbox_unsafe', text: `Codex sandbox check failed, job refused (nothing was started): ${text}` });
   if (!cwd || !path.isAbsolute(cwd)) return bad('no absolute job folder');
   const unsafe = unsafeCwd(cwd);
@@ -390,7 +432,9 @@ async function preflight(acct, { cwd } = {}) {
   try { canary = ensureCanary(); } catch (e) { return bad(`could not create the canary file: ${e.message}`); }
   const h = os.homedir();
   const probeArgs = [canary, path.join(h, '.ssh'), path.join(h, 'Library', 'Keychains'), path.join(h, '.claude'), acct.configDir, path.join(store.home(), 'accounts'), cwd, sampleFile(cwd)];
-  const args = ['sandbox', ...profileArgs(cwd), '-P', PROFILE, '-C', cwd, '--', '/bin/sh', '-c', PROBE, 'relay-preflight', ...probeArgs];
+  // the exact profile the run gets (a write job: its writable folders and network setting too)
+  const sb = writeMode(sandbox) ? sandbox : null;
+  const args = ['sandbox', ...profileArgs(cwd, [], sb), '-P', profileName(sb), '-C', cwd, '--', '/bin/sh', '-c', PROBE, 'relay-preflight', ...probeArgs];
   const r = await runCmd(args, acct, { cwd, timeoutMs: Number(process.env.RELAY_PREFLIGHT_TIMEOUT_MS || 30000) });
   if (r.error) return bad(r.error);
   if (r.timedOut) return bad('the check timed out');
@@ -416,8 +460,16 @@ function findRollout(home, sid) {
 }
 
 // { status: 'ok' | 'violation' | 'unverifiable', text }. Checks every turn of the session (`sinceTurns` skips
-// turns checked before), so a resume that lost the profile is caught too.
-function verifyRun(acct, sid, { sinceTurns = 0 } = {}) {
+// turns checked before), so a resume that lost the profile is caught too. `sandbox` (a write job): the profile is
+// "relay-write", writable entries must lie inside sandbox.write, the sandbox is workspace-write (or read-only), and
+// with the network not asked for neither network_access nor an enabled network.
+const real = (p) => { try { return fs.realpathSync(p); } catch { return path.resolve(p); } };
+function verifyRun(acct, sid, { sinceTurns = 0, sandbox = null } = {}) {
+  const write = writeMode(sandbox);
+  // a write job's session may also hold read-only turns (a lock-free wake check, a handoff note): strictly less access
+  const want = write ? [WRITE_PROFILE, PROFILE] : [PROFILE];
+  const roots = write ? sandbox.write.map(real) : [];
+  const inRoots = (p) => !!p && roots.some((r) => inside(real(p), r));
   if (!sid) return { status: 'unverifiable', text: 'no session id' };
   const file = findRollout(acct.configDir, sid);
   if (!file) return { status: 'unverifiable', text: 'session rollout file not found' };
@@ -435,16 +487,63 @@ function verifyRun(acct, sid, { sinceTurns = 0 } = {}) {
     if (i < sinceTurns) return;
     const prof = t.active_permission_profile?.id;
     const entries = t.file_system_sandbox_policy?.entries || t.permission_profile?.file_system?.entries;
-    if (prof !== PROFILE) problems.push(`turn ${i + 1}: permission profile ${JSON.stringify(prof ?? null)}`);
+    if (!want.includes(prof)) problems.push(`turn ${i + 1}: permission profile ${JSON.stringify(prof ?? null)}`);
     if (!Array.isArray(entries)) { problems.push(`turn ${i + 1}: no file-system policy`); return; }
     if (!entries.some((x) => x.access === 'deny' && x.path?.type === 'path' && path.resolve(x.path.path) === h)) problems.push(`turn ${i + 1}: home is not denied`);
-    const writes = entries.filter((x) => x.access === 'write');
+    const writes = entries.filter((x) => x.access === 'write' && !(write && x.path?.type === 'path' && inRoots(x.path.path)));
     if (writes.length) problems.push(`turn ${i + 1}: writable ${writes.map((x) => x.path?.path || x.path?.value?.kind).join(', ')}`);
     const mode = t.sandbox_policy?.type;
-    if (mode && mode !== 'read-only') problems.push(`turn ${i + 1}: sandbox ${mode}`);
+    if (mode && !(mode === 'read-only' || (write && mode === 'workspace-write'))) problems.push(`turn ${i + 1}: sandbox ${mode}`);
+    if (write && mode === 'workspace-write') {
+      const extra = (t.sandbox_policy.writable_roots || []).filter((r) => !inRoots(r));
+      if (extra.length) problems.push(`turn ${i + 1}: writable roots ${extra.join(', ')}`);
+    }
+    // the network: a write job that did not ask for it must not have it (the read-only profile never sets it)
+    const net = t.sandbox_policy?.network_access === true || t.permission_profile?.network === 'enabled';
+    if (net && !(write && sandbox.network)) problems.push(`turn ${i + 1}: network enabled`);
   });
   if (problems.length) return { status: 'violation', text: problems.join('; '), turns: turns.length };
-  return { status: 'ok', text: `profile "${PROFILE}" with home denied and nothing writable, on ${turns.length - sinceTurns} turn(s)`, turns: turns.length };
+  const n = turns.length - sinceTurns;
+  if (write) return { status: 'ok', text: `profile "${WRITE_PROFILE}" with home denied, writable only inside ${roots.length} folder${roots.length === 1 ? '' : 's'} of the job, network ${sandbox.network ? 'on (asked for)' : 'off'}, on ${n} turn(s)`, turns: turns.length };
+  return { status: 'ok', text: `profile "${PROFILE}" with home denied and nothing writable, on ${n} turn(s)`, turns: turns.length };
+}
+
+// ---- Settings' deniedTools for a Codex job: checked afterwards (no way to pass them to Codex, see the top) ----
+// A Codex command as it ran: `/bin/zsh -lc 'cmd'` unwrapped to `cmd`, split into its parts at && || ; | and newlines.
+function commandParts(command) {
+  let c = String(command || '').trim();
+  const m = /^(?:\/\S*\/)?(?:ba|z)?sh\s+-l?c\s+(['"])([\s\S]*)\1\s*$/.exec(c);
+  if (m) c = m[1] === "'" ? m[2].replace(/'\\''/g, "'") : m[2];
+  return c.split(/&&|\|\||;|\||\n/).map((x) => x.trim()).filter(Boolean);
+}
+// The deny rules of the form Bash(<command>) or Bash(<prefix>:*) / Bash(<prefix>*) as matchers.
+function bashDenyMatchers(rules = []) {
+  const out = [];
+  for (const r of rules) {
+    const m = /^Bash\((.+)\)$/.exec(String(r).trim());
+    if (!m) continue;
+    const p = m[1].trim();
+    if (p === '*' || p === ':*') { out.push({ rule: r, test: () => true }); continue; }
+    // Bash(git push:*): "git push" and "git push ..." (a word boundary); Bash(rm -rf*): anything starting so; else exact
+    const colon = /:\*$/.test(p);
+    const star = !colon && /\*$/.test(p);
+    const pre = p.replace(/:?\*$/, '').trim();
+    out.push({ rule: r, test: (part) => (colon ? part === pre || part.startsWith(`${pre} `) : star ? part.startsWith(pre) : part === pre) });
+  }
+  return out;
+}
+// [{ command, rule }]: the commands of a Codex run that a Bash(...) deny rule names (at most 50).
+function deniedCommandHits(commands = [], rules = []) {
+  const ms = bashDenyMatchers(rules);
+  if (!ms.length) return [];
+  const hits = [];
+  for (const c of commands) {
+    const parts = commandParts(c);
+    const hit = ms.find((mm) => parts.some((p) => mm.test(p)));
+    if (hit) hits.push({ command: short(c, 300), rule: hit.rule });
+    if (hits.length >= 50) break;
+  }
+  return hits;
 }
 
 // ---- registering an existing Codex login (CLI and server) ----
@@ -467,7 +566,7 @@ async function register({ name, codexHome, model }) {
 }
 
 module.exports = {
-  id, PROFILE, resumeAcrossAccounts, buildArgs, env, spawn, killTree, prepare, parseEvent, sessionIdFrom, limitFromEvent,
+  id, PROFILE, WRITE_PROFILE, resumeAcrossAccounts, buildArgs, deniedCommandHits, commandParts, env, spawn, killTree, prepare, parseEvent, sessionIdFrom, limitFromEvent,
   resultFrom, outcome, detectLimit, detectAuth, readUsage, loginStatus, preflight, verifyRun, register,
   // for tests and the docs
   codexCmd, profileEntries, profileArgs, isolationArgs, programPaths, unsafeCwd, parseCodexReset, rowsFromRateLimits, isClaudeModel, canaryFile, findRollout,

@@ -357,6 +357,28 @@ function finish(out, extra = {}) {
   }));
 }
 
+// The job's final result, and its follow-up (then, core/followup.js) when it has one: the follow-up's record is written
+// first and named in the same update that finishes this job (so relay_wait on this job never sees it finished without
+// its follow-up), then its runner is started.
+function finishChain(out, extra = {}) {
+  const cur = jobs.read(id);
+  let child = null;
+  if (cur && cur.request && cur.request.then != null) {
+    try {
+      const r = jobs.prepareFollowUp({ parentId: id, req: cur.request, rec: jobs.withMeta(cur, out), out, title: cur.title || '', provider: out.provider || cur.provider || 'claude', account: out.accountName || cur.account || '' });
+      if (r.id) { child = r.id; extra = { ...extra, followUp: { id: r.id, agent: r.agent, on: r.on, at: Date.now() } }; } else extra = { ...extra, followUp: { skipped: r.skipped } };
+    } catch (e) {
+      extra = { ...extra, followUp: { skipped: `Relay error: ${(e && e.message) || e}` } };
+    }
+  }
+  const f = finish(out, extra);
+  if (child) {
+    const l = jobs.launchFollowUp(child);
+    log(l.ok ? `follow-up job ${child} started` : `follow-up job ${child} could not be started: ${l.error}`);
+  } else if (extra.followUp && extra.followUp.skipped) log('follow-up not started:', extra.followUp.skipped);
+  return f;
+}
+
 async function main() {
   const job = jobs.read(id);
   if (!job) { log('no such job'); return; }
@@ -402,7 +424,7 @@ async function main() {
           return;
         }
         if (!cur.sessionId) {
-          const f = finish({ ok: false, code: 'failed', text: `Relay error: the parked job cannot be woken: its worker session id is unknown.\n\nLatest report:\n${cur.report || ''}` });
+          const f = finishChain({ ok: false, code: 'failed', text: `Relay error: the parked job cannot be woken: its worker session id is unknown.\n\nLatest report:\n${cur.report || ''}` });
           await notify(f);
           return;
         }
@@ -553,7 +575,7 @@ async function main() {
           const max = park.maxWakes();
           memory.appendLedger(cur.cwd, { thread: cur.request.thread || '', account: out.account || 'a worker account', title: cur.title || '', summary: `FAILED: the job parked again after ${max} scheduled checks, the most Relay does for one job.`, files: [], ok: false });
           const meta = { ...(out.meta || {}), flags: [...new Set([...((out.meta && out.meta.flags) || []), 'too_many_wakes'])] };
-          const f = finish({ ...out, meta, ok: false, code: 'too_many_wakes', text: `Relay stopped this job: the worker parked again after ${max} scheduled checks, the most Relay does for one job. Check the launched work yourself, or start a new job to keep watching it.\n\nLatest report:\n${out.text}` });
+          const f = finishChain({ ...out, meta, ok: false, code: 'too_many_wakes', text: `Relay stopped this job: the worker parked again after ${max} scheduled checks, the most Relay does for one job. Check the launched work yourself, or start a new job to keep watching it.\n\nLatest report:\n${out.text}` });
           log('finished: failed too_many_wakes');
           await notify(f, check);
           return;
@@ -579,7 +601,7 @@ async function main() {
         log('no worker at wake:', out.code, '; retry at', new Date(at).toISOString());
         continue;
       }
-      const f = finish(out);
+      const f = finishChain(out);
       log('finished:', f.state, out.code || '');
       await notify(f, check);
       return;

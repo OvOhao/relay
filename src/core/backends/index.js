@@ -1,6 +1,6 @@
 'use strict';
 // Provider backends: everything that differs between the agent CLIs Relay can run a worker on.
-// Claude Code ('claude') and the OpenAI Codex CLI ('codex', read-only jobs only); the engine, workers, usage readings and login checks pick the backend
+// Claude Code ('claude') and the OpenAI Codex CLI ('codex': read-only reviews, or write-capable jobs with scope / write_paths); the engine, workers, usage readings and login checks pick the backend
 // by the account's `provider` (or a thread's), so another CLI can be added as one more module here.
 //
 // A backend is an object with:

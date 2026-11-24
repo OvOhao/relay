@@ -10,6 +10,10 @@
 // Behaviours: ok | limit | auth | write (changes a file in the job folder) | filechange (the same, and reports it as a
 // Codex file_change event) | badprofile (rollout shows another profile) | badprofile-hang (the same, then never
 // finishes) | modelbad | hang
+// Write-capable jobs (profile "relay-write"): build (writes FAKE_CODEX_WRITE, default src/feature.js, as file_change
+// events, runs "npm test" with exit 0, reports a summary) | buildfail (the same, but "npm test" exits 1 and the turn
+// fails) | badnet (the rollout shows the network enabled, whatever was asked)
+// The rollout mirrors what was passed: the profile's name, its write entries, sandbox_mode and its network setting.
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
@@ -75,14 +79,20 @@ process.stdin.on('end', async () => {
   fs.mkdirSync(dir, { recursive: true });
   // like codex-cli 0.153.4: an explicit -s/--sandbox flag overrides default_permissions (no active profile)
   const sFlag = args.includes('-s') || args.includes('--sandbox');
-  const active = sFlag ? null : cfg('default_permissions') === '"relay-review"' && !behaviour.startsWith('badprofile') ? { id: 'relay-review' } : { id: ':workspace' };
-  const entries = [{ path: { type: 'path', path: os.homedir() }, access: 'deny' }, { path: { type: 'path', path: process.cwd() }, access: behaviour.startsWith('badprofile') ? 'write' : 'read' }];
+  const profName = JSON.parse(cfg('default_permissions') || '""');
+  const active = sFlag ? null : ['relay-review', 'relay-write'].includes(profName) && !behaviour.startsWith('badprofile') ? { id: profName } : { id: ':workspace' };
+  const perms = cfg('permissions') || '';
+  const writes = [...perms.matchAll(/"((?:[^"\\]|\\.)*)"="write"/g)].map((m) => JSON.parse(`"${m[1]}"`));
+  const netOn = /network=\{enabled=true\}/.test(perms) || behaviour === 'badnet';
+  const mode = JSON.parse(cfg('sandbox_mode') || '"read-only"');
+  const entries = [{ path: { type: 'path', path: os.homedir() }, access: 'deny' }, { path: { type: 'path', path: process.cwd() }, access: behaviour.startsWith('badprofile') ? 'write' : 'read' }, ...writes.map((w) => ({ path: { type: 'path', path: w }, access: 'write' }))];
   // codex-cli 0.170.0 also lists :minimal as a special path and adds a read entry of its own, for its per-run helper
   // folder under CODEX_HOME/tmp/arg0-macos (the folder is empty again after the run).
   entries.push({ path: { type: 'special', value: { kind: 'minimal' } }, access: 'read' }, { path: { type: 'path', path: path.join(home, 'tmp', 'arg0-macos', 'codex-arg0Fake') }, access: 'read' });
   const model = mi >= 0 ? args[mi + 1] : null;
   const turnId = `019a${Math.random().toString(16).slice(2, 10)}-turn`;
-  const turnContext = { turn_id: turnId, root_turn_id: turnId, cwd: process.cwd(), approval_policy: 'never', active_permission_profile: active, file_system_sandbox_policy: { kind: 'restricted', entries }, permission_profile: { type: 'managed', file_system: { type: 'restricted', entries } }, sandbox_policy: { type: 'read-only' }, model, effort: cfg('model_reasoning_effort') };
+  const sandboxPolicy = mode === 'workspace-write' ? { type: 'workspace-write', writable_roots: writes, network_access: netOn, exclude_tmpdir_env_var: true, exclude_slash_tmp: true } : { type: 'read-only' };
+  const turnContext = { turn_id: turnId, root_turn_id: turnId, cwd: process.cwd(), approval_policy: 'never', active_permission_profile: active, file_system_sandbox_policy: { kind: 'restricted', entries }, permission_profile: { type: 'managed', file_system: { type: 'restricted', entries }, network: netOn ? 'enabled' : 'restricted' }, sandbox_policy: sandboxPolicy, model, effort: cfg('model_reasoning_effort') };
   // 0.170.0 rollouts carry more record types around the turn_context (Relay reads only turn_context); a new session
   // starts with session_meta and world_state, every turn gets thread_settings_applied and token_usage_record.
   const records = [
@@ -109,6 +119,30 @@ process.stdin.on('end', async () => {
     process.exit(1);
   }
   if (behaviour === 'hang' || behaviour === 'badprofile-hang') { setInterval(() => {}, 1000); return; }
+  if (behaviour === 'build' || behaviour === 'buildfail' || behaviour === 'badnet') {
+    // a write job: change files (as file_change events), run the tests, report
+    const targets = (process.env.FAKE_CODEX_WRITE || 'src/feature.js').split(',').filter(Boolean);
+    for (const [k, w] of targets.entries()) {
+      const abs = path.join(process.cwd(), w);
+      fs.mkdirSync(path.dirname(abs), { recursive: true });
+      const existed = fs.existsSync(abs);
+      fs.writeFileSync(abs, `// written by the fake Codex worker ${Date.now()}\n`);
+      out({ type: 'item.completed', item: { id: `item_fc${k}`, type: 'file_change', changes: [{ path: abs, kind: existed ? 'update' : 'add' }], status: 'completed' } });
+    }
+    const fail = behaviour === 'buildfail';
+    const testOut = fail ? 'running 3 tests\nok 1 parses\nnot ok 2 rejects bad input\nnot ok 3 empty input\n# fail 2' : 'running 3 tests\nok 1 parses\nok 2 rejects bad input\nok 3 empty input\n# pass 3';
+    out({ type: 'item.started', item: { id: 'item_t', type: 'command_execution', command: "/bin/zsh -lc 'npm test'", aggregated_output: '', exit_code: null, status: 'in_progress' } });
+    out({ type: 'item.completed', item: { id: 'item_t', type: 'command_execution', command: "/bin/zsh -lc 'npm test'", aggregated_output: testOut, exit_code: fail ? 1 : 0, status: fail ? 'failed' : 'completed' } });
+    if (process.env.FAKE_CODEX_CMD) out({ type: 'item.completed', item: { id: 'item_x', type: 'command_execution', command: process.env.FAKE_CODEX_CMD, aggregated_output: '', exit_code: 0, status: 'completed' } });
+    const summary = `What changed\n- ${targets.join(', ')}: input validation\n\nCommands run\n- npm test: exit ${fail ? 1 : 0}\n\nOutputs\n- none\n\n\`\`\`relay-summary\n${JSON.stringify({ status: fail ? 'failed' : 'done', run_ids: ['run-77'], key_files: targets, checks: [`npm test: exit ${fail ? 1 : 0}`], decisions_needed: [], next_step: 'review' })}\n\`\`\``;
+    out({ type: 'item.completed', item: { id: 'item_m', type: 'agent_message', text: `Built by ${account}.\n\n${summary}` } });
+    if (fail) {
+      out({ type: 'turn.failed', error: { message: 'the tests failed and I stopped' } });
+      process.exit(1);
+    }
+    out({ type: 'turn.completed', usage: { input_tokens: 5000, cached_input_tokens: 3000, output_tokens: 700, reasoning_output_tokens: 200 } });
+    return;
+  }
   await new Promise((r) => setTimeout(r, Number(process.env.FAKE_CODEX_DELAY_MS || 0)));
   if (behaviour === 'write' || behaviour === 'filechange') fs.writeFileSync(path.join(process.cwd(), 'codex-wrote.txt'), 'a read-only job must not do this');
   if (behaviour === 'filechange') out({ type: 'item.completed', item: { id: 'item_fc', type: 'file_change', changes: [{ path: path.join(process.cwd(), 'codex-wrote.txt'), kind: 'add' }], status: 'completed' } });

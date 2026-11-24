@@ -50,6 +50,10 @@ function workerRequest(args = {}) {
     outputFile: args.output_file == null ? '' : args.output_file, overwrite: !!args.overwrite,
     // who gets a freed worker slot first when jobs wait for one: high, normal (default), low
     priority: args.priority == null ? '' : String(args.priority).trim(),
+    // a write-capable Codex job's network (off unless asked for), and the follow-up job started when it ends
+    // (core/followup.js; checked by runWorker)
+    ...(args.network ? { network: true } : {}),
+    ...(args.then != null ? { then: args.then } : {}),
   };
 }
 
@@ -63,6 +67,8 @@ function withMeta(cur, out, now = Date.now()) {
   if (!Object.keys(m).length && !raised.length) return cur;
   return {
     ...cur, ...m,
+    // token usage adds up over a parked job's segments (core/tokens.js)
+    ...(cur.tokens || m.tokens ? { tokens: require('./tokens').add(cur.tokens || null, m.tokens || null) } : {}),
     flags: [...new Set([...(cur.flags || []), ...(m.flags || [])])],
     ...(cur.breach || m.breach ? { breach: [...(cur.breach || []), ...(m.breach || [])].slice(0, 100) } : {}),
     ...(raised.length || cur.flagAt ? { flagAt: { ...(cur.flagAt || {}), ...Object.fromEntries(raised.map((k) => [k, now])) } } : {}),
@@ -352,6 +358,19 @@ function needsActionLine(views, now = Date.now()) {
   return parts.length ? `Needs action: ${parts.join('; ')}. (Resolved one? relay_ack records it.)` : '';
 }
 
+// The follow-up of a job (then): its id and state, or why it was not started, or that it will start.
+function followUpLines(v) {
+  const r = v.request || {};
+  if (v.followUp && v.followUp.id) {
+    const c = read(v.followUp.id);
+    const cv = c ? view(c) : null;
+    return [`Follow-up: job ${v.followUp.id} (agent ${v.followUp.agent || 'claude'}) ${cv ? cv.state : 'unknown'}${cv && cv.title ? ` "${cv.title}"` : ''}, started with this job's results. relay_wait on this job's id returns when the follow-up finishes too.`];
+  }
+  if (v.followUp && v.followUp.skipped) return [`Follow-up: not started: ${v.followUp.skipped}.`];
+  if (r.then && !FINISHED.has(v.state)) return [`Then: a ${r.then.agent || 'claude'} job starts with this job's results when it ends${r.then.on === 'success' ? ' (only if it succeeds)' : ' (also if it fails)'}.`];
+  return [];
+}
+
 // One job as text for the leader: a header line, details, and for a finished job its full report (never cut).
 function describe(v, { withReport = true } = {}) {
   const r = v.request || {};
@@ -366,6 +385,8 @@ function describe(v, { withReport = true } = {}) {
     r.effort ? `effort ${r.effort}` : '',
     `priority ${priorityOf(v)}${v.queuePos ? ` (#${v.queuePos} in line for ${v.state === 'waiting for folder' ? 'its folder' : 'a worker'})` : ''}`,
     v.via === 'panel' ? 'dispatched from the panel' : '',
+    v.parentId ? `follow-up of job ${v.parentId}` : '',
+    r.network ? 'network on' : '',
     r.thread ? `thread "${r.thread}"` : 'one-off (no thread)',
     v.handoffs ? `handed off (${v.handoffs})` : '',
     v.context && v.context.tokens ? `context ${Math.round((100 * v.context.tokens) / (v.context.window || 200000))}%` : '',
@@ -380,6 +401,9 @@ function describe(v, { withReport = true } = {}) {
   lines.push(...require('./localcompute').describeLines(v));
   // The worker's structured summary, compact, before anything else (the full report follows unchanged).
   if ((FINISHED.has(v.state) || v.state === 'parked') && (v.relaySummary || v.summaryNote)) lines.push(require('./project').summaryLine(v.relaySummary, v.summaryNote));
+  // the provider's own token count, and the follow-up job (then) after the summary
+  if (v.tokens) lines.push(`Tokens (as ${v.provider || r.agent || 'claude'} reported them): ${require('./tokens').fmt(v.tokens)}.`);
+  lines.push(...followUpLines(v));
   const mc = lastManual(v);
   if (mc) lines.push(manualLine(mc));
   if (v.lastWake && v.lastWake.wokeAt && v.lastWake.manual) lines.push(`Last check (${v.lastWake.wake}): a manual progress check${v.lastWake.by ? ` asked for by ${v.lastWake.by}` : ''}, woken ${park.localTime(v.lastWake.wokeAt)}${v.lastWake.scheduledAt ? ` (its scheduled wake was ${park.localTime(v.lastWake.scheduledAt)})` : ''}.`);
@@ -398,6 +422,7 @@ function describe(v, { withReport = true } = {}) {
   if (!FINISHED.has(v.state) && v.lastLine) lines.push(`Last progress: ${v.lastLine}`);
   if (FINISHED.has(v.state) && v.wakes) lines.push(`Finished after ${v.wakes} scheduled check${v.wakes > 1 ? 's' : ''}.`);
   if (FINISHED.has(v.state) && withReport) lines.push('', reportView(v));
+  if (FINISHED.has(v.state) && !withReport) lines.push(`Its full report: relay_poll (job_ids: ["${v.id}"]). The follow-up got a compact version of it.`);
   return lines.join('\n');
 }
 
@@ -738,12 +763,55 @@ async function start(args, { env = process.env, via = '' } = {}) {
   update(id, (cur) => (cur.pid ? null : { ...cur, pid: child.pid }));
   return {
     text: [
-      `Started job ${id}${title ? ` ("${title}")` : ''}: state queued, ${req.thread ? `thread "${req.thread}"` : 'one-off (no thread)'}, agent ${check.provider}, priority ${job.priority}.`,
+      `Started job ${id}${title ? ` ("${title}")` : ''}: state queued, ${req.thread ? `thread "${req.thread}"` : 'one-off (no thread)'}, agent ${check.provider}, priority ${job.priority}${req.network ? ', network on' : ''}.`,
       ...(check.healthWarning ? [check.healthWarning] : []),
+      ...(req.then ? [`Then: when it ends${req.then.on === 'success' ? ' successfully' : ' (done or failed)'}, Relay starts a ${req.then.agent || 'claude'} job with its results (report, changed files, commands with exit codes, checks). relay_wait on ${id} returns once that follow-up finishes, with the follow-up's full report and this job's in short.`] : []),
       'It runs in the background, also if this window closes. Collect it with relay_wait (job_ids: ["' + id + '"]) or check it with relay_poll; stop it with relay_cancel.',
     ].join('\n'),
     job: { id, thread: req.thread, state: 'queued' },
   };
+}
+
+// ---- follow-up jobs (then; core/followup.js) ----
+// After a job ends: writes the follow-up's record (not started yet) and returns { id, agent, on }, or { skipped: why }.
+// `rec`: the job's record with this segment merged (withMeta); `out`: what runWorker returned.
+function prepareFollowUp({ parentId = '', req, rec = {}, out, title = '', provider = '', account = '' }) {
+  const fu = require('./followup');
+  const c = fu.cleanThen(req.then);
+  if (c.error) return { skipped: c.error };
+  const go = fu.shouldRun(c.then, out);
+  if (!go.run) return { skipped: go.why };
+  const input = fu.buildInput({ id: parentId, title, provider, account: accountLabel(account), out, rec });
+  const childReq = fu.childRequest(c.then, { cwd: req.cwd, parentTitle: title, input, priority: req.priority || '' });
+  const id = newId();
+  const cwd = path.resolve(req.cwd);
+  write({
+    id, state: 'queued', request: childReq, cwd, project: path.basename(cwd), title: childReq.title, provider: c.then.agent, priority: childReq.priority || 'normal',
+    createdAt: Date.now(), pid: null, log: logFile(id), via: 'follow-up', ...(parentId ? { parentId } : {}), inputChars: input.length,
+  });
+  return { id, agent: c.then.agent, on: c.then.on };
+}
+// Starts the follow-up's runner (as relay_start does). { ok } or { ok: false, error } (the record then says failed).
+function launchFollowUp(id, env = process.env) {
+  try {
+    const child = spawnRunner(id, env);
+    update(id, (cur) => (cur.pid ? null : { ...cur, pid: child.pid }));
+    return { ok: true };
+  } catch (e) {
+    update(id, (cur) => ({ ...cur, state: 'failed', code: 'spawn_failed', isError: true, finishedAt: Date.now(), report: `Relay error: could not start the follow-up job: ${e.message}` }));
+    return { ok: false, error: e.message };
+  }
+}
+// relay_run with then: the job ran in the call itself; its follow-up starts as a background job. The line to append.
+function followUpAfterRun(req, out, { env = process.env } = {}) {
+  if (!req || req.then == null) return '';
+  const title = req.title ? String(req.title).replace(/\s+/g, ' ').trim().slice(0, 60) : require('./workers').deriveTitle(req.task);
+  let r;
+  try { r = prepareFollowUp({ req, rec: withMeta({}, out), out, title, provider: out.provider || req.agent || 'claude', account: out.accountName || '' }); } catch (e) { r = { skipped: `Relay error: ${e.message}` }; }
+  if (!r.id) return `[relay] Follow-up (then): not started: ${r.skipped}.`;
+  const l = launchFollowUp(r.id, env);
+  return l.ok ? `[relay] Follow-up (then): job ${r.id} (agent ${r.agent}) started with this job's results. Collect it with relay_wait (job_ids: ["${r.id}"]).`
+    : `[relay] Follow-up (then): job ${r.id} could not be started: ${l.error}.`;
 }
 
 // ---- relay_poll ----
@@ -788,22 +856,33 @@ async function wait({ job_ids: ids, timeout_sec: timeoutSec, mode, include_parke
   const deadline = Date.now() + sec * 1000;
   let lastReport = 0;
   let views;
+  // A finished job with a follow-up (then) counts as finished once its follow-up has (the follow-up's own id may be
+  // waited on as well: then each counts by itself).
+  let kids = new Map();
+  const ended = (v) => FINISHED.has(v.state) || v.state === 'unknown';
+  const doneOf = (v) => ended(v) && (!kids.has(v.id) || ended(kids.get(v.id)));
   for (;;) {
     views = ids.map((id) => { const j = read(id); return j ? view(j) : { id, state: 'unknown' }; });
-    const finished = views.filter((v) => FINISHED.has(v.state) || v.state === 'unknown');
-    const parkEvent = includeParked !== false && views.some(newPark);
-    const settled = views.every((v) => FINISHED.has(v.state) || v.state === 'unknown' || v.state === 'parked');
+    kids = new Map();
+    for (const v of views) {
+      const c = FINISHED.has(v.state) && v.followUp && v.followUp.id && !ids.includes(v.followUp.id) ? v.followUp.id : null;
+      if (c) { const j = read(c); kids.set(v.id, j ? view(j) : { id: c, state: 'unknown' }); }
+    }
+    const finished = views.filter(doneOf);
+    const parkEvent = includeParked !== false && (views.some(newPark) || [...kids.values()].some(newPark));
+    const settled = views.every((v) => doneOf(v) || v.state === 'parked' || (kids.has(v.id) && kids.get(v.id).state === 'parked'));
     const ready = all ? finished.length === views.length || (parkEvent && settled) : finished.length > 0 || parkEvent;
     if (ready || Date.now() >= deadline || signal?.aborted) break;
     if (Date.now() - lastReport >= 5000) {
       lastReport = Date.now();
-      onProgress(views.map((v) => `${v.id} ${v.state}${v.lastLine ? `: ${String(v.lastLine).slice(0, 80)}` : ''}`).join(' | '));
+      onProgress(views.map((v) => (kids.has(v.id) ? `${v.id} ${v.state}, follow-up ${kids.get(v.id).id} ${kids.get(v.id).state}` : `${v.id} ${v.state}${v.lastLine ? `: ${String(v.lastLine).slice(0, 80)}` : ''}`)).join(' | '));
     }
     await sleep(pollMs, signal);
   }
-  const done = views.filter((v) => FINISHED.has(v.state));
-  const parkedNew = includeParked !== false ? views.filter(newPark) : [];
-  const open = views.filter((v) => !FINISHED.has(v.state) && v.state !== 'unknown' && !parkedNew.includes(v));
+  const done = views.filter((v) => FINISHED.has(v.state) && doneOf(v));
+  const kidParked = includeParked !== false ? [...kids.entries()].filter(([, k]) => newPark(k)).map(([pid]) => pid) : [];
+  const parkedNew = includeParked !== false ? views.filter((v) => newPark(v) || kidParked.includes(v.id)) : [];
+  const open = views.filter((v) => !done.includes(v) && v.state !== 'unknown' && !parkedNew.includes(v));
   const unknown = views.filter((v) => v.state === 'unknown');
   const n = views.length;
   const parkNote = parkedNew.length ? ` ${parkedNew.length} parked (long-running work launched; no worker is held until it wakes at ${parkedNew.map((v) => park.localTime(v.wakeAt)).join(', ')}).` : '';
@@ -812,14 +891,16 @@ async function wait({ job_ids: ids, timeout_sec: timeoutSec, mode, include_parke
       : (done.length || parkedNew.length) && (!all || done.length + views.filter((v) => v.state === 'parked').length === n)
         ? `${done.length} of ${n} job${n > 1 ? 's' : ''} finished.${parkNote} Call relay_wait again for the others${parkedNew.length ? ' (a parked job returns when it finishes or parks again)' : ''}.`
         : `Timed out after ${sec} s: ${done.length} of ${n} finished. The jobs keep running; call relay_wait again.`;
-  markParksSeen(parkedNew);
+  markParksSeen([...parkedNew, ...[...kids.values()].filter(newPark)]);
+  // A job with a finished follow-up: the job in short (its summary line and the follow-up's id), the follow-up in full.
+  const withKid = (v) => (kids.has(v.id) && kids.get(v.id).state !== 'unknown' ? [describe(v, { withReport: false }), describe(kids.get(v.id), { withReport: ended(kids.get(v.id)) || newPark(kids.get(v.id)) })].join('\n\n') : describe(v));
   const blocks = [
-    ...done.map((v) => describe(v)),
-    ...parkedNew.map((v) => describe(v)),
+    ...done.map(withKid),
+    ...parkedNew.map(withKid),
     ...open.map((v) => describe(v)),
     ...unknown.map((v) => `## Job ${v.id} · UNKNOWN: no such job (finished jobs are kept for 7 days).`),
   ];
-  const na = needsActionLine([...done, ...parkedNew, ...open]);
+  const na = needsActionLine([...done, ...parkedNew, ...open, ...kids.values()]);
   return { text: [...(na ? [na] : []), head, '', blocks.join('\n\n')].join('\n'), isError: unknown.length === views.length };
 }
 
@@ -898,9 +979,14 @@ function ack({ job_ids: ids, resolution, flags } = {}, { env = process.env, now 
 async function cancel({ job_ids: ids } = {}, { timeoutMs = 20000, pollMs = 250 } = {}) {
   if (!Array.isArray(ids) || !ids.length) return { text: 'relay_cancel needs job_ids.', isError: true };
   const out = [];
-  for (const id of [...new Set(ids.map(String))]) {
+  const todo = [...new Set(ids.map(String))];
+  for (let k = 0; k < todo.length; k++) {
+    const id = todo[k];
     const job = read(id);
     if (!job) { out.push(`Job ${id}: no such job.`); continue; }
+    // a finished job whose follow-up (then) still runs: the follow-up is stopped instead
+    const kid = FINISHED.has(job.state) && job.followUp && job.followUp.id ? read(job.followUp.id) : null;
+    if (kid && !FINISHED.has(kid.state) && !todo.includes(kid.id)) { out.push(`Job ${id}: already ${job.state}; stopping its follow-up ${kid.id}.`); todo.push(kid.id); continue; }
     if (FINISHED.has(job.state)) { out.push(`Job ${id}: already ${job.state}; nothing to stop.`); continue; }
     try { fs.writeFileSync(cancelFile(id), String(Date.now())); } catch (e) { out.push(`Job ${id}: could not ask it to stop (${e.message}).`); continue; }
     if (job.state === 'parked' && !runnerAlive(job)) { // nothing runs and no runner sleeps: just record it
@@ -966,7 +1052,7 @@ function notifyFinished(job, { timeoutMs = 3000, check = null, alert = null } = 
 
 module.exports = {
   wakeNow, wake, parkedOn, shortReport, lastManual, manualLine,
-  workerRequest, withMeta, needsAction, needsActionLine, flagItems, flagStates, flagsLabel, ackOf, ack, ackStamp, callerIdentity, isErrorResult, start, poll, wait, cancel, notifyFinished, prune, read, update, list, view, describe,
+  workerRequest, withMeta, prepareFollowUp, launchFollowUp, followUpAfterRun, followUpLines, needsAction, needsActionLine, flagItems, flagStates, flagsLabel, ackOf, ack, ackStamp, callerIdentity, isErrorResult, start, poll, wait, cancel, notifyFinished, prune, read, update, list, view, describe,
   jobFile, cancelFile, logFile, dir, FINISHED, KEEP_MS, priorityOf,
   listLight, listParked, listRecent, peekState,
   spawnRunner, runnerAlive, reviveOne, reviveParked, overdueMs, isOverdue, overdueGraceMs, logLine, codeHash, handOver, parkedRecord, planPark, adoptParked, cancelParked, newPark, watchLines,

@@ -308,7 +308,7 @@ test('output_file: Relay writes the report for a read-only job; refuses an exist
 
 // ---- write_paths ----
 
-test('write_paths: default permission mode with Edit/Write allow rules; a change outside fails the job and lists it; Codex refuses', async () => {
+test('write_paths: default permission mode with Edit/Write allow rules; a change outside fails the job and lists it; not with read_only', async () => {
   const s = sandbox({ w1: ['ok'], cx1: ['ok'] }, [['lead', { desktop: true }], ['w1'], ['cx1', { provider: 'codex' }]]);
   s.store.saveSettings({ allowedTools: ['Bash(npm test)'] });
   process.env.FAKE_WRITE = 'notes/n1.md';
@@ -344,9 +344,10 @@ test('write_paths: default permission mode with Edit/Write allow rules; a change
   assert.match(w.text, /write only notes/);
   assert.equal(require(`${SRC}/core/jobs`).read(id).code, 'write_violation');
 
+  // Codex takes write_paths now (a write-capable job); with read_only it is refused as for Claude
   const cx = await workers().runWorker({ task: 'x', cwd: s.project, agent: 'codex', readOnly: true, writePaths: ['notes'] });
   assert.equal(cx.code, 'bad_request');
-  assert.match(cx.text, /write_paths is not available for agent "codex".*output_file/);
+  assert.match(cx.text, /write_paths and read_only exclude each other/);
   const ro = await workers().runWorker({ task: 'x', cwd: s.project, readOnly: true, writePaths: ['notes'] });
   assert.match(ro.text, /write_paths and read_only exclude each other/);
 });

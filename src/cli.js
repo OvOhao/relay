@@ -9,7 +9,7 @@
 //   relay remove <name>       (a Codex account's CODEX_HOME is left as it is)
 //   relay add-codex <name> <codexHome> --model <id>
 //                             register an existing Codex CLI login (CODEX_HOME=<codexHome> codex login) as a
-//                             read-only worker for relay_run's agent "codex"
+//                             worker for relay_run's agent "codex" (reviews, or code writing with scope / write_paths)
 //   relay max-jobs <name> <1-6|default>
 //                             the most jobs that worker runs at once (accounts.json maxJobs); default = Settings' value
 //   relay connect | disconnect       wire Relay into Claude Code (hooks, tool, skill) or take it out again

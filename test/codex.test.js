@@ -96,13 +96,16 @@ test('codex events become transcript items; results, limits and auth failures ar
   assert.equal(codex.sessionIdFrom({ type: 'thread.started', thread_id: 't-1' }), 't-1');
   assert.deepEqual(p({ type: 'thread.started', thread_id: 't-1' }), [{ kind: 'init', account: 'cx', model: 'gpt-x' }]);
   const cmd = { id: 'i0', type: 'command_execution', command: 'rg --files' };
-  assert.deepEqual(p({ type: 'item.started', item: cmd }), [{ kind: 'tool', account: 'cx', name: 'Bash', summary: 'rg --files', input: { command: 'rg --files' } }]);
-  assert.deepEqual(p({ type: 'item.completed', item: cmd }), [], 'one tool item per command');
+  assert.deepEqual(p({ type: 'item.started', item: cmd }), [{ kind: 'tool', account: 'cx', name: 'Bash', summary: 'rg --files', id: 'i0', input: { command: 'rg --files' } }]);
+  assert.deepEqual(p({ type: 'item.completed', item: { ...cmd, exit_code: 2, aggregated_output: 'a\nb\n' } }), [{ kind: 'tool_result', account: 'cx', id: 'i0', error: false, text: '', exitCode: 2, tail: 'a\nb' }], 'one tool item per command; its end gives the exit code and last lines');
+  assert.deepEqual(p({ type: 'item.completed', item: cmd }), [], 'and only once');
   assert.deepEqual(p({ type: 'item.completed', item: { id: 'i1', type: 'agent_message', text: 'The report.' } }), [{ kind: 'text', account: 'cx', text: 'The report.' }]);
   assert.deepEqual(p({ type: 'item.completed', item: { id: 'i2', type: 'file_change', changes: [{ path: '/p/a.txt', kind: 'add' }] } }), [{ kind: 'tool', account: 'cx', name: 'Edit', summary: '/p/a.txt', input: { file_path: '/p/a.txt' } }]);
   assert.equal(p({ type: 'item.completed', item: { id: 'i3', type: 'mcp_tool_call', server: 's', tool: 't', arguments: {} } })[0].name, 'mcp__s__t');
   assert.equal(p({ type: 'item.completed', item: { id: 'i4', type: 'error', message: 'Model metadata not found' } })[0].kind, 'notice');
   assert.deepEqual(p({ type: 'turn.completed', usage: {} }), [{ kind: 'result', account: 'cx', ok: true }]);
+  assert.deepEqual(p({ type: 'turn.completed', usage: { input_tokens: 1200, cached_input_tokens: 1000, output_tokens: 80, reasoning_output_tokens: 30 } })[0],
+    { kind: 'usage', account: 'cx', tokens: { input: 1200, cached: 1000, output: 80, reasoning: 30, costUsd: 0, calls: 1 } }, 'the turn\'s token usage');
   assert.deepEqual(p({ type: 'unknown.future' }), []);
 
   // an `error` stands in for the result until the turn ends, and never replaces a finished turn
@@ -130,13 +133,17 @@ test('codex events become transcript items; results, limits and auth failures ar
   assert.equal(codex.rowsFromRateLimits({ primary: { usedPercent: 60, windowDurationMins: 10080 }, secondary: null }).session, null, 'Pro: a weekly window only');
 });
 
-test('agent "codex" refuses a job that is not read-only, and a Claude thread cannot move to Codex', async () => {
+test('agent "codex" refuses a job that changes files without scope or write_paths, and a Claude thread cannot move to Codex', async () => {
   const s = sandbox({}, [['lead', { desktop: true }], ['w1'], ['cx1', CX]]);
   const { runWorker } = require(`${SRC}/core/workers`);
   const r = await runWorker({ task: 'review', cwd: s.project, agent: 'codex' });
   assert.equal(r.ok, false);
   assert.equal(r.code, 'bad_request');
-  assert.match(r.text, /read-only/);
+  assert.match(r.text, /scope.*write_paths.*read_only: true/);
+  const net = await runWorker({ task: 'review', cwd: s.project, agent: 'codex', readOnly: true, network: true });
+  assert.equal(net.code, 'bad_request', 'network is for write-capable Codex jobs');
+  const netClaude = await runWorker({ task: 'x', cwd: s.project, network: true, scope: ['.'] });
+  assert.equal(netClaude.code, 'bad_request', 'and only for Codex');
   const m = await runWorker({ task: 'review', cwd: s.project, agent: 'codex', readOnly: true, model: 'opus' });
   assert.equal(m.code, 'bad_request');
   assert.match(m.text, /Claude model/);
@@ -177,7 +184,8 @@ test('a read-only codex job: preflight with the same profile, report, verified s
   assert.equal(run.dashC, s.project);
   assert.equal(memory.getThread(s.project, 'audit').provider, 'codex');
   assert.match(memory.ledgerText(s.project), /cx1 \(codex gpt-test\)/);
-  assert.match(statusText(), /cx1 \[codex worker, read-only jobs only/);
+  assert.match(statusText(), /cx1 \[codex worker \(agent: "codex": reviews with read_only, or code writing with scope/);
+  assert.match(r.text, /Commands run:/);
 
   const again = await runWorker({ task: 'and the other file?', cwd: s.project, readOnly: true, thread: 'audit' });
   assert.equal(again.ok, true, again.text);

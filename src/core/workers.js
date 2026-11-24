@@ -98,6 +98,69 @@ function gitState(cwd, here = false) {
     });
   });
 }
+// The commit HEAD points at, or null (no git, no commit yet).
+function gitHead(cwd) {
+  return new Promise((resolve) => {
+    execFile('git', ['-C', cwd, 'rev-parse', '--verify', '-q', 'HEAD'], { timeout: 15000, windowsHide: true }, (err, out) => resolve(err ? null : String(out).trim() || null));
+  });
+}
+// `git diff --stat` of `paths` (relative to cwd) since `base` (a commit; null: against the index), at most 80 lines.
+// Untracked files are not in it (the changed-file list names them). '' when git has nothing to say.
+function gitDiffStat(cwd, base, paths) {
+  const list = (paths || []).slice(0, 500);
+  if (!list.length) return Promise.resolve('');
+  return new Promise((resolve) => {
+    execFile('git', ['-C', cwd, 'diff', '--stat=120', ...(base ? [base] : []), '--', ...list], { timeout: 20000, windowsHide: true, maxBuffer: 4e6 }, (err, out) => {
+      if (err) return resolve('');
+      const lines = String(out).replace(/\s+$/, '').split('\n').filter(Boolean);
+      resolve(lines.length > 80 ? [...lines.slice(0, 79), `… (${lines.length - 80} more lines)`, lines[lines.length - 1]].join('\n') : lines.join('\n'));
+    });
+  });
+}
+// The files a job changed, as its record keeps them: [{ path (relative to cwd), kind }], at most 200, with the total.
+function changesMeta(cwd, changes) {
+  if (!changes || !changes.length) return {};
+  const list = changes.slice(0, 200).map((c) => ({ path: path.relative(cwd, c.abs).split(path.sep).join('/'), kind: c.kind }));
+  return { changes: list, ...(changes.length > 200 ? { changesTotal: changes.length } : {}) };
+}
+// The commands kept in the job record: every failing one (up to 15) and the last ones, in order, at most 30.
+function pickCommandResults(all) {
+  const keep = new Set();
+  let failing = 0;
+  all.forEach((c, i) => { if (c.exitCode !== 0 && failing < 15) { keep.add(i); failing++; } });
+  for (let i = all.length - 1; i >= 0 && keep.size < 30; i--) keep.add(i);
+  return [...keep].sort((a, b) => a - b).map((i) => ({ ...all[i], index: i + 1 })).map((c) => ({ ...c, tail: clip(c.tail, 3000) }));
+}
+// A write-capable Codex job's sandbox (backends/codex.js): { write, readOnly, network }, absolute paths.
+// write_paths: the folder each one names (its literal part: the folder itself when it exists, else the nearest folder
+// above it that does, so the worker can create it); a glob from the top (e.g. "*.md") or a plain scope: the whole job
+// folder. readOnly: the project's protected paths (literal part) inside the job folder, which the sandbox then refuses
+// to write. Relay's checks afterwards still judge every change.
+function codexSandboxFor({ cwd, writeOnly = [], config, network = false }) {
+  const root = path.resolve(cwd);
+  const nearestDir = (abs) => {
+    let p = abs;
+    while (within(p, root) && p !== root) {
+      try { if (fs.statSync(p).isDirectory()) return p; } catch { /* not there yet */ }
+      p = path.dirname(p);
+    }
+    return root;
+  };
+  let write = [root];
+  if (writeOnly.length) {
+    const dirs = writeOnly.map((w) => { const lit = project.literalPrefix(w); return lit ? nearestDir(path.resolve(root, lit)) : root; });
+    write = dirs.includes(root) ? [root] : [...new Set(dirs)];
+  }
+  const readOnly = [];
+  for (const p of (config && config.protected) || []) {
+    if (p.appendOnly) continue; // new files may be added there: the checks afterwards judge it
+    const lit = project.literalPrefix(p.pattern);
+    if (!lit) continue;
+    const abs = path.resolve(config.root || root, lit);
+    if (within(abs, root) && abs !== root) readOnly.push(abs);
+  }
+  return { write, readOnly: [...new Set(readOnly)], network: !!network };
+}
 // cwd's path inside its git repository ("" at the top, "sub/dir/" below it); null = not a git project.
 function gitPrefix(cwd) {
   return new Promise((resolve) => {
@@ -113,10 +176,15 @@ function gitPathAbs(cwd, prefix, rel) {
 
 // isolated: an independent review or audit; the worker gets no project ledger (no other workers' results).
 // hidePaths / writePaths / protectedPaths / outputFile: the job's path rules, told to the worker (Relay enforces them).
+// What a Codex worker is told about its sandbox (a write job) and how to end its report (every Codex job).
+const codexSandboxNote = ({ write, network }) => `Your shell commands run in Codex's sandbox: you can write only inside ${write.map((w) => (w === '.' ? 'the current folder' : w)).join(', ')} (writes elsewhere are refused), your home folder is unreadable, and the network is ${network ? 'ON (this job asked for it: downloads and package installs work; ssh only with keys you can read, and ~/.ssh is in your unreadable home)' : 'OFF (no ssh, no package downloads; say so in your report if the task needs them)'}. If the folder already holds changes from an earlier attempt of this same job (Relay starts a Codex job again from its beginning after an account switch), continue from them instead of redoing them.`;
+const CODEX_REPORT = 'End your final reply with a short, factual summary under these headings: "What changed" (each file, one line on what and why), "Commands run" (every test, script or build that matters, each with its exit code), and "Outputs" (where results, logs and run ids are). A Claude worker may analyse your results next from this summary and the files themselves, so do not paste long outputs: give paths.';
 const ISOLATED_NOTE = 'This is an ISOLATED job (an independent review or audit): Relay gives you no project ledger and no results or conclusions of other workers, and you must not look for them (not in Relay\'s files either). Form your own judgment from the material itself.';
 // handoff: { note, n } when this is the first prompt of a new session that continues a thread whose context was full.
 // claudeDefault: a Claude job in Claude Code's "default" permission mode (read-only jobs): told what that mode refuses.
-function buildPrompt({ task, context, ledger, resumed, scopes = null, isolated = false, readOnly = false, hidePaths = null, writePaths = null, protectedPaths = null, outputFile = '', handoff = null, claudeDefault = false, watchProject = false }) {
+// codexInfo: a Codex job ({ write: [folders it may write, relative], network }; write empty for a read-only job): told
+// what its sandbox allows, and how to end its report (a follow-up job, `then`, reads it).
+function buildPrompt({ task, context, ledger, resumed, scopes = null, isolated = false, readOnly = false, hidePaths = null, writePaths = null, protectedPaths = null, outputFile = '', handoff = null, claudeDefault = false, watchProject = false, codexInfo = null }) {
   const limit = readOnly
     ? `This job is READ-ONLY: do not create, change or delete any file in the project, neither with edit tools (they are disabled) nor with shell commands (no redirects, no python or other scripts that write)${outputFile ? '; Relay writes the report file itself' : ''}. ${claudeDefault
       ? 'It runs in Claude Code\'s "default" permission mode, where nobody can approve a request: reading files outside the current folder, writing anywhere (also /tmp), and shell commands that are neither read-only nor in the allowed list (Relay\'s Settings, the project\'s health_checks) are refused. Keep commands simple (one command per call; `cmd; echo $?` counts as two), and when a call you need is refused, say exactly which in your report instead of trying variants.'
@@ -131,6 +199,8 @@ function buildPrompt({ task, context, ledger, resumed, scopes = null, isolated =
     hidePaths && hidePaths.length ? `These paths are OFF-LIMITS for this job: ${hidePaths.join(', ')} (relative to the current folder). Do not read, open, search, list or quote them in any way, also not with shell commands. Relay checks the job's tool calls afterwards and reports any access as an isolation breach. Shell commands run in a sandbox that cannot read them; in it, HTTP(S) works but ssh and other direct network connections do not, and files can only be written inside the current folder.` : '',
     protectedPaths && protectedPaths.length ? `Protected by the project's rules, never change, move or delete: ${protectedPaths.join(', ')}. A change there makes Relay fail the job.` : '',
     outputFile ? `Relay saves your final report to ${outputFile} itself when you finish: do not write that file yourself; put the complete content (Markdown) in your final reply.` : '',
+    codexInfo && codexInfo.write && codexInfo.write.length ? codexSandboxNote(codexInfo) : '',
+    codexInfo ? CODEX_REPORT : '',
   ].filter(Boolean);
   if (resumed) {
     return [
@@ -325,7 +395,7 @@ function checkFlags(checks, capSec) {
 
 async function runWorker({
   task, context = '', cwd, thread = '', readOnly = false, model = '', effort = '', title = '', account = '', scope = null, preset = '', agent = '',
-  isolated = false, hidePaths = null, writePaths = null, outputFile = '', overwrite = false, priority = '',
+  isolated = false, hidePaths = null, writePaths = null, outputFile = '', overwrite = false, priority = '', network = false, then = null,
   onProgress = () => {}, signal = null, validateOnly = false, wake = null, jobId = '', background = false, limitReport = false,
 }) {
   if (!task || !String(task).trim()) return { ok: false, code: 'bad_request', text: 'relay_run needs a task.' };
@@ -351,8 +421,18 @@ async function runWorker({
     return { ok: false, code: 'bad_request', text: `Thread "${thread}" runs on ${provider}; it cannot continue on ${wantAgent}. Use another thread name for a ${wantAgent} job.` };
   }
   const codex = provider === 'codex';
-  if (codex && !readOnly) {
-    return { ok: false, code: 'bad_request', text: 'Codex workers only take read-only jobs: pass read_only: true (reviews, audits, investigation). Nothing was started.' };
+  const given = (v) => (Array.isArray(v) ? v : [v]).some((x) => x != null && String(x).trim() !== '');
+  // A Codex job changes files only when it says what it changes (scope or write_paths): it then runs with a writable
+  // sandbox limited to those folders inside cwd; otherwise it is read-only (reviews, audits).
+  if (codex && !readOnly && !given(scope) && !given(writePaths)) {
+    return { ok: false, code: 'bad_request', text: 'A Codex job that changes files must say what it changes: pass scope (the folders it changes, relative to cwd) or write_paths; or read_only: true for a review or audit. Nothing was started.' };
+  }
+  if (network && !codex) return { ok: false, code: 'bad_request', text: 'network only applies to agent "codex" (a Claude worker\'s network follows Claude Code\'s own settings). Nothing was started.' };
+  if (network && readOnly) return { ok: false, code: 'bad_request', text: 'network is for write-capable Codex jobs (with scope or write_paths); a read-only Codex job keeps its sandbox as it is. Nothing was started.' };
+  // A follow-up job (then) is checked now, exactly as if it were started on its own (core/followup.js).
+  if (then != null && !wake) {
+    const ft = await require('./followup').checkThen(then, { cwd, parentTitle: title || deriveTitle(task) });
+    if (ft.error) return { ok: false, code: 'bad_request', text: ft.error };
   }
   if (codex && model && require('./backends').getBackend('codex').isClaudeModel(model)) {
     return { ok: false, code: 'bad_request', text: `"${model}" is a Claude model; for a Codex job omit model (the account's own is used) or give a Codex model id.` };
@@ -402,7 +482,6 @@ async function runWorker({
   const hide = [...new Set([...hp.list, ...isoHide.inCwd])];
   const writeOnly = wp.list;
   if (writeOnly.length) {
-    if (codex) return bad('write_paths is not available for agent "codex": Codex workers only run read-only jobs. To keep a Codex review as a file, pass output_file instead: Relay writes the report there itself.');
     if (readOnly) return bad('write_paths and read_only exclude each other: read_only changes nothing; write_paths lets the worker change files only under those paths. Pass one of them.');
     for (const w of writeOnly) {
       const rel = path.relative(config.root || cwd, path.join(cwd, w)).split(path.sep).join('/');
@@ -448,12 +527,12 @@ async function runWorker({
     }
   }
   // relay_start: the request is checked exactly as relay_run checks it, then runs later in a background process.
-  if (validateOnly) return { ok: true, code: 'valid', provider, priority: prio, healthWarning: hc.warning || '', thread: thread || '', title: clip(String(title || '').replace(/\s+/g, ' ').trim(), 60) || deriveTitle(task) };
+  if (validateOnly) return { ok: true, code: 'valid', provider, priority: prio, healthWarning: hc.warning || '', thread: thread || '', title: clip(String(title || '').replace(/\s+/g, ' ').trim(), 60) || deriveTitle(task), ...(then ? { then: true } : {}) };
 
   const runId = `${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
-  const given = clip(String(title || '').replace(/\s+/g, ' ').trim(), 60);
-  const ledgerTitle = given || clip(task, 120);
-  const run = { provider, priority: prio, preset: usedPresets.length ? usedPresets.map((p) => p.name).join(', ') : null, project: path.basename(cwd) || cwd, cwd, scopes: scopes ? scopes.map((s) => path.relative(cwd, s)) : null, thread: thread || '', title: given || deriveTitle(task), kind: 'worker', status: 'running', account: null, lastLine: '', startedAt: Date.now(), writes: !readOnly || !!out, jobId: jobId || (wake && wake.jobId) || null, workerPid: null };
+  const givenTitle = clip(String(title || '').replace(/\s+/g, ' ').trim(), 60);
+  const ledgerTitle = givenTitle || clip(task, 120);
+  const run = { provider, priority: prio, preset: usedPresets.length ? usedPresets.map((p) => p.name).join(', ') : null, project: path.basename(cwd) || cwd, cwd, scopes: scopes ? scopes.map((s) => path.relative(cwd, s)) : null, thread: thread || '', title: givenTitle || deriveTitle(task), kind: 'worker', status: 'running', account: null, lastLine: '', startedAt: Date.now(), writes: !readOnly || !!out, jobId: jobId || (wake && wake.jobId) || null, workerPid: null };
   const tick = () => memory.writeRun(runId, { ...run, updatedAt: Date.now() });
 
   // Several jobs share one project folder: a job only waits for another when both named the files they change
@@ -511,6 +590,7 @@ async function runWorker({
   let shareTimer = null;
 
   let engine = null;
+  let codexSandbox = null;
   const files = new Set();
   const commands = [];
   const toolCalls = []; // { name, id, input }: checked against hide_paths after the run
@@ -527,7 +607,11 @@ async function runWorker({
   let modelUsed = '';
   let gitBefore = null;
   let fpBefore = null;
+  let headBefore = null; // a write-capable Codex job: the commit it started from (its git diff --stat)
   let preflight = null;
+  let tokens = null; // the provider's token usage over every run of this call (core/tokens.js)
+  const cmdResults = []; // a Codex job's commands with their exit codes and last output lines (a follow-up's input)
+  const toolById = new Map();
   // Context handoff state: how full the session is, the chain of sessions this thread had, the handoffs made now.
   const hs = store.loadSettings();
   const handoffAt = Number(hs.handoffAt) > 0 && Number(hs.handoffAt) <= 1 ? Number(hs.handoffAt) : 0.7;
@@ -585,7 +669,11 @@ async function runWorker({
       if (codex && wake.account) engine.filter = (a) => isWorker(a) && a.name === wake.account;
     }
 
+    // A write-capable Codex job's sandbox: writable folders (write_paths' folders, else the whole job folder: a scope
+    // is a lock, not a rule, as for Claude jobs), protected paths back to read under them, the network as asked.
+    if (codex && !readOnly) codexSandbox = codexSandboxFor({ cwd, writeOnly, config, network: !!network });
     const promptBase = {
+      codexInfo: codex ? { write: codexSandbox ? codexSandbox.write.map((w) => path.relative(cwd, w).split(path.sep).join('/') || '.') : [], network: !!network } : null,
       context: String(context || ''), scopes: run.scopes,
       isolated: isolatedJob, readOnly: !!readOnly, claudeDefault: !!readOnly && !codex, hidePaths: hide, writePaths: writeOnly, outputFile: out ? out.rel : '',
       protectedPaths: readOnly ? null : config.protected.map((p) => `${p.pattern}${p.appendOnly ? ' (new files may be added)' : ''}`),
@@ -623,10 +711,12 @@ async function runWorker({
     if (shareTimer.unref) shareTimer.unref();
     const snapT0 = Date.now();
     gitBefore = await gitState(cwd);
-    if (codex) fpBefore = await folderFingerprint(cwd, { log: fpLog });
+    if (codex && readOnly) fpBefore = await folderFingerprint(cwd, { log: fpLog });
+    if (codexSandbox && gitBefore) headBefore = await gitHead(cwd);
     // What changed is needed for write_paths, protected paths (write jobs) and the post checks.
     // A read-only Claude job: to see whether it changed the folder anyway (an allowed shell command can write).
-    if (writeOnly.length || (!readOnly && config.protected.length) || (config.postChecks.length && (!readOnly || out)) || (readOnly && !codex)) snapBefore = await project.snapshot(cwd, config, { log: fpLog });
+    // (A write-capable Codex job always: what it changed is the follow-up's input and is judged as for a Claude job.)
+    if (writeOnly.length || (!readOnly && config.protected.length) || (config.postChecks.length && (!readOnly || out)) || (readOnly && !codex) || codexSandbox) snapBefore = await project.snapshot(cwd, config, { log: fpLog });
     snapshotMs = Date.now() - snapT0;
     engine.on('preflight', (p) => { preflight = p; });
     engine.on('carried', (c) => { if (carriedLog.length < 20) carriedLog.push(c); });
@@ -667,12 +757,20 @@ async function runWorker({
         if (it.window) ctx.window = (it.windows && modelUsed && it.windows[modelUsed]) || it.window; // the session's model, else the largest
         return;
       }
+      if (it.kind === 'usage') { tokens = require('./tokens').add(tokens, it.tokens); return; } // every run counts, the note's too
       if (phase !== 'work') { if (it.kind === 'text' || it.kind === 'tool') { noteItems.push({ kind: it.kind, text: it.text || '' }); noteText = pickReport(noteItems).text; } return; }
       if (it.kind === 'init' && it.model) { modelUsed = it.model; run.model = it.model; }
       if (it.kind === 'tool_result' && it.error && it.id) failedTools.add(it.id);
+      // a command's exit code and last output lines (Codex reports both): kept for a follow-up job's input
+      if (it.kind === 'tool_result' && it.exitCode !== undefined && cmdResults.length < 500) {
+        const call = it.id ? toolById.get(it.id) : null;
+        cmdResults.push({ command: clip(String((call && call.input && call.input.command) || (call && call.summary) || '?'), 400), exitCode: it.exitCode, tail: String(it.tail || '') });
+        if (cmdResults.length > 400) cmdResults.splice(0, 100);
+      }
       if ((it.kind === 'text' || it.kind === 'tool' || it.kind === 'result') && runItems.length < 50000) runItems.push({ kind: it.kind, text: it.kind === 'text' ? it.text : '' });
       if (it.kind === 'tool') {
         if (toolCalls.length < 20000) toolCalls.push({ name: it.name, id: it.id || null, input: it.input || {} });
+        if (it.id && toolById.size < 5000) toolById.set(it.id, it);
         run.lastLine = `${it.name} ${it.summary}`;
         if (EDIT_TOOLS.has(it.name) && it.summary) files.add(it.summary);
         if (it.name === 'Bash' && it.summary) commands.push(it.summary);
@@ -726,12 +824,15 @@ async function runWorker({
       if (!readOnly) for (const p of config.protected) if (!p.appendOnly) deniedTools.push(...project.pathRules('Edit', config.root, p.pattern), ...project.pathRules('Write', config.root, p.pattern));
     }
     // read-only: Codex needs 'plan' (its read-only profile); Claude runs in 'default' with every edit tool denied.
-    const permissionMode = readOnly ? (codex ? 'plan' : 'default') : writeOnly.length ? 'default' : now.permissionMode;
+    // (A write-capable Codex job: any mode but 'plan'; its sandbox, not the mode, says what it may write.)
+    const permissionMode = readOnly ? (codex ? 'plan' : 'default') : writeOnly.length || codex ? 'default' : now.permissionMode;
     const systemText = [...usedPresets.map((p) => p.text), project.rulesPrompt(config), config.localCompute && !codex ? require('./localcompute').PROMPT_LINE : ''].filter(Boolean).join('\n\n---\n\n');
     // The lock-free check's read-only phase: Claude Code's "default" mode with every edit tool denied (as a read-only
     // job: the project's health_checks stay allowed); write access only once the folder lock is held.
     const roTools = { permissionMode: 'default', allowedTools: [...new Set([...allowedTools, ...(config.healthChecks || []).filter((c) => c && c.cmd).map((c) => `Bash(${String(c.cmd).trim()})`), ...wakeCmds.map((c) => `Bash(${c.trim()})`)])], deniedTools: [...new Set([...deniedTools, ...EDIT_TOOLS])] };
-    const sendWork = (p) => { runItems = []; const perms = roPhase ? roTools : { permissionMode, allowedTools, deniedTools }; return engine.send({ prompt: p, cwd, ...perms, appendSystemPrompt: systemText, hidePaths: hiddenAbs, isolated: isolatedJob, hidden: true }); };
+    // A Codex job's read-only phase (a lock-free wake check) runs read-only ('plan', no writable sandbox).
+    const roCodex = { permissionMode: 'plan', allowedTools: [], deniedTools: [] };
+    const sendWork = (p) => { runItems = []; const perms = roPhase ? (codex ? roCodex : roTools) : { permissionMode, allowedTools, deniedTools }; return engine.send({ prompt: p, cwd, ...perms, appendSystemPrompt: systemText, hidePaths: hiddenAbs, isolated: isolatedJob, sandbox: roPhase ? null : codexSandbox, hidden: true }); };
     // Hands the thread to a new session: asks the old one for a handoff note (or builds one from what Relay kept),
     // saves it under Relay's home, and clears the session so the next send starts a new one.
     const handOff = async (reason, at) => {
@@ -747,7 +848,7 @@ async function runWorker({
       // a lost session (nowhere to resume it) cannot write a note: Relay builds one from the thread's reports and ledger
       // (so does a check that moved to another provider: the old session lives on the limited one)
       if (oldSid && reason !== 'lost' && reason !== 'provider' && !(signal && signal.aborted)) {
-        await engine.send({ prompt: HANDOFF_PROMPT, cwd, permissionMode: codex ? permissionMode : 'default', allowedTools: [], deniedTools: [...new Set([...deniedTools, ...EDIT_TOOLS])], appendSystemPrompt: systemText, hidePaths: hiddenAbs, isolated: isolatedJob, hidden: true });
+        await engine.send({ prompt: HANDOFF_PROMPT, cwd, permissionMode: codex ? 'plan' : 'default', allowedTools: [], deniedTools: [...new Set([...deniedTools, ...EDIT_TOOLS])], appendSystemPrompt: systemText, hidePaths: hiddenAbs, isolated: isolatedJob, hidden: true });
         if (engine.status !== 'error' && !engine.stopped) note = String(noteText || '').trim();
       }
       phase = 'work';
@@ -842,9 +943,17 @@ async function runWorker({
   const sharedList = shared.length ? `${shared.slice(0, 5).map((t) => `"${clip(t, 40)}"`).join(', ')}${shared.length > 5 ? ` (+${shared.length - 5} more)` : ''}` : '';
 
   const acct = engine.account && store.get(engine.account);
-  // Codex (read-only): the folder must be unchanged, and the session must show the read-deny profile was applied.
+  // The provider's token usage of this call, for relay_status's 24-hour totals (the job record keeps it in meta).
+  if (tokens) require('./tokens').record({ provider, account: engine.account || '', jobId: jobId || (wake && wake.jobId) || '', tokens });
+  // Codex: the session must show the profile Relay gave was applied (read-only, or the write job's sandbox); a
+  // read-only job's folder must also be unchanged.
   let guard = null;
   let sandboxCheck = null;
+  const verifySession = () => {
+    if (!(acct && engine.sessionId)) return { status: 'unverifiable', text: 'the run left no session' };
+    try { return require('./backends').getBackend('codex').verifyRun(acct, engine.sessionId, { sandbox: codexSandbox }); } catch (e) { return { status: 'unverifiable', text: e.message }; }
+  };
+  if (codex && codexSandbox && !(preflight && !preflight.ok) && engine.sessionId) sandboxCheck = verifySession();
   if (codex && fpBefore !== null && !(preflight && !preflight.ok)) {
     // Two fingerprints made differently (git ls-files on one side, a walk on the other) or an incomplete one are
     // never compared file by file: the after one is retaken in the before one's way, else the comparison is unverifiable.
@@ -852,12 +961,19 @@ async function runWorker({
     const after = await take();
     const cmp = after ? await project.comparableAfter(fpBefore, after, async (o) => (await take(o)) || { info: { mode: 'failed' } }) : { after: null, unverifiable: 'the folder could not be read after the job' };
     guard = cmp.unverifiable ? { changes: [], unverifiable: cmp.unverifiable, complete: false } : { changes: fingerprintDiff(fpBefore, cmp.after), complete: true };
-    if (acct && engine.sessionId) {
-      try { sandboxCheck = require('./backends').getBackend('codex').verifyRun(acct, engine.sessionId); } catch (e) { sandboxCheck = { status: 'unverifiable', text: e.message }; }
-    } else {
-      sandboxCheck = { status: 'unverifiable', text: 'the run left no session' };
-    }
+    sandboxCheck = verifySession();
   }
+  // Settings' Bash(...) deny rules, checked on a Codex job's commands afterwards (Codex cannot be given them).
+  const deniedHits = codex ? require('./backends').getBackend('codex').deniedCommandHits(toolCalls.filter((t) => t.name === 'Bash').map((t) => (t.input && t.input.command) || ''), store.cleanAllowedTools(store.loadSettings().deniedTools).rules) : [];
+  const deniedMeta = deniedHits.length ? { deniedCommands: deniedHits } : {};
+  const deniedLine = deniedHits.length ? `[relay] DENIED_COMMAND: this Codex job ran commands that Settings' deny rules forbid (Codex cannot be given those rules, so Relay checks them afterwards; nothing was undone): ${deniedHits.slice(0, 10).map((h) => `\`${clip(h.command, 120)}\` (${h.rule})`).join('; ')}${deniedHits.length > 10 ? ` (+${deniedHits.length - 10} more)` : ''}.` : '';
+  // What a follow-up job (then) and the job record get about the run: tokens, commands with exit codes, the sandbox.
+  const runMeta = {
+    ...(tokens ? { tokens } : {}),
+    ...(cmdResults.length ? { commandResults: pickCommandResults(cmdResults) } : {}),
+    ...(codexSandbox ? { codexSandbox: { write: codexSandbox.write.map((w) => path.relative(cwd, w).split(path.sep).join('/') || '.'), network: !!codexSandbox.network } } : {}),
+    ...deniedMeta,
+  };
   const picked = pickReport(runItems);
   const report = picked.text;
   const who = acct ? label(acct) : 'a worker account';
@@ -908,6 +1024,7 @@ async function runWorker({
     try { cmpU = await compareFolder(); all = cmpU.all; } catch { return res; }
     if (cmpU.unverifiable) { res.lines.push(folderNoteFor(cmpU)); res.meta.folderCompare = { status: 'unverifiable', why: cmpU.unverifiable, ...(folderLog.length ? { log: folderLog } : {}) }; }
     const { mine } = project.attributeChanges(all, { area, own });
+    Object.assign(res.meta, changesMeta(cwd, mine));
     const j = project.judgeChanges(area && shared.length ? mine : all, { cwd, writePaths: writeOnly, config });
     const list = (xs) => `${xs.slice(0, 30).map((c) => `${c.rel} (${c.kind})`).join(', ')}${xs.length > 30 ? ` (+${xs.length - 30} more)` : ''}`;
     if (j.protectedHits.length) { res.flags.push('PROTECTED PATH CHANGED'); res.lines.push(`[relay] PROTECTED PATH CHANGED (project config ${config.file}): ${list(j.protectedHits)}. Nothing was reverted: check these files.`); }
@@ -933,6 +1050,11 @@ async function runWorker({
     return res;
   };
   const unfinished = cancelled || engine.status === 'error' ? await checkUnfinished() : { flags: [], lines: [], meta: {} };
+  if (cancelled || engine.status === 'error') {
+    Object.assign(unfinished.meta, runMeta);
+    if (deniedHits.length) { unfinished.flags.push('DENIED_COMMAND'); unfinished.lines.push(deniedLine); unfinished.meta.flags = [...unfinished.flags]; }
+    if (codexSandbox && unfinished.meta.changes && unfinished.meta.changes.length) { const ds = await gitDiffStat(cwd, headBefore, unfinished.meta.changes.map((c) => c.path)); if (ds) unfinished.meta.diffStat = ds; }
+  }
   const unfinishedText = unfinished.lines.length ? `\n\n${unfinished.lines.join('\n')}` : '';
   const unfinishedFlags = unfinished.flags.length ? ` [${unfinished.flags.join(', ')}]` : '';
   // keep the panel's numbers fresh, in the background (not while the window is closing: nothing may outlive it)
@@ -991,7 +1113,7 @@ async function runWorker({
   // The read-only guard. A Codex file-change event is always the job's own and fails it. A folder change fails it too,
   // unless other jobs that may write ran in the folder at the same time AND the session file shows the read-only
   // profile on every turn (verified): then the change is theirs, reported as concurrent changes. Unverified: it fails.
-  const codexEdits = codex ? toolCalls.filter((t) => EDIT_TOOLS.has(t.name)).map((t) => String((t.input && t.input.file_path) || '')).filter(Boolean) : [];
+  const codexEdits = codex && readOnly ? toolCalls.filter((t) => EDIT_TOOLS.has(t.name)).map((t) => String((t.input && t.input.file_path) || '')).filter(Boolean) : [];
   const guardConcurrent = !!(guard && guard.changes.length && !codexEdits.length && shared.length && sandboxCheck && sandboxCheck.status === 'ok');
   if (guardConcurrent) {
     guard.concurrent = true;
@@ -1011,8 +1133,8 @@ async function runWorker({
     keepSession('guard violation');
     ledger({ thread, account: `${who} (codex)`, title: ledgerTitle, summary: `FAILED (guard_violation): ${clip(why, 600)}`, files: [...files], ok: false });
     return {
-      ok: false, code: 'guard_violation', account: who, accountName: engine.account || null, files: [...files], sessionId: engine.sessionId, sandbox: sandboxCheck, guard,
-      text: [`[relay] Codex worker ${who} FAILED the read-only guard: ${why}. Nothing was rolled back; check the folder.`, '', 'Its report (treat with care):', report || '(no text)'].join('\n'),
+      ok: false, code: 'guard_violation', account: who, accountName: engine.account || null, files: [...files], sessionId: engine.sessionId, sandbox: sandboxCheck, guard, meta: { ...rulesMeta, ...runMeta },
+      text: [`[relay] Codex worker ${who} FAILED the ${codexSandbox ? 'sandbox check' : 'read-only guard'}: ${why}. Nothing was rolled back; check the folder.`, '', 'Its report (treat with care):', report || '(no text)'].join('\n'),
     };
   }
 
@@ -1026,6 +1148,8 @@ async function runWorker({
   let { mine: changes, others: concurrent } = project.attributeChanges(allChanges, { area, own });
   // A read-only Codex job verified read-only on every turn changed nothing in the folder itself.
   if (guardConcurrent) { changes = []; concurrent = allChanges; }
+  // A write-capable Codex job: `git diff --stat` of what it changed, since the commit it started from.
+  const diffStat = codexSandbox && changes.length ? await gitDiffStat(cwd, headBefore, changes.map((c) => path.relative(cwd, c.abs).split(path.sep).join('/'))) : '';
   const judged = project.judgeChanges(area && shared.length ? changes : allChanges, { cwd, writePaths: writeOnly, config: readOnly ? null : config });
   const concurrentProtected = concurrent.filter((c) => !readOnly && project.isProtected(config, c.abs, { kind: c.kind })).length;
   // A read-only Claude job that changed the folder (edit tools are denied; an allowed shell command can still write).
@@ -1071,13 +1195,14 @@ async function runWorker({
     ledger({ thread, account: who, title: ledgerTitle, summary: `FAILED (${flags.join(', ')}): ${clip(why, 800)}`, files: [...files], ok: false, flags, ...(failedSummary ? { relaySummary: failedSummary } : {}), ...concurrentMeta });
     return {
       ok: false, code: judged.protectedHits.length ? 'protected_changed' : 'write_violation', account: who, accountName: engine.account || null, files: [...files], sessionId: engine.sessionId,
-      meta: { ...rulesMeta, ...lockMeta, flags, relaySummary: failedSummary, summaryNote: failedNote, ...concurrentMeta, ...violationsMeta([...judged.protectedHits, ...judged.outside]) },
+      meta: { ...rulesMeta, ...lockMeta, ...runMeta, ...changesMeta(cwd, changes), ...(diffStat ? { diffStat } : {}), flags: [...flags, ...(deniedHits.length ? ['DENIED_COMMAND'] : [])], relaySummary: failedSummary, summaryNote: failedNote, ...concurrentMeta, ...violationsMeta([...judged.protectedHits, ...judged.outside]) },
       text: [
         `[relay] worker ${who} FAILED · ${flags.join(' · ')}: ${why}.`,
         area && shared.length
           ? 'Nothing was reverted: check these files. (Other jobs ran in this folder at the same time, so only changes inside this job\'s scope or to files its own edit tool calls named were counted.)'
           : 'Nothing was reverted: check these files. (A job working in the same folder at the same time can also have made a change listed here.)',
         ...(concurrentNote ? [concurrentNote] : []),
+        ...(deniedLine ? [deniedLine] : []),
         '', 'Its report:', report || '(no text)',
       ].join('\n'),
     };
@@ -1096,6 +1221,7 @@ async function runWorker({
 
   const flags = [];
   if (roChanges.length) flags.push('READ_ONLY_VIOLATED');
+  if (deniedHits.length) flags.push('DENIED_COMMAND');
   const roList = roChanges.slice(0, 30).map((c) => `${path.relative(cwd, c.abs).split(path.sep).join('/')} (${c.kind})`).join(', ') + (roChanges.length > 30 ? ` (+${roChanges.length - 30} more)` : '');
   // hide_paths: did the worker touch a hidden path anyway? (a call refused by the deny rules is only "blocked")
   const scan = project.scanBreach(toolCalls.map((t) => ({ ...t, error: !!(t.id && failedTools.has(t.id)) })), { cwd, hidePaths: hide });
@@ -1153,7 +1279,8 @@ async function runWorker({
     ...(carriedLog.length ? { carried: carriedLog.map((c) => ({ account: c.account, bytes: c.bytes, at: c.at })) } : {}),
   });
   const meta = {
-    ...rulesMeta, ...lockMeta, flags, relaySummary, summaryNote, presets: usedPresets.map((p) => p.id), ...chain, priority: prio, ...concurrentMeta,
+    ...rulesMeta, ...lockMeta, flags, relaySummary, summaryNote, presets: usedPresets.map((p) => p.id), ...chain, priority: prio, ...concurrentMeta, ...runMeta,
+    ...(readOnly ? {} : changesMeta(cwd, changes)), ...(diffStat ? { diffStat } : {}),
     ...(hc.warning ? { healthWarning: hc.warning } : {}),
     ...(carriedLog.length ? { carried: carriedLog } : {}), ...(wakeInfo ? { wakeTiming: wakeInfo } : {}),
     ...(out ? { outputSaved, ...(relayReport ? { relayReport } : {}), ...(outputError ? { outputError } : {}) } : {}),
@@ -1167,7 +1294,10 @@ async function runWorker({
     : config.rules && config.rules.truncated ? `Note: the project rules file ${config.rules.file} is ${Math.round(config.rules.bytes / 1024)} KB; only its first 20 KB were given to the worker (it was told so).` : '';
   const presetLabel = usedPresets.length === 1 ? ` · preset "${usedPresets[0].id}"` : usedPresets.length ? ` · presets ${usedPresets.map((p) => `"${p.id}"`).join(', ')}` : '';
 
-  const codexLines = !codex ? [] : [
+  const codexLines = !codex ? [] : codexSandbox ? [
+    `Codex sandbox: writable ${runMeta.codexSandbox.write.join(', ')}, network ${codexSandbox.network ? 'on (asked for)' : 'off'}. Session check: ${sandboxCheck ? (sandboxCheck.status === 'ok' ? `verified (${sandboxCheck.text})` : `UNVERIFIED (${sandboxCheck.text})`) : 'not checked'}. Preflight canary check: ${preflight ? (preflight.ok ? 'passed' : 'failed') : 'not run'}.`,
+    ...(tokens ? [`Tokens: ${require('./tokens').fmt(tokens)}.`] : []),
+  ] : [
     `Read-only guard: ${guard ? (guardUnverified ? `UNVERIFIABLE folder comparison (${guard.unverifiable}); passed on the session check alone (verified read-only on every turn, no file changes of its own)` : guardConcurrent ? `passed: the folder changed only by other jobs running here at the same time (${guardOthers.length}; this session verified read-only)` : guard.complete ? 'job folder unchanged' : 'no change found, but the folder was too large to fingerprint completely') : 'not run'}. ` +
     `Sandbox: ${sandboxCheck ? (sandboxCheck.status === 'ok' ? `verified (${sandboxCheck.text})` : `UNVERIFIED (${sandboxCheck.text})`) : 'not checked'}. Preflight canary check: ${preflight ? (preflight.ok ? 'passed' : 'failed') : 'not run'}.`,
   ];
@@ -1183,6 +1313,7 @@ async function runWorker({
       ...carriedLog.map((c) => `[relay] The session moved to ${c.account}: Relay copied it there first (${c.bytes} bytes${c.files ? `, ${c.files} more files` : ''}, from ${c.from}).`),
       scan.breaches.length ? `[relay] ISOLATION BREACH: the worker touched paths it was told to stay out of (hide_paths): ${breachList(scan.breaches)}. Treat its independence as compromised.` : '',
       roChanges.length ? `[relay] READ_ONLY_VIOLATED: this read-only job changed the folder (no other job wrote here meanwhile): ${roList}. Nothing was reverted: check these files.` : '',
+      deniedLine,
       thread && !parked ? `Continue this line of work later with the same thread name; the worker remembers everything.` : '',
       '',
       shown || '(the worker returned no text)',
@@ -1236,7 +1367,7 @@ function statusText(cwd) {
     const fable = (u?.others || []).find((r) => /fable/i.test(r.label));
     const bits = [u?.session ? `${providerOf(a) === 'codex' ? 'session' : '5h'} window ${u.session.pct}% used` : '', u?.week ? `week ${u.week.pct}% used` : '', fable ? `Fable week ${fable.pct}% used` : ''].filter(Boolean).join(', ');
     const kind = a.desktop ? (isWorker(a) ? 'LEADER: this window; also takes jobs (switch "Leader takes jobs too" on)' : 'LEADER: this window, does not take jobs (switch "Leader takes jobs too" off)')
-      : providerOf(a) === 'codex' ? `codex worker, read-only jobs only (agent: "codex")${a.model ? `, model ${a.model}` : ''}` : 'worker';
+      : providerOf(a) === 'codex' ? `codex worker (agent: "codex": reviews with read_only, or code writing with scope / write_paths)${a.model ? `, model ${a.model}` : ''}` : 'worker';
     let extra = '';
     if (isWorker(a)) {
       const running = load.get(a.name) || 0;
@@ -1284,7 +1415,8 @@ function statusText(cwd) {
       const watching = blindNote || (j.probe ? `, ${j.probe.status === 'active' ? 'watched by its probe' : 'probe stopped, timer only'} (${j.probe.count || 0} probe run${j.probe.count === 1 ? '' : 's'}${j.probe.last && j.probe.last.counts ? `: ${['queued', 'running', 'ended'].filter((k) => j.probe.last.counts[k]).map((k) => `${j.probe.last.counts[k]} ${k}`).join(', ') || 'no run states'}` : ''})` : '');
       const st = j.state === 'parked' ? `PARKED${who}, wakes ${when(j.wakeAt / 1000)}${j.probe && j.probe.status === 'active' ? ' at the latest' : ''}${jobsMod.isOverdue(j) ? ` (WAKE OVERDUE by ${Math.round(jobsMod.overdueMs(j) / 60000)} min)` : ''}, checks so far ${j.wakes || 0}${watching}${j.noProgress ? `, ${j.noProgress} wake${j.noProgress === 1 ? '' : 's'} in a row without progress` : ''}`
         : `${j.state}${j.state === 'waiting for worker' && j.queuePos ? ` (#${j.queuePos} in line)` : ''}${who}`;
-      lines.push(`  - ${j.id} "${j.title || ''}" (${j.project || ''}): ${st} · priority ${pr}${j.handoffs ? ` · handed off (${j.handoffs})` : ''}${fl}`);
+      const chain = j.parentId ? ` · follow-up of ${j.parentId}` : j.request && j.request.then ? ` · then a ${(j.request.then.agent || 'claude')} job` : '';
+      lines.push(`  - ${j.id} "${j.title || ''}" (${j.project || ''}): ${st} · priority ${pr}${j.handoffs ? ` · handed off (${j.handoffs})` : ''}${chain}${fl}`);
     }
   }
   // Finished jobs Relay flagged (isolation breach, failed checks, protected path changed...) in the last 24 hours.
@@ -1319,6 +1451,8 @@ function statusText(cwd) {
     lines.push('', `Worker health${hRoot ? ` in ${hRoot}` : ' (latest check per worker)'} (relay_health checks again):`);
     lines.push(...(hLines.length ? hLines : ['  (not checked yet: run relay_health with this cwd)']));
   }
+  // The providers' own token counts of every worker run in the last 24 hours (core/tokens.js).
+  lines.push('', require('./tokens').statusLine());
   const seen = store.getLeaderSeen();
   if (seen && !seen.registered) lines.push(`  Note: this window is signed in as ${seen.email}, which is not in Relay's pool.`);
   if (cwd && path.isAbsolute(cwd)) {
@@ -1335,4 +1469,4 @@ function statusText(cwd) {
   return lines.join('\n');
 }
 
-module.exports = { runWorker, pickReport, statusText, buildPrompt, deriveTitle, cleanScopes, HANDOFF_PROMPT, fallbackNote, saveHandoffNote, handoffDir };
+module.exports = { runWorker, pickReport, statusText, buildPrompt, deriveTitle, cleanScopes, HANDOFF_PROMPT, fallbackNote, saveHandoffNote, handoffDir, codexSandboxFor, CODEX_REPORT };

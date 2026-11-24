@@ -123,7 +123,9 @@ function parseEvent(ev, acct) {
   }
   if (ev.type === 'result') {
     const window = contextWindowOf(ev);
-    return [...(window ? [{ kind: 'context', account, window, windows: contextWindows(ev) }] : []), { kind: 'result', account, ok: !ev.is_error, durationMs: ev.duration_ms, turns: ev.num_turns }];
+    // the run's token usage as the stream reports it (core/tokens.js), for the job record and relay_status
+    const used = require('../tokens').fromClaude(ev.usage, ev.total_cost_usd);
+    return [...(window ? [{ kind: 'context', account, window, windows: contextWindows(ev) }] : []), ...(used ? [{ kind: 'usage', account, tokens: used }] : []), { kind: 'result', account, ok: !ev.is_error, durationMs: ev.duration_ms, turns: ev.num_turns }];
   }
   return [];
 }
