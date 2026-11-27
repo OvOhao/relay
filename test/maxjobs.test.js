@@ -145,6 +145,11 @@ test('the panel API: max-jobs 1 to 6 or default, refused for a bad value and for
     const by = (n) => state.accounts.find((a) => a.name === n);
     assert.deepEqual([by('w1').maxJobs, by('w1').maxJobsEff, by('w1').cap.max, by('w1').cap.cap], [4, 4, 4, 4]);
     assert.deepEqual([by('w2').maxJobs, by('w2').maxJobsEff], [5, 5]);
+    const toggle = (name, on) => api('/api/accounts/takes-jobs', { name, on });
+    assert.equal((await toggle('w2', 'false')).status, 400);
+    assert.equal((await toggle('unknown', false)).status, 400);
+    assert.equal((await toggle('w2', false)).status, 200);
+    assert.equal(s.store.get('w2').acceptsJobs, false);
     const cleared = await api('/api/accounts/max-jobs', { name: 'w2', maxJobs: null });
     assert.deepEqual([cleared.maxJobs, cleared.maxJobsEff], [null, 3], 'back to Settings');
     assert.equal(s.store.get('w2').maxJobs, undefined);
@@ -193,4 +198,31 @@ test('relay max-jobs <name> <n|default> sets it from the terminal; a bad value i
   const back = run('w1', 'default');
   assert.match(back.stdout, /w1: up to 3 jobs at once \(Settings' value\)/);
   assert.equal(s.store.get('w1').maxJobs, undefined);
+});
+
+test('a paused worker is skipped even when pinned, and the CLI validates changes', () => {
+  const s = sandbox([['a'], ['b']]);
+  const run = (...args) => spawnSync(process.execPath, [path.join(SRC, 'cli.js'), 'takes-jobs', ...args], { encoding: 'utf8' }).status;
+  assert.equal(run('a', 'off'), 0);
+  assert.equal(s.job({ pinned: 'a' }), 'b');
+  assert.match(require(`${SRC}/core/workers`).statusText(), /a@x.com \[worker\] paused \(takes no jobs\)/);
+  for (const args of [['a'], ['a', 'false'], ['a', 'on', 'extra'], ['unknown', 'on']]) assert.equal(run(...args), 1);
+  assert.equal(run('a', 'on'), 0);
+  assert.equal(s.job({ pinned: 'a' }), 'a');
+});
+
+test('a limited worker card shows the reset alongside its accessible takes-jobs switch', () => {
+  const src = fs.readFileSync(path.join(__dirname, '..', 'ui', 'app.js'), 'utf8');
+  const ctx = {
+    h: (tag, attrs, ...kids) => ({ tag, attrs, kids }), t: (key, value) => value || key,
+    tierSeg: () => null, maxJobsCtl: () => null, icon: () => null, fmtTime: String,
+  };
+  vm.runInNewContext(src.slice(src.indexOf('function switchBtn('), src.indexOf('\n}', src.indexOf('function switchBtn(')) + 2), ctx);
+  vm.runInNewContext(src.slice(src.indexOf('function workerControls('), src.indexOf('function leaderSwitch(')), ctx);
+  const card = ctx.workerControls({ worker: true, name: 'worker', status: 'limited', acceptsJobs: false, blockedUntil: 12345 });
+  const toggle = card.kids.find(k => k?.attrs?.['data-act'] === 'takes-jobs');
+  assert.equal(toggle.attrs.role, 'switch');
+  assert.equal(String(toggle.attrs['aria-checked']), 'false');
+  assert.equal(toggle.attrs['data-name'], 'worker');
+  assert.ok(card.kids.some(k => k?.kids?.includes('12345')));
 });

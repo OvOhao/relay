@@ -86,7 +86,7 @@ function update(name, fields) {
 }
 
 const newAccount = (name, configDir, email = '') => ({
-  name, configDir, email, plan: '', blockedUntil: 0, blockedReason: '', needsLogin: false, lastUsed: 0, desktop: false,
+  name, configDir, email, plan: '', blockedUntil: 0, blockedReason: '', needsLogin: false, lastUsed: 0, desktop: false, acceptsJobs: true,
   provider: 'claude', // which CLI this account runs (see backends/); records saved without it are Claude's
   model: '', // default model for this account's worker runs; '' = whatever Claude Code defaults to
 });
@@ -119,6 +119,16 @@ const isReady = (a, now = nowSec()) => !a.needsLogin && a.blockedUntil <= now;
 // Who takes worker jobs: every account except the leader (the account this Claude window is signed in to), and the
 // leader too when its card's switch "Leader takes jobs too" is on (`takesJobs` on its record in accounts.json).
 const isWorker = (a) => !!a && (!a.desktop || a.takesJobs === true);
+const acceptsJobs = (a) => isWorker(a) && (a.desktop || a.acceptsJobs !== false);
+function setTakesJobs(name, on) {
+  if (typeof on !== 'boolean') throw new Error('Expected on to be a boolean.');
+  changeAccounts((accounts) => {
+    const account = accounts.find((a) => a.name === name);
+    if (!account) throw new Error('Unknown account.');
+    account[account.desktop ? 'takesJobs' : 'acceptsJobs'] = on;
+    return accounts;
+  });
+}
 // A worker's tier (Accounts panel, 1 / 2 / 3; 1 = most preferred, the default): at the same number of running jobs a
 // lower tier is picked first. Returns 1, 2 or 3, or null for anything else.
 const TIERS = [1, 2, 3];
@@ -349,7 +359,7 @@ const saveSettings = (patch) => mutate(settingsFile(), {}, (cur) => {
 });
 
 module.exports = {
-  changeAccounts, home, accountRoots, ownsConfigDir, codexRoot, isCodexArea, load, save, get, upsert, remove, update, newAccount, isReady, cleanModel, cleanEffort, EFFORTS,
+  acceptsJobs, setTakesJobs, changeAccounts, home, accountRoots, ownsConfigDir, codexRoot, isCodexArea, load, save, get, upsert, remove, update, newAccount, isReady, cleanModel, cleanEffort, EFFORTS,
   PRIORITIES, PRIORITY_RANK, cleanPriority,
   markLimited, markNeedsLogin, markUsed, setDesktop, observeLeader, getLeaderSeen, rememberAccountUuid, emailForUuid, nextAvailable, earliestUnblock,
   isWorker, TIERS, cleanTier, tierOf, backgroundWaitSec,

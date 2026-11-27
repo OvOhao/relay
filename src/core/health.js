@@ -29,7 +29,7 @@ const { providerOf } = require('./backends');
 const EVERY_MS = () => Number(process.env.RELAY_HEALTH_EVERY_MS || 6 * 3600e3);
 const file = () => path.join(store.home(), 'health.json');
 const key = (account, root) => `${account}|${path.resolve(root)}`;
-const isClaudeWorker = (a) => store.isWorker(a) && !a.needsLogin && providerOf(a) === 'claude'; // the leader too while it takes jobs
+const isClaudeWorker = (a) => store.acceptsJobs(a) && !a.needsLogin && providerOf(a) === 'claude'; // the leader too while it takes jobs
 const EDIT_TOOLS = ['Write', 'Edit', 'MultiEdit', 'NotebookEdit'];
 const REFUSED_RE = /(permission|denied|not allowed|requires approval|was blocked|haven't granted|has not been granted|refused)/i;
 const RAN_RE = /^\s*Exit code (\d+)/; // a Bash result for a command that ran and exited non-zero ("Permission denied (publickey)" is not a refusal)
@@ -210,7 +210,7 @@ async function runJob(acct, root, checks, permissionMode, { signal = null } = {}
   const runId = `health-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
   memory.writeRun(runId, { kind: 'health', status: 'running', account: acct.name, project: path.basename(root), cwd: root, title: 'Health check', thread: '', startedAt: Date.now(), updatedAt: Date.now() });
   const engine = new Engine();
-  engine.filter = (a) => a.name === acct.name; // this account only: no failover to another
+  engine.filter = (a) => store.acceptsJobs(a) && a.name === acct.name; // this account only: no failover to another
   engine.provider = 'claude';
   engine.maxWait = 0; // a limited account is reported, not waited for
   engine.model = 'haiku';

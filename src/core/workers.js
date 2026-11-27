@@ -599,7 +599,7 @@ async function runWorker({
   }
   let hc = { avoid: new Set(), warning: '', note: '' };
   if (!codex && config.healthChecks.length) {
-    try { hc = health.choose({ cwd, config, text: [title, task, context].join('\n'), workers }); } catch { /* no health records: nothing to avoid */ }
+    try { hc = health.choose({ cwd, config, text: [title, task, context].join('\n'), workers: workers.filter(store.acceptsJobs) }); } catch { /* no health records: nothing to avoid */ }
     if (pinned && hc.avoid.has(pinned.name)) {
       hc = { ...hc, avoid: new Set(), note: '', warning: `HEALTH WARNING: the account asked for (${label(pinned)}) failed its last health check for this job (${hc.note.replace(/^health: not on /, '')}); it runs there anyway as asked.` };
     }
@@ -746,7 +746,7 @@ async function runWorker({
       engine.sessionId = wake.sessionId;
       engine.account = wake.account || null;
       engine.wakeAffinity = true;
-      if (codex && wake.account) engine.filter = (a) => isWorker(a) && a.name === wake.account;
+      if (codex && wake.account) engine.filter = (a) => isWorker(a) && (a.name === wake.account || !store.acceptsJobs(store.get(wake.account)));
     }
 
     // A write-capable Codex job's sandbox: writable folders (write_paths' folders, else the whole job folder: a scope
@@ -833,13 +833,14 @@ async function runWorker({
       run.account = st.status === 'waiting' ? null : st.account;
       run.status = st.status === 'waiting' ? 'waiting' : 'running';
       run.waitingUntil = st.waitingUntil;
+      run.waitReason = st.waitingFor === 'paused' ? `every ${provider[0].toUpperCase() + provider.slice(1)} account is paused` : null;
       if (st.status === 'waiting' && st.waitingUntil) {
         run.lastLine = `Waiting for a worker: every worker is at its usage limit; it starts on the first one back (about ${park.localTime(st.waitingUntil * 1000)}).`;
         if (Date.now() - reported >= WAIT_REPORT_MS) { reported = Date.now(); onProgress(run.lastLine); }
       }
-      if (st.waitingFor === 'worker') {
+      if (st.waitingFor === 'worker' || st.waitingFor === 'paused') {
         run.queuePos = st.queuePos || null;
-        run.lastLine = `Waiting for a free worker: every worker is busy with another job…${st.queuePos ? ` #${st.queuePos} in line (priority ${prio}).` : ''}`;
+        run.lastLine = run.waitReason ? `Waiting for a worker: ${run.waitReason}.` : `Waiting for a free worker: every worker is busy with another job…${st.queuePos ? ` #${st.queuePos} in line (priority ${prio}).` : ''}`;
         if (Date.now() - reported >= WAIT_REPORT_MS) { reported = Date.now(); onProgress(run.lastLine); }
       }
       tick();
@@ -955,17 +956,17 @@ async function runWorker({
     // saves it under Relay's home, and clears the session so the next send starts a new one.
     const handOff = async (reason, at) => {
       const oldSid = engine.sessionId;
-      const oldAccount = reason === 'provider' ? wake.account : engine.account;
+      const oldAccount = reason === 'provider' || reason === 'paused' ? wake.account : engine.account;
       phase = 'note';
       noteText = '';
       noteItems = [];
-      run.lastLine = reason === 'lost' ? 'The thread\'s session cannot be resumed on any account: Relay builds a handoff note…' : reason === 'cold' ? 'Preparing a fresh wake from the last report…' : `Context ${reason === 'proactive' ? 'nearly full' : 'full'}: asking the session for a handoff note…`;
+      run.lastLine = reason === 'lost' ? 'The thread\'s session cannot be resumed on any account: Relay builds a handoff note…' : reason === 'cold' || reason === 'paused' ? 'Preparing a fresh wake from the last report…' : `Context ${reason === 'proactive' ? 'nearly full' : 'full'}: asking the session for a handoff note…`;
       tick();
       onProgress(run.lastLine);
       let note = '';
       // a lost session (nowhere to resume it) cannot write a note: Relay builds one from the thread's reports and ledger
       // (so does a check that moved to another provider: the old session lives on the limited one)
-      if (oldSid && reason !== 'lost' && reason !== 'provider' && reason !== 'cold' && !(signal && signal.aborted)) {
+      if (oldSid && reason !== 'lost' && reason !== 'provider' && reason !== 'cold' && reason !== 'paused' && !(signal && signal.aborted)) {
         await engine.send({ prompt: HANDOFF_PROMPT, cwd, permissionMode: codex ? 'plan' : 'default', allowedTools: [], deniedTools: [...new Set([...deniedTools, ...EDIT_TOOLS])], workerConfig: config, appendSystemPrompt: systemText, hidePaths: hiddenAbs, isolated: isolatedJob, hidden: true });
         if (engine.status !== 'error' && !engine.stopped) note = String(noteText || '').trim();
       }
@@ -1005,6 +1006,14 @@ async function runWorker({
       handoffNote = { note: clip(note, 20000), n: handoffs };
       return true;
     };
+    if (codex && wake?.account && !wake.switchProvider) {
+      engine.freshOnSwitch = async (sid, original) => {
+        if (sid !== wake.sessionId || !await handOff('paused', priorCtx)) return original;
+        wakeSessionMode = 'fresh';
+        engine.filter = isWorker;
+        return freshPrompt(handoffNote);
+      };
+    }
     if (!(signal && signal.aborted)) {
       let first = prompt;
       engineAt = Date.now();
@@ -1501,7 +1510,7 @@ function statusText(cwd) {
   const place = new Map();
   const capOf = new Map();
   for (const prov of new Set(accounts.filter(isWorker).map(providerOf))) {
-    const ready = accounts.filter((a) => isWorker(a) && providerOf(a) === prov && store.isReady(a, now));
+    const ready = accounts.filter((a) => store.acceptsJobs(a) && providerOf(a) === prov && store.isReady(a, now));
     const { open, caps } = openAccounts(ready, { load, cache, now, max: cap });
     caps.forEach((c, n) => capOf.set(n, c));
     const order = pickOrder(open, { load, cache, now });
@@ -1510,6 +1519,7 @@ function statusText(cwd) {
   }
   for (const a of accounts) {
     const u = cache[a.name]?.data;
+    const paused = !a.desktop && !store.acceptsJobs(a);
     const state = a.needsLogin ? 'SIGN-IN NEEDED' : a.blockedUntil > now ? `limited until ${when(a.blockedUntil)}` : 'ready';
     const fable = (u?.others || []).find((r) => /fable/i.test(r.label));
     const bits = [u?.session ? `${providerOf(a) === 'codex' ? 'session' : '5h'} window ${u.session.pct}% used` : '', u?.week ? `week ${u.week.pct}% used` : '', fable ? `Fable week ${fable.pct}% used` : ''].filter(Boolean).join(', ');
@@ -1535,7 +1545,7 @@ function statusText(cwd) {
         p.o.hot ? `5h window at ${Math.round(p.o.pct)}%, used after others with as many jobs` : '',
         p.o.reset ? `week resets ${when(p.o.reset)}` : 'weekly reset unknown',
       ].filter(Boolean).join('; ');
-      const line = !store.isReady(a, now) ? '' : !p ? `full: ${running} of ${c ? c.cap : store.maxJobsOf(a, cap)} jobs`
+      const line = !store.acceptsJobs(a) || !store.isReady(a, now) ? '' : !p ? `full: ${running} of ${c ? c.cap : store.maxJobsOf(a, cap)} jobs`
         : `${p.k === 0 ? 'next in line' : `#${p.k + 1} in line`} (${why})`;
       // its tier (Accounts panel: 1 = most preferred): at the same number of running jobs a lower tier goes first
       // its maximum: its own (accounts.json maxJobs, set on its card) or the global Settings value
@@ -1543,7 +1553,7 @@ function statusText(cwd) {
       const most = own ?? cap;
       extra = ` · ${running} running, ${parkedHere} parked${capText ? ` · ${capText}` : ` (up to ${most} at once)`}${line ? ` · ${line}` : ''} · max ${most} at once (${own != null ? 'its own setting' : 'Settings'}) · tier ${store.tierOf(a)}`;
     }
-    lines.push(`  - ${label(a)} [${kind}] ${state}${bits ? ` (${bits})` : ''}${extra}`);
+    lines.push(`  - ${label(a)} [${kind}] ${[paused && 'paused (takes no jobs)', (!paused || state !== 'ready') && state].filter(Boolean).join(' · ')}${bits ? ` (${bits})` : ''}${extra}`);
   }
   // Each open job's live state, from the same view relay_poll uses (its run file: running, waiting for a worker or the
   // folder, running checks), not the record's stored state, which stays "queued" while the job runs.
@@ -1561,7 +1571,7 @@ function statusText(cwd) {
       const blindNote = require('./probe').blindNow(j) ? `, probe blind: ${String(j.probeBlind.reason || '').slice(0, 120)}` : '';
       const watching = blindNote || (j.probe ? `, ${j.probe.status === 'active' ? 'watched by its probe' : 'probe stopped, timer only'} (${j.probe.count || 0} probe run${j.probe.count === 1 ? '' : 's'}${j.probe.last && j.probe.last.counts ? `: ${['queued', 'running', 'ended'].filter((k) => j.probe.last.counts[k]).map((k) => `${j.probe.last.counts[k]} ${k}`).join(', ') || 'no run states'}` : ''})` : '');
       const st = j.state === 'parked' ? `PARKED${who}, wakes ${when(j.wakeAt / 1000)}${j.probe && j.probe.status === 'active' ? ' at the latest' : ''}${jobsMod.isOverdue(j) ? ` (WAKE OVERDUE by ${Math.round(jobsMod.overdueMs(j) / 60000)} min)` : ''}, checks so far ${j.wakes || 0}${watching}${j.noProgress ? `, ${j.noProgress} wake${j.noProgress === 1 ? '' : 's'} in a row without progress` : ''}`
-        : `${j.state}${j.state === 'waiting for worker' && j.queuePos ? ` (#${j.queuePos} in line)` : ''}${who}`;
+        : `${j.state}${j.state === 'waiting for worker' && j.queuePos ? ` (#${j.queuePos} in line)` : ''}${who}${j.waitReason ? ` · ${j.waitReason}` : ''}`;
       const chain = j.parentId ? ` · follow-up of ${j.parentId}` : j.request && j.request.then ? ` · then a ${(j.request.then.agent || 'claude')} job` : '';
       lines.push(`  - ${j.id} "${j.title || ''}" (${j.project || ''}): ${st} · priority ${pr}${j.handoffs ? ` · handed off (${j.handoffs})` : ''}${chain}${fl}`);
     }

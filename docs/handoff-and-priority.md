@@ -150,6 +150,13 @@ health check) and under their cap, the pick (`engine._pick`, `pickOrder`) takes:
 4. the weekly window that resets soonest (unknown reset times after known ones);
 5. the least recently used, then registry order.
 
+**Pausing a worker.** Switch off “Takes jobs” (接任务) on its account card, or run
+`node src/cli.js takes-jobs <name> off`. Running jobs finish. New jobs and wakes use another
+account of the same provider. If every account is paused, background jobs wait in the worker queue.
+Switch the account back on in the panel or with `node src/cli.js takes-jobs <name> on`.
+The panel API accepts `POST /api/accounts/takes-jobs` with `{"name":"<account>","on":false}`
+and the panel session cookie. Worker accounts accept jobs by default.
+
 **The leader.** The leader account (the one this Claude window is signed in to) never takes jobs, unless the switch
 "Leader takes jobs too" (`主账号也接任务`) on its card is on (`takesJobs: true` on its record in `accounts.json`). Then it
 is picked like any worker, with its own tier and quota cap, and can be named as `account`. `relay_status` says which.
@@ -161,8 +168,8 @@ Before this order the weekly reset came first, so every job went to the account 
 goes to the next worker in the order above. A parked job's **wake** keeps its session's account only while that account
 is ready, under its cap, and **not 2 or more jobs busier** (running + parked, the waking job itself not counted) than the
 least loaded account the wake could use; otherwise the wake goes to the first account in the order above and its
-session is carried there (`core/sessions.js` copies and verifies it; a Codex session cannot move, so a Codex wake stays
-on its account). An explicit `account` is used while it is ready
+Claude session is copied and verified there. A Codex wake stays on its original account while it takes jobs.
+When that account is paused, the wake starts a fresh session on another Codex account using the parked report. An explicit `account` is used while it is ready
 and runs fewer than `jobsPerWorker` jobs, whatever its quota cap (the caller chose it); when it is full the job waits
 for a slot there (its ticket names that account). An explicit account that is limited or signed out is passed over.
 Codex workers follow the same rules among the Codex accounts.

@@ -115,6 +115,12 @@ async function main() {
       console.log('\n★ = the account your Claude desktop app is signed in to');
       break;
     }
+    case 'takes-jobs': {
+      if (rest.length !== 2 || !['on', 'off'].includes(rest[1])) throw new Error('usage: relay takes-jobs <name> on|off');
+      store.setTakesJobs(rest[0], rest[1] === 'on');
+      console.log(`${rest[0]} takes jobs: ${rest[1]}`);
+      break;
+    }
     case 'max-jobs': {
       if (!rest[0] || rest[1] == null) throw new Error(`usage: relay max-jobs <name> <1-${store.MAX_JOBS_PER_ACCOUNT}|default>`);
       const r = store.setMaxJobs(rest[0], rest[1]);
@@ -163,7 +169,7 @@ async function main() {
       break;
     }
     default:
-      console.log('relay add | add-codex <name> <codexHome> --model <id> | codex-login <name> [--device-auth] | codex-model <name> <model> [--other] | login <name> | list | desktop <name> | remove <name> | connect | disconnect | remove-all | hook install|uninstall|status');
+      console.log('relay add | add-codex <name> <codexHome> --model <id> | codex-login <name> [--device-auth] | codex-model <name> <model> [--other] | login <name> | list | takes-jobs <name> on|off | desktop <name> | remove <name> | connect | disconnect | remove-all | hook install|uninstall|status');
   }
 }
 

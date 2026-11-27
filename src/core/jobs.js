@@ -312,6 +312,7 @@ function view(job, runs = null) {
   // the worker has exited and Relay runs the project's post checks: no worker slot is held meanwhile
   if (run.phase === 'checks') { v.state = 'running checks'; if (run.ranOn) v.account = run.ranOn; }
   else if (v.state !== 'running') noWorker();
+  if (v.state === 'waiting for worker' && run.waitReason) v.waitReason = run.waitReason;
   if (run.waitingUntil) v.waitingUntil = run.waitingUntil;
   if (run.queuePos && v.state === 'waiting for worker') v.queuePos = run.queuePos;
   if (run.folderPos && v.state === 'waiting for folder') v.queuePos = run.folderPos;

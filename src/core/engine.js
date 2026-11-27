@@ -253,7 +253,8 @@ class Engine extends EventEmitter {
     return withFileLock(path.join(store.home(), 'pick'), () => {
       activeHere.delete(this); // a failover: the account this run leaves must not count against the others
       const now = store.nowSec();
-      const accounts = store.load().filter((x) => this._accepts(x));
+      const registry = store.load();
+      const accounts = registry.filter((x) => this._accepts(x));
       const load = activeRuns();
       const max = this.maxPerAccount;
       const ready = accounts.filter((x) => store.isReady(x, now));
@@ -266,6 +267,12 @@ class Engine extends EventEmitter {
       // written into this run's ticket: the accounts it may use (the queue only counts the ready ones of them)
       this.accepts = pinnedReady ? [this.pinned] : accounts.map((x) => x.name);
       this.pinnedWait = pinnedReady ? this.pinned : null;
+      const workers = registry.filter((x) => providerOf(x) === this.provider && store.isWorker(x) && !x.needsLogin);
+      this.allPaused = max != null && workers.length > 0 && workers.every((x) => !store.acceptsJobs(x));
+      if (this.allPaused) {
+        this.accepts = workers.map((x) => x.name);
+        return this._wait(0);
+      }
       let open = openIn(ready, load);
       if (pinnedReady ? !pinnedRoom(load) : ready.length && !open.length) return this._wait(0);
       // The fair queue: the waiting jobs that rank before this one take the free slots first, each one the slot the
@@ -276,7 +283,7 @@ class Engine extends EventEmitter {
         const ahead = this._aheadTickets();
         if (ahead.length) {
           seen = new Map(load);
-          const pool = store.load().filter((y) => providerOf(y) === this.provider && store.isReady(y, now));
+          const pool = registry.filter((y) => providerOf(y) === this.provider && store.acceptsJobs(y) && store.isReady(y, now));
           for (const t of ahead) {
             let n = null;
             if (t.pinned) { const px = pool.find((x) => x.name === t.pinned); n = px && (seen.get(t.pinned) || 0) < store.maxJobsOf(px, max) ? t.pinned : null; }
@@ -427,7 +434,9 @@ class Engine extends EventEmitter {
   // carried to another account (sessionHomes, until homeDeadline): only the accounts that already see it.
   _accepts(x) {
     const homeOk = !this.sessionHomes || Date.now() >= (this.homeDeadline || 0) || this.sessionHomes.has(x.name);
-    return (!this.filter || this.filter(x)) && providerOf(x) === this.provider && homeOk;
+    // Takeover sessions can use the desktop login independently of its worker switch.
+    const eligible = store.acceptsJobs(x) || (x.desktop && this.maxPerAccount == null);
+    return eligible && (!this.filter || this.filter(x)) && providerOf(x) === this.provider && homeOk;
   }
 
   // Before a resume on `acct`: the backend makes the session resumable there (Claude: its transcript and session folder
@@ -540,12 +549,13 @@ class Engine extends EventEmitter {
       if (acct === BUSY) { // every ready worker already has its jobs: wait for one to come free
         if (!busySince) busySince = Date.now();
         if (Date.now() - busySince > this.busyWaitSec * 1000) throw Object.assign(new Error('Every worker is busy with other jobs.'), { code: 'workers_busy' });
-        if (this.waitingFor !== 'worker' || this.queuePos !== this.shownPos) { this.shownPos = this.queuePos; this._state('waiting', { waitingUntil: null, waitingFor: 'worker' }); }
+        const waitingFor = this.allPaused ? 'paused' : 'worker';
+        if (this.waitingFor !== waitingFor || this.queuePos !== this.shownPos) { this.shownPos = this.queuePos; this._state('waiting', { waitingUntil: null, waitingFor }); }
         await sleep(this.busyPollMs + Math.random() * 500, this.abort.signal);
         attempt--; // waiting for a free worker is not an account switch
         continue;
       }
-      if (this.waitingFor === 'worker') { busySince = 0; this._state('running', { waitingFor: null }); }
+      if (this.waitingFor === 'worker' || this.waitingFor === 'paused') { busySince = 0; this._state('running', { waitingFor: null }); }
       if (!acct) {
         let wake = this._limitWake();
         if (wake == null) throw Object.assign(new Error('No usable account. Add one, or sign in again from the Accounts panel.'), { code: 'no_account' });
@@ -576,7 +586,10 @@ class Engine extends EventEmitter {
         // account from the original prompt instead (a write job's changes so far stay in the folder: the prompt says the
         // job may have started, see workers.js CODEX_RESTART).
         const fresh = backend.resumeAcrossAccounts === false && !!this.sessionId;
-        if (fresh) { this.sessionId = null; next = prompt; }
+        if (fresh) {
+          next = this.freshOnSwitch ? await this.freshOnSwitch(this.sessionId, prompt) : prompt;
+          this.sessionId = null;
+        }
         this._push({ kind: 'notice', level: 'switch', code: 'switch', params: { from: preferred, to: acct.name }, text: fresh ? `Switched account: ${preferred} → ${acct.name}. Its sessions cannot move between accounts, so the job starts again there.` : `Switched account: ${preferred} → ${acct.name}. Continuing the same session.` });
         this.emit('switch', { from: preferred, to: acct.name });
       }

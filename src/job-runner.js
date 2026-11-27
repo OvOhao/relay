@@ -334,7 +334,7 @@ function hasOtherProvider(cur) {
   const store = require('./core/store');
   const { providerOf } = require('./core/backends');
   const mine = cur.provider || 'claude';
-  return store.load().some((x) => store.isWorker(x) && !x.needsLogin && providerOf(x) !== mine);
+  return store.load().some((x) => store.acceptsJobs(x) && !x.needsLogin && providerOf(x) !== mine);
 }
 
 function otherProvider(cur) {
@@ -342,7 +342,7 @@ function otherProvider(cur) {
   const { providerOf } = require('./core/backends');
   const mine = cur.provider || 'claude';
   const now = store.nowSec();
-  const a = store.load().find((x) => store.isWorker(x) && !x.needsLogin && providerOf(x) !== mine && store.isReady(x, now));
+  const a = store.load().find((x) => store.acceptsJobs(x) && !x.needsLogin && providerOf(x) !== mine && store.isReady(x, now));
   return a ? providerOf(a) : null;
 }
 

@@ -102,7 +102,7 @@ const T = {
     n_done: (p) => `“${p.job.project}” finished on ${p.job.account || 'another account'}`,
     n_failed: (p) => `“${p.job.project}” could not be finished`, n_needs_login: (p) => `${p.account} needs to sign in again`,
     // leader as a worker, tiers, progress checks, dispatch
-    takes_jobs: 'Leader takes jobs too', takes_jobs_d: 'Off: jobs only go to your other accounts. On: this account takes jobs like any worker, with its own tier and cap, on its own usage.',
+    worker_takes_jobs: 'Takes jobs', worker_paused: 'Paused', takes_jobs: 'Leader takes jobs too', takes_jobs_d: 'Off: jobs only go to your other accounts. On: this account takes jobs like any worker, with its own tier and cap, on its own usage.',
     tier: 'Tier', tier_n: (n) => `Tier ${n}`, tier_tip: 'Who gets jobs first: at the same number of running jobs, tier 1 before tier 2 before tier 3. Every worker still gets one job before any gets a second.',
     max_jobs: (n) => `Up to ${n} job${n === 1 ? '' : 's'}`, max_jobs_less: 'One job fewer at once', max_jobs_more: 'One job more at once',
     max_jobs_tip: (own) => `The most jobs this account runs at once (1 to 6; ${own ? 'its own setting' : 'Settings › Jobs per worker at once until you change it here'}). With less of its week left per day it takes one fewer, then only one.`,
@@ -216,7 +216,7 @@ const T = {
     n_leader: (p) => `领队已切换：这个窗口现在用的是 ${p.to || p.outside}`,
     n_done: (p) => `“${p.job.project}”已完成`,
     n_failed: (p) => `“${p.job.project}”未能完成`, n_needs_login: (p) => `${p.account} 需要重新登录`,
-    takes_jobs: '主账号也接任务', takes_jobs_d: '关闭时任务只交给你的其他账号。打开后这个账号也像普通 worker 一样接任务（有自己的档位和上限），用的是它自己的额度。',
+    worker_takes_jobs: '接任务', worker_paused: '已暂停接任务', takes_jobs: '主账号也接任务', takes_jobs_d: '关闭时任务只交给你的其他账号。打开后这个账号也像普通 worker 一样接任务（有自己的档位和上限），用的是它自己的额度。',
     tier: '档位', tier_n: (n) => `${n} 档`, tier_tip: '谁先接任务：正在跑的任务数一样时，1 档先于 2 档，2 档先于 3 档。每个 worker 仍然先各分到一个任务，才会有人接第二个。',
     max_jobs: (n) => `最多 ${n} 个任务`, max_jobs_less: '同时少接一个任务', max_jobs_more: '同时多接一个任务',
     max_jobs_tip: (own) => `这个账户同时最多接几个任务（1 到 6；${own ? '这个账户自己的设置' : '在这里改之前用“设置 › 每个 worker 同时接几个任务”'}）。每天剩下的周额度少时，少接一个，再少时只接一个。`,
@@ -635,10 +635,13 @@ function maxJobsCtl(a) {
     step(n - 1, t('max_jobs_less'), '−'), h('span', { class: 'maxjobs-v num' }, t('max_jobs', n)), step(n + 1, t('max_jobs_more'), '+'));
 }
 function workerControls(a) {
-  if (!a.worker || a.status === 'login') return null;
+  if (!a.worker) return null;
   return h('div', { class: 'acct-ctl', 'data-key': `actl-${a.name}` },
     h('span', { class: 'ctl-k' }, t('tier')), tierSeg(a), maxJobsCtl(a),
-    h('button', { class: 'btn sm push', type: 'button', 'data-act': 'check-progress', 'data-name': a.name, title: t('check_progress_tip') }, icon('refresh', 'ic sm'), t('check_progress')));
+    a.desktop ? null : h('span', {}, t('worker_takes_jobs')),
+    a.desktop ? null : switchBtn(a.acceptsJobs, 'takes-jobs', t('worker_takes_jobs'), a.name),
+    a.status === 'limited' ? h('span', {}, t('resets_at', fmtTime(a.blockedUntil))) : null,
+    a.status === 'login' ? null : h('button', { class: 'btn sm push', type: 'button', 'data-act': 'check-progress', 'data-name': a.name, title: t('check_progress_tip') }, icon('refresh', 'ic sm'), t('check_progress')));
 }
 function leaderSwitch(a) {
   if (!a.desktop || isCodex(a)) return null;
@@ -669,6 +672,7 @@ function accountCard(a, { overview = false } = {}) {
       h('div', { class: 'acct-id' },
         h('div', { class: 'acct-line' },
           h('span', { class: 'email selectable', title: a.label }, a.label),
+          !a.desktop && a.acceptsJobs === false ? h('span', { class: 'badge warn' }, t('worker_paused')) : null,
           a.desktop && !overview ? h('span', { class: 'tag accent' }, t('leader_tag')) : null,
           codex ? h('span', { class: 'tag codex' }, a.plan ? cap(a.plan) : 'Codex') : a.plan ? h('span', { class: 'tag' }, cap(a.plan)) : null),
         statusLine(a)),
@@ -1434,8 +1438,7 @@ const ACT = {
     try { S.settings = await api('/api/settings', { language: l }); } catch (e) { S.settings = before; setLang(before.language); render(); throw e; }
   }),
   'remove-all': () => openRemoveAll(),
-  // the leader's switch "Leader takes jobs too"
-  'takes-jobs': guard(async (el) => { const a = nameOf(el); if (a) await api('/api/accounts/takes-jobs', { name: a.name, on: !a.takesJobs }); }),
+  'takes-jobs': guard(async (el) => { const a = nameOf(el); if (a) await api('/api/accounts/takes-jobs', { name: a.name, on: !(a.desktop ? a.takesJobs : a.acceptsJobs) }); }),
   tier: guard(async (el) => {
     const a = nameOf(el);
     const n = Number(el.dataset.n);

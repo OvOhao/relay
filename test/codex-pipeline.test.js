@@ -351,3 +351,36 @@ test('token usage parse: Claude\'s result event and Codex\'s turn.completed', ()
   tokens.record({ provider: 'codex', tokens: sum, at: Date.now() - 2 * 86400e3 }); // older than 24 h
   assert.match(tokens.statusLine(), /codex 160 tokens \(in 150; out 10\) .*cache write 0 · 2 calls in 1 run\./);
 });
+
+test('a Codex job waits while all accounts are paused and runs on the one enabled', async () => {
+  const s = sandbox({ cx2: ['build'] }, ['cx1', 'cx2'].map(n => [n, { provider: 'codex', acceptsJobs: false }]));
+  const start = await toolCall('relay_start', { cwd: s.project, task: 'build', agent: 'codex', scope: ['src'] });
+  const id = jobId(start.text);
+  try {
+    let poll;
+    const deadline = Date.now() + 20000;
+    do {
+      poll = await toolCall('relay_poll', { job_ids: [id] });
+      if (poll.text.includes('every Codex account is paused')) break;
+      await new Promise(resolve => setTimeout(resolve, 200));
+    } while (Date.now() < deadline);
+    assert.match(poll.text, /every Codex account is paused/);
+    assert.match((await toolCall('relay_status', {})).text, /every Codex account is paused/);
+    assert.equal(s.execs().length, 0);
+  } finally {
+    s.store.setTakesJobs('cx2', true);
+  }
+  await toolCall('relay_wait', { job_ids: [id], timeout_sec: WAIT_SEC });
+  assert.equal(require(`${SRC}/core/jobs`).read(id).state, 'done');
+  assert.deepEqual(s.execs().map(x => x.account), ['cx2']);
+});
+
+test('a Codex wake uses a fresh session and the parked report on another account', async () => {
+  const s = sandbox({ cx2: ['ok'] }, [['cx1', { provider: 'codex', acceptsJobs: false }], ['cx2', { provider: 'codex' }]]);
+  const wake = { account: 'cx1', provider: 'codex', sessionId: 'previous', report: 'Parked build output', jobId: 'build', wokeAt: Date.now() };
+  const out = await require(`${SRC}/core/workers`).runWorker({ cwd: s.project, task: 'check build', agent: 'codex', readOnly: true, wake });
+  assert.ok(out.ok, out.text);
+  assert.equal(out.meta.wakeTiming.sessionMode, 'fresh');
+  assert.deepEqual(s.execs().map(x => x.account), ['cx2']);
+  assert.match(s.execs()[0].prompt, /Parked build output/);
+});

@@ -190,7 +190,7 @@ function createServer({ shell = {}, takeovers = new Takeovers() } = {}) {
       const max = store.jobsPerWorker();
       const now = store.nowSec();
       for (const prov of new Set(all.filter(store.isWorker).map(providerOf))) {
-        const ready = all.filter((a) => store.isWorker(a) && !a.needsLogin && providerOf(a) === prov && store.isReady(a, now));
+        const ready = all.filter((a) => store.acceptsJobs(a) && !a.needsLogin && providerOf(a) === prov && store.isReady(a, now));
         openAccounts(ready, { load, cache, now, max }).caps.forEach((c, n) => caps.set(n, { cap: c.cap, max: c.max, spare: c.spare == null ? null : Math.round(c.spare * 10) / 10, unknown: !!c.unknown, weekFull: !!c.weekFull, lastResort: !!c.lastResort }));
       }
     } catch { /* no caps shown: the card shows the job count alone */ }
@@ -203,6 +203,7 @@ function createServer({ shell = {}, takeovers = new Takeovers() } = {}) {
       checks: checks.filter((c) => c.account === a.name).slice(0, 3),
       // takes worker jobs (every worker; the leader only with its switch on), and its tier (1 = most preferred)
       worker: store.isWorker(a),
+      acceptsJobs: store.acceptsJobs(a),
       takesJobs: a.takesJobs === true,
       tier: store.tierOf(a),
       // the jobs it may run at once: its own maximum (accounts.json maxJobs, null = none) and the one in force
@@ -484,13 +485,11 @@ function createServer({ shell = {}, takeovers = new Takeovers() } = {}) {
       return { ok: true, model };
     },
 
-    // The leader's switch "Leader takes jobs too": stored on that account in accounts.json (takesJobs).
+    // Both switches use this panel route. The leader keeps its separate opt-in.
     'POST /api/accounts/takes-jobs': (body) => {
-      const a = store.get(body.name);
-      if (!a) throw new Error('Unknown account.');
-      store.update(a.name, { takesJobs: !!body.on });
+      store.setTakesJobs(body.name, body.on);
       pushAccounts();
-      return { ok: true, takesJobs: !!body.on };
+      return { ok: true, takesJobs: body.on };
     },
     // A worker's tier: 1 (most preferred, the default), 2 or 3.
     'POST /api/accounts/tier': (body) => {
