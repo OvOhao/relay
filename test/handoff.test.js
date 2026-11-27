@@ -20,7 +20,7 @@ function sandbox(plan = {}, { minuteMs = 200 } = {}) {
     FAKE_PLAN: JSON.stringify(plan), RELAY_CLAUDE_CMD: JSON.stringify([process.execPath, FAKE_CLAUDE]),
     RELAY_TICK: '0.05', RELAY_SLACK: '0', RELAY_PARK_MINUTE_MS: String(minuteMs), RELAY_PARK_STEP_MS: '100',
   });
-  for (const k of ['RELAY_TAKEOVER', 'FAKE_DELAY_MS', 'FAKE_REPORT', 'FAKE_TOOLS', 'FAKE_CONTEXT', 'FAKE_CONTEXT_WINDOW', 'FAKE_SIDE_WINDOW', 'FAKE_HANDOFF_FAIL', 'RELAY_MAX_WAKES']) delete process.env[k];
+  for (const k of ['RELAY_TAKEOVER', 'FAKE_DELAY_MS', 'FAKE_REPORT', 'FAKE_TOOLS', 'FAKE_CONTEXT', 'FAKE_CONTEXT_WINDOW', 'FAKE_SIDE_WINDOW', 'FAKE_HANDOFF_FAIL', 'FAKE_TRANSCRIPTS', 'RELAY_MAX_WAKES']) delete process.env[k];
   fs.mkdirSync(process.env.FAKE_STATE, { recursive: true });
   fs.mkdirSync(process.env.RELAY_HUB, { recursive: true });
   const project = path.join(root, 'project');
@@ -209,6 +209,8 @@ test('a parked job whose session is full is handed off at its wake; poll shows "
   assert.match(inv[2].prompt, /launch the long run/, 'and the job\'s original task');
   const fin = jobs.read(id);
   assert.equal(fin.handoffs, 1);
+  assert.equal(fin.wakeLog[0].sessionMode, 'fresh');
+  assert.equal(fin.wakeLog[0].contextTokens, 180000);
   assert.equal(fin.sessions[0].id, rec.sessionId);
   assert.ok(fin.sessions[0].note.endsWith(`job-${id}-1.md`));
   const poll = await toolCall('relay_poll', { detail: 'full', job_ids: [id] });
@@ -224,4 +226,84 @@ test('the context window is the session model\'s, not a larger one another model
   const t = memory().getThread(s.project, 'win');
   assert.equal(t.context.window, 200000, JSON.stringify(t.context));
   assert.equal(t.context.tokens, 150000);
+});
+
+test('a tool round completes before a mid-run handoff at the absolute cap', async () => {
+  for (const [tokens, isolated] of [[159999, false], [160000, false], [160001, true]]) {
+    const s = sandbox({ w1: ['tool-round', 'ok'] });
+    Object.assign(process.env, { FAKE_TRANSCRIPTS: '1', FAKE_CONTEXT: String(tokens), FAKE_CONTEXT_WINDOW: '1000000' });
+    const out = await workers().runWorker({ task: 'check parser', cwd: s.project, thread: 'parser', isolated });
+    assert.ok(out.ok, out.text);
+    const inv = s.invocations();
+    if (tokens < 160000) {
+      assert.deepEqual(inv.map(i => i.behaviour), ['tool-round', 'ok']);
+      assert.ok(inv[1].resume);
+    } else {
+      assert.deepEqual(inv.map(i => i.behaviour), ['tool-round', 'handoff', 'ok']);
+      const [old] = memory().getThread(s.project, 'parser').sessions;
+      const note = fs.readFileSync(old.note, 'utf8');
+      assert.ok(old.transcripts.length);
+      if (isolated) {
+        assert.match(old.transcripts[0], /tool-results/);
+        assert.equal(fs.readFileSync(old.transcripts[0], 'utf8'), fs.readFileSync(old.transcripts[1], 'utf8'));
+      }
+      assert.ok(old.transcripts.every(p => fs.existsSync(p) && note.includes(p)));
+      assert.ok(inv[2].prompt.includes(`Details from the previous session are in ${old.transcripts[0]}; grep it for specifics instead of guessing.`));
+      assert.match(note, /check-parser \(exit 7\)/);
+      for (const label of ['Files touched', 'Run ids', 'Decisions made', 'Open items']) assert.ok(note.includes(label));
+      assert.equal(inv[1].resume, old.id);
+      assert.equal(inv[2].resume, null);
+    }
+  }
+});
+
+test('fresh wakes require both a large context and an expired idle interval', async () => {
+  for (const [tokens, idle, fresh] of [[80000, 61, false], [80001, 59, false], [80001, 61, true]]) {
+    const s = sandbox({ w1: ['ok'] });
+    Object.assign(process.env, { FAKE_TRANSCRIPTS: '1', FAKE_CONTEXT: String(tokens) });
+    const task = 'launch the parser experiment';
+    const first = await workers().runWorker({ task, cwd: s.project, thread: 'p' });
+    const thread = memory().getThread(s.project, 'p');
+    const wake = { ...thread, context: { ...thread.context, at: Date.now() - idle * 60000 }, wokeAt: Date.now(),
+      jobId: 'parser', why: 'probe changed', report: 'Last result from the parser.', parkCheck: 'collect parser output', probeOut: 'parser: done' };
+    const out = await workers().runWorker({ task, cwd: s.project, wake });
+    assert.ok(out.ok, out.text);
+    const inv = s.invocations();
+    assert.equal(inv.length, 2);
+    assert.equal(inv[1].resume, fresh ? null : first.sessionId);
+    assert.equal(out.meta.wakeTiming.contextTokens, tokens);
+    assert.equal(out.meta.wakeTiming.sessionMode, fresh ? 'fresh' : 'resumed');
+    if (fresh) for (const part of [task, wake.report, wake.parkCheck, wake.probeOut, wake.why, '.jsonl']) assert.ok(inv[1].prompt.includes(part), part);
+  }
+});
+
+test('handoff and wake settings validate writes and recover from invalid settings.json values', () => {
+  const s = sandbox();
+  for (const [key, value] of [['handoffAtTokens', 160000], ['wakeFreshAfterMin', 60]]) {
+    assert.equal(s.store.loadSettings()[key], value);
+    for (const invalid of [-1, 0, 1.2, 'yes', null]) assert.throws(() => s.store.saveSettings({ [key]: invalid }), /positive whole number/);
+    s.store.saveSettings({ [key]: 5 });
+    assert.equal(s.store.loadSettings()[key], 5);
+    const file = path.join(process.env.RELAY_HOME, 'settings.json');
+    fs.writeFileSync(file, JSON.stringify({ [key]: -9 }));
+    assert.equal(s.store.loadSettings()[key], value);
+  }
+});
+
+test('a cold parked job keeps its recovery plan and wake mode in the job record', async () => {
+  const s = sandbox({ w1: ['park:5', 'ok'] }, { minuteMs: 1000 });
+  Object.assign(process.env, { FAKE_CONTEXT: '90000', FAKE_TRANSCRIPTS: '1' });
+  const jobs = require(`${SRC}/core/jobs`);
+  const started = await toolCall('relay_start', { task: 'track parser run', cwd: s.project });
+  const id = started.text.match(/Started job ([a-z0-9-]+)/)[1];
+  const parked = await toolCall('relay_wait', { job_ids: [id], timeout_sec: WAIT_SEC });
+  assert.match(parked.text, /PARKED/);
+  const job = jobs.update(id, cur => ({ ...cur, context: { ...cur.context, at: Date.now() - 61 * 60000 } }));
+  const done = await toolCall('relay_wait', { job_ids: [id], timeout_sec: WAIT_SEC });
+  assert.match(done.text, /DONE/, done.text);
+  const [event] = jobs.read(id).wakeLog;
+  assert.equal(event.sessionMode, 'fresh');
+  assert.equal(event.contextTokens, 90000);
+  assert.deepEqual(s.invocations().map(i => i.behaviour), ['park:5', 'ok']);
+  assert.ok(s.invocations()[1].prompt.includes(job.parkCheck));
 });

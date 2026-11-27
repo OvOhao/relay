@@ -99,13 +99,13 @@ async function runOnce(acct, opts, onEvent, setChild) {
 }
 
 // sandbox: a write-capable Codex run's sandbox ({ write, readOnly, network }; see backends/codex.js); other backends ignore it.
-function spawnRun(backend, acct, { prompt, cwd, sessionId, workerConfig, extraArgs, allowedTools = [], deniedTools = [], appendSystemPrompt = '', permissionMode, model, effort, hidePaths = [], isolated = false, sandbox = null }, onEvent, setChild) {
+function spawnRun(backend, acct, { prompt, cwd, sessionId, workerConfig, recoveryPaths, checkTurn, extraArgs, allowedTools = [], deniedTools = [], appendSystemPrompt = '', permissionMode, model, effort, hidePaths = [], isolated = false, sandbox = null }, onEvent, setChild) {
   return new Promise((resolve, reject) => {
     backend.prepare(acct);
     const context = backend.workerContext?.(acct, workerConfig, cwd);
     let child;
     try {
-      const args = backend.buildArgs({ context, sessionId, model, effort, permissionMode, allowedTools, deniedTools, appendSystemPrompt, extraArgs, cwd, hidePaths, isolated, sandbox });
+      const args = backend.buildArgs({ context, recoveryPaths, singleTurn: !!checkTurn, sessionId, model, effort, permissionMode, allowedTools, deniedTools, appendSystemPrompt, extraArgs, cwd, hidePaths, isolated, sandbox });
       // an isolated job: the backend's own switches for it (Claude: auto memory off), if it has any
       const isoEnv = isolated && typeof backend.isolatedEnv === 'function' ? backend.isolatedEnv() : {};
       child = backend.spawn(args, { cwd: cwd || undefined, env: backend.env(acct, { RELAY_TAKEOVER: '1', ...isoEnv }), stdio: ['pipe', 'pipe', 'pipe'], group: true });
@@ -469,7 +469,7 @@ class Engine extends EventEmitter {
   // The commands workers may run and any extra arguments come from Settings unless the caller passes its own.
   // hidePaths: absolute paths the run may not read, for backends that enforce that in their sandbox (Codex).
   // isolated: an isolated job (the backend turns off what would carry other sessions' knowledge in, e.g. auto memory).
-  async send({ prompt, cwd, permissionMode, workerConfig, extraArgs, allowedTools, deniedTools, appendSystemPrompt = '', hidePaths = [], isolated = false, sandbox = null, hidden = false }) {
+  async send({ prompt, cwd, permissionMode, workerConfig, recoveryPaths, checkTurn, extraArgs, allowedTools, deniedTools, appendSystemPrompt = '', hidePaths = [], isolated = false, sandbox = null, hidden = false }) {
     if (this.running) throw new Error('A task is already running');
     if (cwd && !fs.existsSync(cwd)) throw new Error(`Folder not found: ${cwd}`);
     if (permissionMode && !PERMISSION_MODES.includes(permissionMode)) throw new Error(`Unknown permission mode: ${permissionMode}`);
@@ -484,8 +484,8 @@ class Engine extends EventEmitter {
     this._state('running');
     try {
       const settings = store.loadSettings();
-      await this._loop({
-        prompt, cwd, permissionMode, workerConfig,
+      const outcome = await this._loop({
+        prompt, cwd, permissionMode, workerConfig, recoveryPaths, checkTurn,
         extraArgs: splitArgs(extraArgs ?? settings.extraArgs ?? ''),
         allowedTools: allowedTools ?? store.cleanAllowedTools(settings.allowedTools).rules,
         deniedTools: deniedTools ?? store.cleanAllowedTools(settings.deniedTools).rules,
@@ -500,6 +500,7 @@ class Engine extends EventEmitter {
       if (this.stopped) this._push({ kind: 'notice', level: 'info', code: 'stopped', text: 'Stopped.' });
       this._state('idle', { waitingUntil: null });
       if (!this.stopped) this.emit('done', this.snapshot());
+      return outcome;
     } catch (e) {
       activeHere.delete(this);
       this._dropTicket();
@@ -516,7 +517,20 @@ class Engine extends EventEmitter {
     }
   }
 
-  async _loop({ prompt, cwd, permissionMode, workerConfig, extraArgs, allowedTools, deniedTools, appendSystemPrompt, hidePaths = [], isolated = false, sandbox = null }) {
+  async _loop({ prompt, cwd, permissionMode, workerConfig, recoveryPaths, checkTurn, extraArgs, allowedTools, deniedTools, appendSystemPrompt, hidePaths = [], isolated = false, sandbox = null }) {
+    let remainingTurns = Infinity;
+    if (checkTurn) {
+      // The CLI stops after each tool round. Preserve a user's smaller overall turn budget across resumes.
+      const args = [];
+      for (let i = 0; i < extraArgs.length; i++) {
+        const arg = extraArgs[i];
+        if (arg !== '--max-turns' && !arg.startsWith('--max-turns=')) { args.push(arg); continue; }
+        const value = Number(arg === '--max-turns' ? extraArgs[++i] : arg.slice('--max-turns='.length));
+        if (!Number.isSafeInteger(value) || value < 1) throw new Error('--max-turns requires a positive whole number.');
+        remainingTurns = value;
+      }
+      extraArgs = args;
+    }
     let next = prompt;
     let preferred = this.account;
     let busySince = 0;
@@ -581,17 +595,25 @@ class Engine extends EventEmitter {
         // known from the first event on, so a run stopped halfway (cancel, window closed) can still be resumed
         const id = be.sessionIdFrom(ev);
         if (id) this.sessionId = id;
+        if (be.id === 'claude' && ev.type === 'assistant' && !ev.parent_tool_use_id) this.emit('modelCall');
         be.parseEvent(ev, acct, ctx).forEach((it) => this._push(it));
       };
       onEvent.preflight = (a, pf) => this.emit('preflight', { account: a.name, ok: !!pf.ok, code: pf.code || null, text: pf.text || '' });
-      const out = await runOnce(
-        acct,
-        { prompt: next, cwd, sessionId: this.sessionId, workerConfig, extraArgs, allowedTools, deniedTools, appendSystemPrompt, permissionMode, model, effort: this.effort || '', hidePaths, isolated, sandbox },
-        onEvent,
-        (c) => { this.child = c; if (c && c.pid) this.emit('child', c.pid); }, // the model client's pid: core/localcompute.js
-      );
-      this.sessionId = out.sid || this.sessionId;
-      if (this.stopped) return;
+      let out;
+      do {
+        out = await runOnce(
+          acct,
+          { prompt: next, cwd, sessionId: this.sessionId, workerConfig, recoveryPaths, checkTurn, extraArgs, allowedTools, deniedTools, appendSystemPrompt, permissionMode, model, effort: this.effort || '', hidePaths, isolated, sandbox },
+          onEvent,
+          (c) => { this.child = c; if (c && c.pid) this.emit('child', c.pid); },
+        );
+        this.sessionId = out.sid || this.sessionId;
+        if (this.stopped) return;
+        if (!checkTurn || out.code !== 'max_turns' || !this.sessionId) break;
+        if (--remainingTurns <= 0) break;
+        if (checkTurn()) return 'turn_limit';
+        next = 'Continue the task from the tool results in this session.';
+      } while (!this.stopped);
 
       if (out.kind === 'done') return;
       // The CLI did not find the session although it was carried (or another copy was written meanwhile): carry it

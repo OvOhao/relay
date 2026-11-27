@@ -31,8 +31,9 @@ function sandboxSettings(hidePaths, { isolated = false } = {}) {
   };
 }
 
-function buildArgs({ context, sessionId, model, effort, permissionMode, allowedTools = [], deniedTools = [], appendSystemPrompt = '', extraArgs = [], hidePaths = [], isolated = false } = {}) {
+function buildArgs({ context, singleTurn, sessionId, model, effort, permissionMode, allowedTools = [], deniedTools = [], appendSystemPrompt = '', extraArgs = [], hidePaths = [], isolated = false } = {}) {
   const args = ['-p', '--output-format', 'stream-json', '--verbose'];
+  if (singleTurn) args.push('--max-turns', '1');
   if (permissionMode) args.push('--permission-mode', permissionMode);
   if (model) args.push('--model', model);
   if (effort) args.push('--effort', effort);
@@ -150,6 +151,7 @@ const detectAuth = (text) => looksLikeAuthError(text || '');
 
 function outcome({ sid, result, rejected, stderr = '', code }) {
   const text = (result && result.result) || stderr.trim();
+  if (result?.subtype === 'error_max_turns') return { kind: 'error', code: 'max_turns', sid, text: 'Claude reached its turn limit.' };
   if (result && !result.is_error) return { kind: 'done', sid, result };
   if (rejected || looksLikeLimit(text || '')) {
     return { kind: 'limited', sid, resetAt: rejected?.resetsAt || parseReset(text || ''), limitType: rejected?.rateLimitType, text };

@@ -273,7 +273,7 @@ function choosePreset(asked, text, cwd = '') {
 // backgroundMaxWaitMin: how long a background job (relay_start, a parked job's wake, a job from the panel) waits for a
 // free worker or for its folder before it gives up with BUSY; 0 (the default) = it waits as long as it takes, showing
 // its place in line. relay_run (it blocks the window) keeps its own 30-minute limit.
-const DEFAULT_SETTINGS = { backgroundMaxWaitMin: 0, preventSleepForWakes: false, preventSleepMinutes: 10, handoffAt: 0.7, contextWindow: 200000, permissionMode: 'acceptEdits', extraArgs: '', allowedTools: [], deniedTools: [], folderLock: false, jobsPerWorker: 3, presets: [SECURITY_PRESET], claudePath: '', startAtLogin: true, language: 'en' };
+const DEFAULT_SETTINGS = { backgroundMaxWaitMin: 0, preventSleepForWakes: false, preventSleepMinutes: 10, handoffAt: 0.7, handoffAtTokens: 160000, wakeFreshAfterMin: 60, contextWindow: 200000, permissionMode: 'acceptEdits', extraArgs: '', allowedTools: [], deniedTools: [], folderLock: false, jobsPerWorker: 3, presets: [SECURITY_PRESET], claudePath: '', startAtLogin: true, language: 'en' };
 
 // Commands (and other tools) workers may use without asking: Claude Code permission rules, passed to every worker and
 // takeover run as --allowedTools. A rule is a tool name, optionally with a pattern in parentheses: "Bash(npm test)",
@@ -334,9 +334,16 @@ function postChecksMaxSec(settings = loadSettings()) {
   const n = Number(settings && settings.postChecksMaxSec);
   return Number.isFinite(n) && n > 0 ? n : POST_CHECKS_MAX_SEC;
 }
-const loadSettings = () => ({ ...DEFAULT_SETTINGS, ...withLegacy(readJson(settingsFile(), {})) });
+const positiveSettings = ['handoffAtTokens', 'wakeFreshAfterMin'];
+const validPositive = (n) => Number.isSafeInteger(n) && n > 0;
+const loadSettings = () => {
+  const settings = { ...DEFAULT_SETTINGS, ...withLegacy(readJson(settingsFile(), {})) };
+  for (const key of positiveSettings) if (!validPositive(settings[key])) settings[key] = DEFAULT_SETTINGS[key];
+  return settings;
+};
 const saveSettings = (patch) => mutate(settingsFile(), {}, (cur) => {
   const next = { ...DEFAULT_SETTINGS, ...withLegacy(cur), ...patch };
+  for (const key of positiveSettings) if (key in patch && !validPositive(patch[key])) throw new Error(`${key} must be a positive whole number.`);
   next.language = cleanLanguage(next.language);
   return next;
 });

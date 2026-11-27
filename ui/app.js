@@ -71,6 +71,7 @@ const T = {
     set_never: 'Commands workers may never run',
     never_d: 'Refused for every worker and takeover, however the command is written (a full path, ./, inside cd … && …). Your own window is not affected.',
     never_none: 'None yet.', never_add: 'Add a rule…', never_add_title: 'Never allow a command', never_hint: 'For example: Bash(git push *) · Bash(bin/tool freeze *) · Bash(ssh server *rm *)',
+    set_handoff_tokens: 'Handoff limit (tokens)', set_wake_fresh: 'Idle minutes before a large session wakes fresh',
     set_jobs: 'Jobs', jobs_folder: 'One job at a time per folder', jobs_folder_d: 'Off: several workers work in the same folder at once; only jobs that name overlapping folders (scope) wait for each other.',
     jobs_per: 'Jobs per worker at once', jobs_per_d: 'Each job is its own session; several run side by side on one account, at most 3 (a worker’s card can set its own, up to 6). Jobs are spread: every worker gets one before any gets a second. With every worker full, a new job waits for the first free slot. Parked jobs take no slot.', jobs_any: 'No limit',
     set_presets: 'Task presets', presets_d: 'Background a worker gets in its system prompt for a kind of work: picked by the dispatcher, or applied when a job matches the keywords. Write only what is true about your work; a preset gives context, it lifts no limit.',
@@ -186,6 +187,7 @@ const T = {
     set_never: 'Worker 永远不能运行的命令',
     never_d: '对每个 worker 和接管任务都会拒绝，不管命令怎么写（完整路径、./、放在 cd … && … 里）。不影响你自己的窗口。',
     never_none: '还没有。', never_add: '添加规则…', never_add_title: '禁止一条命令', never_hint: '例如：Bash(git push *) · Bash(bin/tool freeze *) · Bash(ssh 服务器 *rm *)',
+    set_handoff_tokens: '交接上限（令牌）', set_wake_fresh: '大上下文唤醒时的新会话等待时间（分钟）',
     set_jobs: '任务', jobs_folder: '同一文件夹一次只跑一个任务', jobs_folder_d: '关闭时，多个 worker 可以同时在同一个文件夹里工作；只有声明的改动范围（scope）重叠的任务才会互相等待。',
     jobs_per: '每个 worker 同时接几个任务', jobs_per_d: '每个任务是独立的会话，同一个账号上可以同时跑几个，最多 3 个（在 worker 卡片上可以单独设置，最多 6 个）。任务会先分散开：每个 worker 都分到一个之后，才会有 worker 接第二个。所有 worker 都满了时，新任务会等第一个空位。挂起的任务不占位置。', jobs_any: '不限',
     set_presets: '任务预设', presets_d: '针对某类工作，写进 worker 系统提示里的背景说明：由 leader 指定，或者任务内容命中关键词时自动套用。只写关于你工作的真实情况；预设提供的是背景，不会解除任何限制。',
@@ -913,6 +915,11 @@ function settingsView() {
             const cur = Number.isInteger(v) && v >= 1 ? Math.min(v, 3) : 3;
             return h('button', { class: 'seg-btn', type: 'button', role: 'radio', 'aria-checked': String(cur === n), tabindex: cur === n ? '0' : '-1', 'data-act': 'jobs-per', 'data-n': String(n) }, n ? String(n) : t('jobs_any'));
           }))),
+        ...[['handoffAtTokens', t('set_handoff_tokens')],
+          ['wakeFreshAfterMin', t('set_wake_fresh')]].map(([key, label]) =>
+          h('div', { class: 'row' }, h('label', { for: key }, label),
+            h('input', { id: key, type: 'number', required: true, min: '1', step: '1', value: String(S.settings[key]) }),
+            h('button', { type: 'button', 'data-act': 'session-setting', 'data-key': key }, t('save')))),
         // how long a background job may wait for a worker or its folder (0 = no limit)
         h('div', { class: 'row col' }, h('div', { class: 'row-text' }, h('b', {}, t('set_bgwait')), h('small', {}, t('bgwait_d'))),
           h('div', { class: 'seg wide', role: 'radiogroup', 'aria-label': t('set_bgwait') }, [0, 60, 240, 720].map((m) => {
@@ -1402,6 +1409,13 @@ const ACT = {
   }),
   'preset-edit': (el) => presetSheet(Number(el.dataset.i)),
   'folder-lock': guard(async () => { S.settings = await api('/api/settings', { folderLock: S.settings.folderLock !== true }); render(); }),
+  'session-setting': guard(async (el) => {
+    const key = el.dataset.key;
+    const field = document.getElementById(key);
+    if (!field.reportValidity()) return;
+    S.settings = await api('/api/settings', { [key]: field.valueAsNumber });
+    render();
+  }),
   'jobs-per': guard(async (el) => { S.settings = await api('/api/settings', { jobsPerWorker: Number(el.dataset.n) }); render(); }),
   pin: guard(async () => { S.settings = await api('/api/settings', { panelPinned: !S.settings.panelPinned }); render(); }),
   perm: guard(async (el) => {

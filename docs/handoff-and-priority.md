@@ -14,13 +14,17 @@ event names; the largest reported when that model is not listed; otherwise the s
 29 312 tokens and `contextWindow` 1 000 000, i.e. 3%. It is kept with the session id in the thread record (`threads.json`: `context`)
 and, for background jobs, in the job record.
 
-**Proactive handoff.** Before a new call on a thread, or the wake of a parked job, whose session was at
-`handoffAt` (default `0.7`) or more of its window:
+**Proactive handoff.** The threshold is the smaller of `handoffAt × contextWindow` and
+`handoffAtTokens` (defaults 70% and 160000 tokens). Relay checks before resuming and after each
+Claude tool round. Claude work runs use the CLI's one-turn limit. When tools finish and the CLI
+reports its turn limit, Relay resumes the same session below threshold or hands off at threshold.
+A completed final report or park ends the segment normally. Settings in the panel and
+`settings.json` accept positive whole numbers for the absolute limit.
 
 1. Relay sends the old session one short prompt (`RELAY_HANDOFF`, permission mode `default` with every edit tool denied; Codex: `plan`) asking for a
    handoff note with the sections Goal, Decisions made, State of files and runs, Open issues, Next step.
 2. Relay saves the note to `~/.relay/.relay-handoff/<project>/<thread>-<n>.md` (a one-off parked job:
-   `job-<id>-<n>.md`), never in the project folder.
+   `job-<id>-<n>.md`), never in the project folder. The note indexes touched files, commands and known exit codes, run ids, decisions and open items. The new prompt names the old transcript paths for searching. Relay retains the transcripts.
 3. The thread continues in a **new session**: its first prompt is a full worker prompt with the note
    (*Handoff from this thread's previous session (handoff n)*) followed by the new task (a wake: the scheduled-check
    prompt and the job's original task).

@@ -38,7 +38,12 @@ The detached runner (`src/job-runner.js`) loops as follows:
 4. The sleeping runner does not wake the job itself. At the wake time it hands the job to a fresh runner process,
    which runs the code on disk now, and exits (see [A fresh process for every wake](#a-fresh-process-for-every-wake)).
 5. At the wake, `wakes` goes up by one, and `runWorker({ ...request, wake: { sessionId, account, provider, n } })`
-   resumes the same session with the scheduled-check prompt. The account it ran on is preferred while it is under its
+   normally resumes the same session with the scheduled-check prompt. A session above 80000 tokens whose last
+   model call was more than `wakeFreshAfterMin` minutes ago starts fresh without calling the cold session.
+   The default is 60 minutes, configurable as a positive whole number in the panel or `settings.json`.
+   Its first prompt includes the original task, previous report and structured summary, park plan, latest
+   probe output, wake reason and transcript locations. The wake log records `sessionMode` and `contextTokens`.
+   The normal context handoff threshold also applies to warm sessions. The account it ran on is preferred while it is under its
    cap and not 2 or more jobs (running + parked) busier than the least loaded account the wake could use; otherwise the
    normal pick runs at once (it never waits for its own account while that one is limited or full; fewest jobs
    including parked ones first; see [Which worker gets a

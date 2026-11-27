@@ -449,7 +449,7 @@ async function main() {
                 : pr && pr.status === 'failed' ? `timer (the watch probe stopped: ${pr.stopWhy || 'failed'})` : 'timer';
           const entry = {
             wake: n, wakeAt: dueAt, wokeAt, lateMs: wokeAt - dueAt, ...(c.wakeDueAt && c.wakeDueAt !== c.wakeAt ? { retryAt: c.wakeAt } : {}), runner: process.pid, ...(c.revivedAt && c.revivedAt > (c.parkedAt || 0) ? { revived: true } : {}),
-            trigger, why, ...(pr ? { probe: { count: pr.count || 0, status: pr.status, source: pr.source || null } } : {}),
+            trigger, why, contextTokens: c.context?.sessionId === c.sessionId ? c.context?.tokens ?? null : null, ...(pr ? { probe: { count: pr.count || 0, status: pr.status, source: pr.source || null } } : {}),
             // what happened to the watch probe in this park: Relay replaced the worker's command, or it went blind
             ...(c.probeSwitch ? { probeSwitch: { from: c.probeSwitch.from, to: c.probeSwitch.to, why: c.probeSwitch.why } } : {}),
             ...(blind ? { probeBlind: { kind: blind.kind, reason: blind.reason, since: blind.since } } : {}),
@@ -488,7 +488,14 @@ async function main() {
             probeFail = probe.steerLine(f, { cmd: sw ? sw.from : cur.probe.cmd, hasProject });
           }
         } catch { /* only a hint */ }
-        wake = { manual: !!manual, manualReq: manual, probeFail, sessionId: cur.sessionId, account: cur.account, provider: cur.provider, n, final: n >= park.maxWakes(), files: cur.files || [], jobId: id, report: cur.report || '', context: cur.context || null, handoffs: cur.handoffs || 0, sessions: cur.sessions || [], dueAt: cur.lastWake.wakeAt, wokeAt, lateMs: cur.lastWake.lateMs, why: cur.lastWake.why, watch: !!cur.probe, probeOut: lastOut, probeSwitch: cur.probeSwitch || null, allowCmds: projectCmd ? [projectCmd] : [] };
+        wake = {
+          manual: !!manual, manualReq: manual, probeFail, sessionId: cur.sessionId, account: cur.account, provider: cur.provider,
+          n, final: n >= park.maxWakes(), files: cur.files || [], jobId: id, report: cur.report || '', relaySummary: cur.relaySummary,
+          parkCheck: cur.parkCheck, parkNote: cur.parkNote, watchCommand: cur.probe?.cmd, runIds: cur.probe?.runIds, commandResults: cur.commandResults,
+          context: cur.context || null, handoffs: cur.handoffs || 0, sessions: cur.sessions || [], dueAt: cur.lastWake.wakeAt,
+          wokeAt, lateMs: cur.lastWake.lateMs, why: cur.lastWake.why, watch: !!cur.probe, probeOut: lastOut,
+          probeSwitch: cur.probeSwitch || null, allowCmds: projectCmd ? [projectCmd] : [],
+        };
         log(manual ? `waking (manual progress check${manual.by ? ` asked for by ${manual.by}` : ''}):` : 'waking:', n, 'on', cur.account || '?', 'code', BOOT_CODE, `due ${new Date(cur.lastWake.wakeAt).toISOString()}, late ${Math.round(cur.lastWake.lateMs / 1000)} s; why: ${cur.lastWake.why}`);
         releaseAwake();
         // the check itself: kept awake until it ends (the runner may park again and sleep in this same process)
@@ -542,7 +549,7 @@ async function main() {
             const h = [...(c.wakeLog || [])];
             // the wait split into its parts (folder lock, pre-start snapshot, worker), and a handoff this wake caused
             const parts = {};
-            if (t) for (const k of ['lockWaitMs', 'snapshotMs', 'workerWaitMs', 'writeLockWaitMs', 'lockFree', 'needWrite', 'handoff', 'switchedTo']) if (t[k] != null) parts[k] = t[k];
+            if (t) for (const k of ['lockWaitMs', 'snapshotMs', 'workerWaitMs', 'writeLockWaitMs', 'lockFree', 'needWrite', 'handoff', 'switchedTo', 'sessionMode', 'contextTokens']) if (t[k] != null) parts[k] = t[k];
             for (let k = h.length - 1; k >= 0; k--) if (h[k].wake === wake.n && h[k].wokeAt === wake.wokeAt) { h[k] = { ...h[k], workerAt: t ? t.workerAt : null, waitMs: t ? t.waitMs : null, ...parts, outcome: out.park ? 'parked' : out.code || (out.ok ? 'done' : 'failed') }; break; }
             return { ...c, wakeLog: h, ...(c.lastWake && c.lastWake.wokeAt === wake.wokeAt ? { lastWake: h[h.length - 1] && h[h.length - 1].wokeAt === wake.wokeAt ? h[h.length - 1] : c.lastWake } : {}), keepAwake: null };
           });

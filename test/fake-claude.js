@@ -170,6 +170,14 @@ process.stdin.on('end', async () => {
   const [kind, arg] = behaviour.split(':');
   const result = (is_error, text) => out({ type: 'result', subtype: 'success', is_error, result: text, duration_ms: 5, num_turns: 1 });
 
+  if (kind === 'tool-round') {
+    if (args[args.indexOf('--max-turns') + 1] !== '1') throw new Error('expected one bounded turn');
+    out({ type: 'assistant', message: { content: [{ type: 'tool_use', id: 'check', name: 'Bash', input: { command: 'check-parser' } }] } });
+    await sleep(30);
+    out({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'check', is_error: true, content: 'Exit code 7' }] } });
+    out({ type: 'result', subtype: 'error_max_turns', is_error: true, num_turns: 1 });
+    return;
+  }
   if (kind === 'ok') {
     // FAKE_WRITE: comma-separated paths (relative to the job folder) the fake worker writes, as a shell command would
     for (const w of (process.env.FAKE_WRITE || '').split(',').filter(Boolean)) {

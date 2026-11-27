@@ -386,7 +386,7 @@ function createServer({ shell = {}, takeovers = new Takeovers() } = {}) {
 
     'POST /api/settings': (body) => {
       const before = store.loadSettings().language;
-      const patch = pick(body, ['permissionMode', 'extraArgs', 'allowedTools', 'deniedTools', 'folderLock', 'jobsPerWorker', 'presets', 'startAtLogin', 'language', 'panelPinned', 'backgroundMaxWaitMin', 'preventSleepForWakes', 'preventSleepMinutes']);
+      const patch = pick(body, ['permissionMode', 'extraArgs', 'allowedTools', 'deniedTools', 'folderLock', 'jobsPerWorker', 'handoffAtTokens', 'wakeFreshAfterMin', 'presets', 'startAtLogin', 'language', 'panelPinned', 'backgroundMaxWaitMin', 'preventSleepForWakes', 'preventSleepMinutes']);
       if ('backgroundMaxWaitMin' in patch) {
         const n = Number(patch.backgroundMaxWaitMin);
         if (!Number.isFinite(n) || n < 0 || n > 7 * 24 * 60) throw new Error('The longest wait of a background job is in minutes, from 0 (no limit) to 10080 (a week).');

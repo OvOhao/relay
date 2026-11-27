@@ -127,7 +127,7 @@ function changesMeta(cwd, changes) {
 function pickCommandResults(all) {
   const keep = new Set();
   let failing = 0;
-  all.forEach((c, i) => { if (c.exitCode !== 0 && failing < 15) { keep.add(i); failing++; } });
+  all.forEach((c, i) => { if (c.exitCode != null && c.exitCode !== 0 && failing < 15) { keep.add(i); failing++; } });
   for (let i = all.length - 1; i >= 0 && keep.size < 30; i--) keep.add(i);
   return [...keep].sort((a, b) => a - b).map((i) => ({ ...all[i], index: i + 1 })).map((c) => ({ ...c, tail: clip(c.tail, 3000) }));
 }
@@ -268,7 +268,7 @@ function buildPrompt({ task, context, ledger, resumed, scopes = null, isolated =
     '',
     ...(handoff ? [
       `## Handoff from this thread's previous session (handoff ${handoff.n})`,
-      'The previous worker session on this line of work ran out of context, so you continue its work in a new session. Its handoff note:',
+      'Continue the previous worker’s task in this new session using its handoff note:',
       '',
       handoff.note,
       '',
@@ -367,7 +367,7 @@ const HANDOFF_PROMPT = [
   'Do no more work and call no tools. Write a handoff note for the worker who takes over, in Markdown, with exactly these sections:',
   '## Goal', '## Decisions made', '## State of files and runs (what changed, what is committed, what is running and where its logs and results are)',
   '## Open issues', '## Next step',
-  'Be concrete: paths, commands, run ids, numbers. Reply with the note only.',
+  'Include a short index of files touched, commands with exit codes, run ids, decisions made and open items. Mark unknowns explicitly. Reply with the note only.',
 ].join('\n');
 const pctOf = (at, defWindow) => (at && at.tokens ? `${Math.round((100 * at.tokens) / (at.window || defWindow))}% (${Math.round(at.tokens / 1000)}k of ${Math.round((at.window || defWindow) / 1000)}k tokens)` : '?');
 const handoffDir = (cwd) => path.join(store.home(), '.relay-handoff', path.basename(memory.projectDir(cwd)));
@@ -381,6 +381,35 @@ function saveHandoffNote(cwd, name, n, note) {
   } catch { /* the note still goes into the new session's prompt */ }
   return f;
 }
+// Keep the recovery read permission scoped to actual transcript files. Isolated Claude workers
+// read their own saved tool outputs, while top-level transcripts are denied by the isolation rules.
+function recoveryTranscripts({ cwd, sessionId, account, provider, isolatedClaude }) {
+  if (!sessionId) return [];
+  const transcripts = require('./sessions');
+  if (provider === 'codex') {
+    const file = account && require('./backends/codex').findRollout(account.configDir, sessionId);
+    if (file && fs.lstatSync(file).isSymbolicLink()) return [];
+    return file ? [file] : [];
+  }
+  const copies = transcripts.locate(sessionId, { cwd, configDirs: transcripts.claudeConfigDirs() })
+    .filter(copy => {
+      try { return fs.realpathSync(copy.file) === copy.file; } catch { return false; }
+    }).sort((a, b) => b.size - a.size || b.mtimeMs - a.mtimeMs);
+  const paths = copies.map(copy => copy.file);
+  if (isolatedClaude && paths.length) {
+    const dir = path.join(path.dirname(paths[0]), sessionId, 'tool-results');
+    // Claude may never have saved a large tool result in this session.
+    for (const parent of [path.dirname(dir), dir]) {
+      try { fs.mkdirSync(parent, { mode: 0o700 }); } catch (err) { if (err.code !== 'EEXIST') throw err; }
+      if (fs.realpathSync(parent) !== parent) throw new Error('Unexpected symlink in session recovery directory.');
+    }
+    const copy = path.join(fs.mkdtempSync(path.join(dir, 'relay-recovery-')), 'transcript.jsonl');
+    fs.copyFileSync(paths[0], copy, fs.constants.COPYFILE_EXCL);
+    paths.unshift(copy);
+  }
+  return paths;
+}
+
 // When the old session cannot write a note (its context is already full): one from what Relay kept about the thread.
 function fallbackNote({ cwd, thread, task, existing, wake, items = [], files, commands, sid, why = '' }) {
   const entries = memory.readLedger(cwd).filter((e) => (thread ? e.thread === thread : false)).slice(-8);
@@ -666,6 +695,8 @@ async function runWorker({
   const handoffAt = Number(hs.handoffAt) > 0 && Number(hs.handoffAt) <= 1 ? Number(hs.handoffAt) : 0.7;
   const ctxDefaultWindow = Number(hs.contextWindow) > 0 ? Number(hs.contextWindow) : 200000;
   let ctx = { tokens: null, window: null };
+  const atCap = (context) => context.tokens >= Math.min(hs.handoffAtTokens, handoffAt * (context.window || ctxDefaultWindow));
+  let wakeSessionMode = 'resumed';
   let phase = 'work';
   let noteText = '';
   let handoffDue = null;
@@ -745,7 +776,15 @@ async function runWorker({
     // scheduled check, with the job's original task for reference).
     freshPrompt = (h) => buildPrompt({
       ...promptBase, resumed: false, handoff: h,
-      task: wake ? `${park.wakePrompt(wake.n || 1, wakeOpts)}\n\nThe job's original task, for reference:\n${task}` : String(task),
+      task: wake ? [
+        park.wakePrompt(wake.n || 1, wakeOpts),
+        `Park plan: ${[wake.parkCheck, wake.parkNote, wake.watchCommand].filter(Boolean).join(' · ') || 'unspecified'}`,
+        `Wake reason: ${wake.why || 'scheduled check'}`,
+        `Last report:\n${clip(wake.report || '', 3000)}`,
+        ...(wake.report?.length > 3000 ? [wake.report.slice(Math.max(3000, wake.report.length - 1500))] : []),
+        `Previous relay-summary: ${JSON.stringify(wake.relaySummary || project.parseSummary(wake.report).summary)}`,
+        `The job's original task, for reference:\n${task}`,
+      ].join('\n\n') : String(task),
       ledger: isolatedJob ? '' : memory.ledgerText(cwd, {}),
     });
     // Context handoff: how full the session it continues was at the end of its last run.
@@ -753,7 +792,9 @@ async function runWorker({
     sessions = Array.isArray(src.sessions) ? [...src.sessions] : [];
     handoffs = Number(src.handoffs) || 0;
     const priorCtx = src.context && src.context.sessionId && src.context.sessionId === engine.sessionId ? src.context : null;
-    if (priorCtx && engine.sessionId && priorCtx.tokens / (priorCtx.window || ctxDefaultWindow) >= handoffAt) handoffDue = priorCtx;
+    if (priorCtx && engine.sessionId && atCap(priorCtx)) handoffDue = priorCtx;
+    const coldWake = () => wake && priorCtx?.tokens > 80000 && priorCtx.at > 0 && Date.now() - priorCtx.at > hs.wakeFreshAfterMin * 60000;
+    if (priorCtx) ctx = { ...priorCtx };
     if (wake) run.lastLine = `${wake.manual ? 'Progress check' : 'Scheduled check'} (wake ${wake.n || 1})…`;
 
     // Its place in line for a worker counts from now, before the folder snapshot below (minutes in a large folder on a
@@ -803,6 +844,7 @@ async function runWorker({
       }
       tick();
     });
+    engine.on('modelCall', () => { if (phase === 'work') ctx.at = Date.now(); });
     engine.on('item', (it) => {
       if (it.kind === 'context') {
         if (phase !== 'work') return; // the handoff note call's numbers belong to the old session
@@ -815,9 +857,11 @@ async function runWorker({
       if (it.kind === 'init' && it.model) { modelUsed = it.model; run.model = it.model; }
       if (it.kind === 'tool_result' && it.error && it.id) failedTools.add(it.id);
       // a command's exit code and last output lines (Codex reports both): kept for a follow-up job's input
-      if (it.kind === 'tool_result' && it.exitCode !== undefined && cmdResults.length < 500) {
-        const call = it.id ? toolById.get(it.id) : null;
-        cmdResults.push({ command: clip(String((call && call.input && call.input.command) || (call && call.summary) || '?'), 400), exitCode: it.exitCode, tail: String(it.tail || '') });
+      const call = it.kind === 'tool_result' && it.id ? toolById.get(it.id) : null;
+      if (it.kind === 'tool_result' && (it.exitCode !== undefined || call?.name === 'Bash') && cmdResults.length < 500) {
+        const code = it.error ? /^Exit code (\d+)\b/i.exec(it.text || '') : null;
+        const exitCode = it.exitCode ?? (it.error ? code ? Number(code[1]) : null : 0);
+        cmdResults.push({ command: clip(String((call && call.input && call.input.command) || (call && call.summary) || '?'), 400), exitCode, tail: String(it.tail || '') });
         if (cmdResults.length > 400) cmdResults.splice(0, 100);
       }
       if ((it.kind === 'text' || it.kind === 'tool' || it.kind === 'result') && runItems.length < 50000) runItems.push({ kind: it.kind, text: it.kind === 'text' ? it.text : '' });
@@ -861,7 +905,7 @@ async function runWorker({
         // the repository's git data and every account's auto memory folders (core/project.js isolationDenies)
         const configDirs = [...store.load().map((a) => a.configDir), path.join(os.homedir(), '.claude')];
         // the session it continues (a thread, a wake) keeps its own folder readable (saved tool outputs)
-        const iso = project.isolationDenies({ cwd, configDirs, ownSessions: [engine.sessionId].filter(Boolean) });
+        const iso = project.isolationDenies({ cwd, configDirs, ownSessions: [engine.sessionId, ...sessions.map(session => session.id)].filter(Boolean) });
         deniedTools.push(...iso.rules);
         hiddenAbs.push(...iso.abs);
         denyKeep.push(...iso.own);
@@ -890,32 +934,68 @@ async function runWorker({
     const roTools = { permissionMode: 'default', allowedTools: [...new Set([...allowedTools, ...(config.healthChecks || []).filter((c) => c && c.cmd).map((c) => `Bash(${String(c.cmd).trim()})`), ...wakeCmds.map((c) => `Bash(${c.trim()})`)])], deniedTools: [...new Set([...deniedTools, ...EDIT_TOOLS])] };
     // A Codex job's read-only phase (a lock-free wake check) runs read-only ('plan', no writable sandbox).
     const roCodex = { permissionMode: 'plan', allowedTools: [], deniedTools: [] };
-    const sendWork = (p) => { runItems = []; const perms = roPhase ? (codex ? roCodex : roTools) : { permissionMode, allowedTools, deniedTools }; return engine.send({ prompt: p, cwd, ...perms, workerConfig: config, appendSystemPrompt: systemText, hidePaths: hiddenAbs, isolated: isolatedJob, sandbox: roPhase ? null : codexSandbox, hidden: true }); };
+    const recoveryPaths = sessions.flatMap(session => session.transcripts || []);
+    const sendWork = async (prompt) => {
+      runItems = [];
+      const perms = roPhase ? (codex ? roCodex : roTools) : { permissionMode, allowedTools, deniedTools };
+      while (!signal?.aborted) {
+        const turn = await engine.send({
+          prompt, cwd, ...perms, workerConfig: config, recoveryPaths,
+          allowedTools: codex ? perms.allowedTools : [...perms.allowedTools, ...recoveryPaths.map(p => project.absRule('Read', p))],
+          checkTurn: codex ? null : () => atCap(ctx),
+          appendSystemPrompt: systemText, hidePaths: hiddenAbs, isolated: isolatedJob, sandbox: roPhase ? null : codexSandbox, hidden: true,
+        });
+        if (turn !== 'turn_limit' || engine.stopped || signal?.aborted) return;
+        if (!await handOff('proactive', { ...ctx })) return;
+        prompt = freshPrompt(handoffNote);
+        runItems = [];
+      }
+    };
     // Hands the thread to a new session: asks the old one for a handoff note (or builds one from what Relay kept),
     // saves it under Relay's home, and clears the session so the next send starts a new one.
     const handOff = async (reason, at) => {
       const oldSid = engine.sessionId;
-      const oldAccount = engine.account;
+      const oldAccount = reason === 'provider' ? wake.account : engine.account;
       phase = 'note';
       noteText = '';
       noteItems = [];
-      run.lastLine = reason === 'lost' ? 'The thread\'s session cannot be resumed on any account: Relay builds a handoff note…' : `Context ${reason === 'proactive' ? 'nearly full' : 'full'}: asking the session for a handoff note…`;
+      run.lastLine = reason === 'lost' ? 'The thread\'s session cannot be resumed on any account: Relay builds a handoff note…' : reason === 'cold' ? 'Preparing a fresh wake from the last report…' : `Context ${reason === 'proactive' ? 'nearly full' : 'full'}: asking the session for a handoff note…`;
       tick();
       onProgress(run.lastLine);
       let note = '';
       // a lost session (nowhere to resume it) cannot write a note: Relay builds one from the thread's reports and ledger
       // (so does a check that moved to another provider: the old session lives on the limited one)
-      if (oldSid && reason !== 'lost' && reason !== 'provider' && !(signal && signal.aborted)) {
+      if (oldSid && reason !== 'lost' && reason !== 'provider' && reason !== 'cold' && !(signal && signal.aborted)) {
         await engine.send({ prompt: HANDOFF_PROMPT, cwd, permissionMode: codex ? 'plan' : 'default', allowedTools: [], deniedTools: [...new Set([...deniedTools, ...EDIT_TOOLS])], workerConfig: config, appendSystemPrompt: systemText, hidePaths: hiddenAbs, isolated: isolatedJob, hidden: true });
         if (engine.status !== 'error' && !engine.stopped) note = String(noteText || '').trim();
       }
       phase = 'work';
       if (signal && signal.aborted) return false;
       const built = !note;
-      if (built) note = fallbackNote({ cwd, thread, task, existing, wake, items: engine.items, files, commands, sid: oldSid, why: reason === 'lost' ? 'the previous session could not be found on any account, so it could not be resumed' : reason === 'provider' ? `every worker of the job's provider (${wake && wake.provider}) was at its limit, so this read-only check continues on ${provider}` : '' });
+      if (built) note = fallbackNote({ cwd, thread, task, existing, wake, items: engine.items, files, commands, sid: oldSid, why: reason === 'cold' ? 'the parked session exceeded the cache idle interval' : reason === 'lost' ? 'the previous session could not be found on any account, so it could not be resumed' : reason === 'provider' ? `every worker of the job's provider (${wake && wake.provider}) was at its limit, so this read-only check continues on ${provider}` : '' });
+      const paths = recoveryTranscripts({ cwd, sessionId: oldSid, account: store.get(oldAccount),
+        provider: reason === 'provider' ? wake.provider : provider, isolatedClaude: isolatedJob && !codex });
+      recoveryPaths.push(...paths);
+      const previous = src.sessionId === oldSid ? src : {};
+      const summary = project.parseSummary(pickReport(runItems).text).summary || previous.relaySummary || project.parseSummary(previous.report).summary || {};
+      const results = [...(previous.commandResults || []), ...cmdResults].slice(-12);
+      const indexedCommands = results.map(c => `${c.command} (exit ${c.exitCode ?? 'unknown'})`);
+      for (const cmd of commands) if (!results.some(r => r.command === cmd)) indexedCommands.push(`${cmd} (exit unknown)`);
+      const decisions = /^## Decisions made[^\n]*\n([\s\S]*?)(?=\n## |$)/im.exec(note)?.[1]?.trim();
+      const index = [
+        paths.length ? `Details from the previous session are in ${paths[0]}; grep it for specifics instead of guessing.` : `Transcript unavailable for session ${oldSid || 'unknown'}.`,
+        ...(paths.length > 1 ? [`Additional transcript paths: ${paths.slice(1).join(', ')}`] : []),
+        '## Recovery index',
+        `Files touched: ${[...new Set([...files, ...(previous.files || []), ...(summary.key_files || [])])].slice(0, 30).join(', ') || 'none recorded'}`,
+        `Commands with exit codes: ${[...new Set(indexedCommands)].slice(-12).join('; ') || 'none recorded'}`,
+        `Run ids: ${[...new Set([...(summary.run_ids || []), ...(wake?.runIds || [])])].join(', ') || 'none recorded'}`,
+        `Decisions made: ${decisions ? clip(decisions, 600) : 'none separately recorded'}`,
+        `Open items: ${[...(summary.decisions_needed || []), summary.next_step, wake?.parkCheck].filter(Boolean).join('; ') || 'see the handoff note below'}`,
+      ];
+      note = [...index, '', note].join('\n');
       handoffs += 1;
       const noteFile = saveHandoffNote(cwd, thread || (wake && wake.jobId ? `job-${wake.jobId}` : `one-off-${runId}`), handoffs, note);
-      sessions.push({ id: oldSid || null, account: oldAccount || null, endedAt: Date.now(), reason, ...(wake ? { wake: wake.n || 1 } : {}), ...(at && at.tokens ? { tokens: at.tokens, window: at.window || ctxDefaultWindow } : {}), note: noteFile, noteBy: built ? 'relay' : 'worker' });
+      sessions.push({ id: oldSid || null, account: oldAccount || null, endedAt: Date.now(), reason, ...(wake ? { wake: wake.n || 1 } : {}), ...(at && at.tokens ? { tokens: at.tokens, window: at.window || ctxDefaultWindow } : {}), transcripts: paths, note: noteFile, noteBy: built ? 'relay' : 'worker' });
       handed.push({ reason, n: handoffs, file: noteFile, built, from: oldSid, at });
       engine.sessionId = null; // the next send starts a new session (on the same account when it is free)
       ctx = { tokens: null, window: null };
@@ -933,20 +1013,22 @@ async function runWorker({
         engine.sessionId = wake.sessionId;
         if (await handOff('provider', null)) first = freshPrompt(handoffNote);
         engine.sessionId = null;
-      } else if (handoffDue && await handOff('proactive', handoffDue)) first = freshPrompt(handoffNote);
+      } else if (coldWake() && await handOff('cold', priorCtx)) first = freshPrompt(handoffNote);
+      else if (handoffDue && await handOff('proactive', handoffDue)) first = freshPrompt(handoffNote);
+      if (wake && !engine.sessionId) wakeSessionMode = 'fresh';
       if (!(signal && signal.aborted)) {
         const sending = sendWork(first);
         if (signal && signal.aborted) engine.stop(); // aborted while the first attempt was being set up
         await sending;
       }
       // The session ran out of context during the run: hand off and run the task again in a new session (once).
-      if (!engine.stopped && !(signal && signal.aborted) && engine.status === 'error' && engine.lastError && engine.lastError.code === 'context_limit' && handed.length < 2) {
+      if (!engine.stopped && !(signal && signal.aborted) && engine.status === 'error' && engine.lastError && engine.lastError.code === 'context_limit') {
         const at = ctx.tokens ? { tokens: ctx.tokens, window: ctx.window || ctxDefaultWindow } : null;
         if (await handOff('reactive', at)) await sendWork(freshPrompt(handoffNote));
       }
       // The session could not be resumed anywhere (never carried, or its transcript is gone): never fail the job with
       // "No conversation found"; continue the thread in a new session with a note Relay builds from its reports.
-      if (!engine.stopped && !(signal && signal.aborted) && engine.status === 'error' && engine.lastError && engine.lastError.code === 'session_missing' && handed.length < 3) {
+      if (!engine.stopped && !(signal && signal.aborted) && engine.status === 'error' && engine.lastError && engine.lastError.code === 'session_missing') {
         lostWhy = engine.lastError.message;
         if (await handOff('lost', null)) await sendWork(freshPrompt(handoffNote));
       }
@@ -1123,7 +1205,7 @@ async function runWorker({
 
   // A run that stops early keeps its worker session: the next call on the same thread resumes it.
   // How full the session is now (kept with its id: a later call compares it with the session it resumes).
-  const ctxRec = ctx.tokens && engine.sessionId ? { tokens: ctx.tokens, window: ctx.window || ctxDefaultWindow, sessionId: engine.sessionId, at: Date.now() } : null;
+  const ctxRec = ctx.tokens && engine.sessionId ? { tokens: ctx.tokens, window: ctx.window || ctxDefaultWindow, sessionId: engine.sessionId, at: ctx.at } : null;
   const chain = { sessions: sessions.slice(-50), handoffs, ...(ctxRec ? { context: ctxRec } : {}) };
   const keepSession = (reason) => {
     if (thread && engine.sessionId) memory.putThread(cwd, thread, { sessionId: engine.sessionId, account: engine.account, provider, title: ledgerTitle, lastSummary: `stopped: ${reason}`, stopped: true, isolated: isolatedJob, ...chain });
@@ -1137,7 +1219,7 @@ async function runWorker({
   const lockMeta = engine && engine.pickLock ? { pickLock: engine.pickLock } : {};
   // A scheduled check: when it was due, when the runner woke it and when a worker took it (every ledger entry of it).
   const wakeInfo = wake && wake.wokeAt ? {
-    n: wake.n || 1, wakeAt: wake.dueAt || null, wokeAt: wake.wokeAt, lateMs: wake.lateMs != null ? wake.lateMs : null, ...(wake.manual ? { manual: true } : {}),
+    sessionMode: wakeSessionMode, contextTokens: wake.context?.sessionId === wake.sessionId ? wake.context?.tokens ?? null : null, n: wake.n || 1, wakeAt: wake.dueAt || null, wokeAt: wake.wokeAt, lateMs: wake.lateMs != null ? wake.lateMs : null, ...(wake.manual ? { manual: true } : {}),
     workerAt: firstReserveAt, waitMs: firstReserveAt ? Math.max(0, firstReserveAt - wake.wokeAt) : null,
     // the wait in parts: the folder lock (0 for a lock-free check), the snapshot before the start, the worker wait
     lockWaitMs, snapshotMs, workerWaitMs: firstReserveAt && engineAt ? Math.max(0, firstReserveAt - engineAt) : null,
@@ -1145,6 +1227,10 @@ async function runWorker({
     ...(handed.length ? { handoff: handed.map((h) => ({ reason: h.reason, n: h.n })) } : {}),
     ...(wake.switchProvider ? { switchedTo: wake.switchProvider } : {}),
   } : null;
+  if (wakeInfo) {
+    runMeta.wakeTiming = wakeInfo;
+    unfinished.meta.wakeTiming = wakeInfo;
+  }
   const ledger = (entry) => memory.appendLedger(cwd, { ...entry, ...rulesMeta, ...(jobId || (wake && wake.jobId) ? { jobId: jobId || wake.jobId } : {}), ...(wakeInfo ? { wake: wakeInfo } : {}) });
   const resumeHint = thread && engine.sessionId ? ` Call again with thread "${thread}" to continue where it stopped.` : '';
 
@@ -1332,7 +1418,7 @@ async function runWorker({
   const flagText = flags.length ? `${flags.join(', ')}. ` : '';
   const plain = shown.replace(/```[ \t]*relay-summary[\s\S]*?```/g, '').replace(/\s+/g, ' ').trim();
   const summary = clip(`${flagText}${parked ? `PARKED until ${park.localTime(parked.wakeAt)} (check: ${parked.check}). ` : ''}${plain}`, 1500);
-  if (thread) memory.putThread(cwd, thread, { sessionId: engine.sessionId, account: engine.account, provider, title: ledgerTitle, lastSummary: summary, files: [...files], stopped: false, isolated: isolatedJob, ...chain });
+  if (thread) memory.putThread(cwd, thread, { sessionId: engine.sessionId, account: engine.account, provider, title: ledgerTitle, lastSummary: summary, files: [...files], commandResults: pickCommandResults(cmdResults), relaySummary, stopped: false, isolated: isolatedJob, ...chain });
   ledger({
     thread, account: codex ? `${who} (codex${modelUsed ? ` ${modelUsed}` : ''})` : who, title: ledgerTitle, summary, files: [...files], commands: commands.slice(0, 8).map((c) => clip(c, 100)), ok: true,
     ...(flags.length ? { flags } : {}), ...(relaySummary ? { relaySummary } : {}), ...(scan.breaches.length ? { breach: scan.breaches.slice(0, 20) } : {}), ...concurrentMeta,
@@ -1342,7 +1428,7 @@ async function runWorker({
     ...rulesMeta, ...lockMeta, flags, relaySummary, summaryNote, presets: usedPresets.map((p) => p.id), ...chain, priority: prio, ...concurrentMeta, ...runMeta,
     ...(readOnly ? {} : changesMeta(cwd, changes)), ...(diffStat ? { diffStat } : {}),
     ...(hc.warning ? { healthWarning: hc.warning } : {}),
-    ...(carriedLog.length ? { carried: carriedLog } : {}), ...(wakeInfo ? { wakeTiming: wakeInfo } : {}),
+    ...(carriedLog.length ? { carried: carriedLog } : {}),
     ...(out ? { outputSaved, ...(relayReport ? { relayReport } : {}), ...(outputError ? { outputError } : {}) } : {}),
     ...(checks.length ? { checks: checks.map((c) => ({ ...c, tail: c.tail ? clip(c.tail, 4000) : c.tail })) } : {}),
     ...(checksNote ? { checksNote } : {}),
@@ -1369,6 +1455,7 @@ async function runWorker({
       hc.warning ? `[relay] ${hc.warning}` : hc.note ? `[relay] ${hc.note}.` : '',
       ...handed.map((h) => (h.reason === 'lost'
         ? `[relay] Session handoff ${h.n}: the thread's session could not be resumed on any account (${clip(lostWhy || 'not found', 300)}), so Relay built a handoff note from the thread's reports and ledger (${h.file}); the work continued in a new session.`
+        : h.reason === 'cold' ? `[relay] Fresh wake: the previous session had ${h.at.tokens} tokens and exceeded the configured idle time. Recovery note: ${h.file}.`
         : `[relay] Context handoff ${h.n} (${h.reason === 'proactive' ? `the session was at ${pctOf(h.at, ctxDefaultWindow)} of its context window` : 'the session ran out of context during the run'}): ${h.built ? 'the old session could not write a note, so Relay built one from the thread\'s reports and ledger' : 'the old session wrote a handoff note'} (${h.file}); the work continued in a new session.`)),
       ...carriedLog.map((c) => `[relay] The session moved to ${c.account}: Relay copied it there first (${c.bytes} bytes${c.files ? `, ${c.files} more files` : ''}, from ${c.from}).`),
       scan.breaches.length ? `[relay] ISOLATION BREACH: the worker touched paths it was told to stay out of (hide_paths): ${breachList(scan.breaches)}. Treat its independence as compromised.` : '',

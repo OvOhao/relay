@@ -202,7 +202,7 @@ function unsafeCwd(cwd) {
 // `hidePaths`: absolute paths inside the job folder the job may not read (hide_paths), denied after the folder itself.
 // `sandbox` (a write job): `write` folders writable, then `readOnly` paths (protected) back to read under them; only
 // paths inside the job folder are ever made writable.
-function profileEntries(cwd, hidePaths = [], sandbox = null) {
+function profileEntries(cwd, hidePaths = [], sandbox = null, recoveryPaths = []) {
   const h = os.homedir();
   const e = { ':minimal': 'read', ':workspace_roots': 'read' };
   for (const p of ['/opt/homebrew', '/usr/local']) if (fs.existsSync(p)) e[p] = 'read'; // git, rg, node, python
@@ -219,13 +219,14 @@ function profileEntries(cwd, hidePaths = [], sandbox = null) {
     // protected paths, and the git dirs' hooks/ and config, back to read under a writable folder
     for (const p of sandbox.readOnly || []) if ((inside(p, cwd) || extra.some((x) => inside(p, x))) && !(path.resolve(p) in e && e[path.resolve(p)] !== 'write')) e[path.resolve(p)] = 'read';
   }
+  for (const p of recoveryPaths) e[path.resolve(p)] = 'read';
   for (const p of hidePaths || []) e[path.resolve(p)] = 'deny';
   return e;
 }
 
 const tomlStr = (s) => JSON.stringify(String(s)); // a JSON string is a valid TOML basic string
-function profileArgs(cwd, hidePaths = [], sandbox = null) {
-  const fsTable = Object.entries(profileEntries(cwd, hidePaths, sandbox)).map(([p, a]) => `${tomlStr(p)}=${tomlStr(a)}`).join(',');
+function profileArgs(cwd, hidePaths = [], sandbox = null, recoveryPaths = []) {
+  const fsTable = Object.entries(profileEntries(cwd, hidePaths, sandbox, recoveryPaths)).map(([p, a]) => `${tomlStr(p)}=${tomlStr(a)}`).join(',');
   const name = profileName(sandbox);
   // a write job states the network either way (loopback only, off or on); the read-only profile has no network key
   const net = writeMode(sandbox) ? `,${NET_TOML[netMode(sandbox)]}` : '';
@@ -233,7 +234,7 @@ function profileArgs(cwd, hidePaths = [], sandbox = null) {
 }
 
 // Flags every run gets, new or resumed.
-function isolationArgs(cwd, hidePaths = [], sandbox = null) {
+function isolationArgs(cwd, hidePaths = [], sandbox = null, recoveryPaths = []) {
   return [
     '--ignore-user-config', '--ignore-rules', '--skip-git-repo-check',
     ...FEATURES_OFF.flatMap((f) => ['--disable', f]),
@@ -242,7 +243,7 @@ function isolationArgs(cwd, hidePaths = [], sandbox = null) {
     '-c', 'mcp_servers={}',
     '-c', `sandbox_mode=${tomlStr(writeMode(sandbox) ? 'workspace-write' : 'read-only')}`,
     '-c', `shell_environment_policy.set={GIT_CONFIG_GLOBAL="/dev/null"${writeMode(sandbox) && sandbox.tmp && extraWritable(sandbox.tmp, 'tmp') ? `,TMPDIR=${tomlStr(sandbox.tmp)}` : ''}${writeMode(sandbox) ? `,PATH=${tomlStr(sandboxPath())}` : ''}}`,
-    ...profileArgs(cwd, hidePaths, sandbox),
+    ...profileArgs(cwd, hidePaths, sandbox, recoveryPaths),
   ];
 }
 
@@ -255,7 +256,7 @@ const fail = (code, message) => Object.assign(new Error(message), { code });
 // isolated (an isolated job): the repository's git data is denied too (history would show other reviews). Home is
 // denied anyway, but a .git inside the job folder (cwd is the git root) or a repository outside home is not.
 // sandbox (a write job): { write: [absolute folders it may write], readOnly: [protected paths under them], network }.
-function buildArgs({ sessionId, model, effort, permissionMode, appendSystemPrompt = '', cwd, hidePaths = [], isolated = false, sandbox = null } = {}) {
+function buildArgs({ recoveryPaths, sessionId, model, effort, permissionMode, appendSystemPrompt = '', cwd, hidePaths = [], isolated = false, sandbox = null } = {}) {
   if (permissionMode !== 'plan' && !writeMode(sandbox)) throw fail('codex_read_only', 'A Codex job is read-only (read_only: true) unless it names what it changes (scope or write_paths).');
   if (permissionMode === 'plan') sandbox = null; // a read-only run never gets a writable entry
   if (!model) throw fail('codex_model_required', 'This Codex account has no model set: Codex needs one (e.g. `relay add-codex <name> <home> --model <id>`).');
@@ -264,7 +265,7 @@ function buildArgs({ sessionId, model, effort, permissionMode, appendSystemPromp
     '--json', '-m', model,
     ...(effort ? ['-c', `model_reasoning_effort=${tomlStr(effort)}`] : []),
     ...(appendSystemPrompt ? ['-c', `developer_instructions=${tomlStr(appendSystemPrompt)}`] : []),
-    ...isolationArgs(cwd, isolated && cwd ? [...(hidePaths || []), ...require('../project').gitDataDirs(cwd)] : hidePaths, sandbox),
+    ...isolationArgs(cwd, isolated && cwd ? [...(hidePaths || []), ...require('../project').gitDataDirs(cwd)] : hidePaths, sandbox, recoveryPaths),
   ];
   if (sessionId) return ['exec', 'resume', ...common, sessionId, '-']; // started in the job folder: resume has no -C
   // No `-s read-only` here: the -s flag overrides default_permissions, and the run then gets the stock read-only
