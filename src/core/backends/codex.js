@@ -415,7 +415,7 @@ function rowsFromRateLimits(rl) {
   return { session, week, others: rows.filter((r) => r !== session && r !== week), planType: rl?.planType || null, limitReached: rl?.rateLimitReachedType || null };
 }
 
-function appServer(acct, timeoutMs) {
+function appServer(acct, timeoutMs, modelsOnly = false) {
   return new Promise((resolve) => {
     let child;
     try {
@@ -424,6 +424,8 @@ function appServer(acct, timeoutMs) {
       return resolve({ error: e.message });
     }
     const got = {};
+    const models = new Set();
+    const cursors = new Set();
     let done = false;
     const finish = (res) => { if (done) return; done = true; clearTimeout(timer); try { child.stdin.end(); } catch { /* gone */ } child.kill(); resolve(res); };
     const timer = setTimeout(() => finish({ error: `timed out after ${Math.round(timeoutMs / 1000)} s`, timedOut: true, ...got }), timeoutMs);
@@ -435,9 +437,22 @@ function appServer(acct, timeoutMs) {
       let m;
       try { m = JSON.parse(line); } catch { return; }
       if (m.id === 1) {
+        if (m.error) return finish({ error: m.error.message || 'Initialization failed' });
         send({ method: 'initialized' });
+        if (modelsOnly) return send({ id: 4, method: 'model/list', params: {} });
         send({ id: 2, method: 'account/rateLimits/read' });
         send({ id: 3, method: 'account/read', params: { refreshToken: false } });
+      } else if (modelsOnly && m.id === 4) {
+        if (!Array.isArray(m.result?.data)) return finish({ error: m.error?.message || 'Invalid model list' });
+        for (const row of m.result.data) {
+          const model = row?.model || row?.id;
+          if (typeof model === 'string' && store.cleanModel(model)) models.add(model);
+        }
+        const cursor = m.result.nextCursor;
+        if (!cursor) return finish({ models: [...models] });
+        if (cursors.has(cursor)) return finish({ error: 'Repeated model list cursor' });
+        cursors.add(cursor);
+        send({ id: 4, method: 'model/list', params: { cursor } });
       } else if (m.id === 2 || m.id === 3) {
         got[m.id === 2 ? 'limits' : 'account'] = m.error ? { error: m.error } : m.result;
         if (got.limits && got.account) finish(got);
@@ -655,7 +670,7 @@ async function register({ name, codexHome, model }) {
 }
 
 module.exports = {
-  id, PROFILE, WRITE_PROFILE, NET_TEXT, netMode, systemReads, extraWritable, sandboxPath, pathReads, resumeAcrossAccounts, buildArgs, deniedCommandHits, commandParts, env, spawn, killTree, prepare, parseEvent, sessionIdFrom, limitFromEvent,
+  appServer, runCmd, id, PROFILE, WRITE_PROFILE, NET_TEXT, netMode, systemReads, extraWritable, sandboxPath, pathReads, resumeAcrossAccounts, buildArgs, deniedCommandHits, commandParts, env, spawn, killTree, prepare, parseEvent, sessionIdFrom, limitFromEvent,
   resultFrom, outcome, detectLimit, detectAuth, readUsage, loginStatus, preflight, verifyRun, register,
   // for tests and the docs
   codexCmd, profileEntries, profileArgs, isolationArgs, programPaths, unsafeCwd, parseCodexReset, rowsFromRateLimits, isClaudeModel, canaryFile, findRollout,

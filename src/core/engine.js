@@ -316,6 +316,7 @@ class Engine extends EventEmitter {
   // under it) the run keeps its ticket fresh (its place in the queue), says at most once a minute that it is still
   // waiting, and tries again after a short jittered pause. Any other error is the caller's.
   async _pickPatient(preferred) {
+    if (this.provider === 'codex') await require('./codex-accounts').recheck();
     for (;;) {
       const stats = {};
       try {

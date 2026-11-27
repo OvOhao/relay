@@ -487,6 +487,7 @@ async function runWorker({
   if (codex && model && require('./backends').getBackend('codex').isClaudeModel(model)) {
     return { ok: false, code: 'bad_request', text: `"${model}" is a Claude model; for a Codex job omit model (the account's own is used) or give a Codex model id.` };
   }
+  if (codex) await require('./codex-accounts').recheck();
   const workers = store.load().filter((a) => isWorker(a) && !a.needsLogin && providerOf(a) === provider);
   if (!workers.length) {
     if (codex) return { ok: false, code: 'no_workers', text: 'NO_WORKER_AVAILABLE: Relay has no Codex account signed in (add one with `relay add-codex <name> <codexHome> --model <id>`). Nothing was started.' };

@@ -342,7 +342,7 @@ const saveSettings = (patch) => mutate(settingsFile(), {}, (cur) => {
 });
 
 module.exports = {
-  home, accountRoots, ownsConfigDir, codexRoot, isCodexArea, load, save, get, upsert, remove, update, newAccount, isReady, cleanModel, cleanEffort, EFFORTS,
+  changeAccounts, home, accountRoots, ownsConfigDir, codexRoot, isCodexArea, load, save, get, upsert, remove, update, newAccount, isReady, cleanModel, cleanEffort, EFFORTS,
   PRIORITIES, PRIORITY_RANK, cleanPriority,
   markLimited, markNeedsLogin, markUsed, setDesktop, observeLeader, getLeaderSeen, rememberAccountUuid, emailForUuid, nextAvailable, earliestUnblock,
   isWorker, TIERS, cleanTier, tierOf, backgroundWaitSec,

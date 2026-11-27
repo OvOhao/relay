@@ -18,6 +18,7 @@
 const path = require('path');
 const { spawn } = require('child_process');
 const store = require('./core/store');
+const codexAccounts = require('./core/codex-accounts');
 const setup = require('./core/setup');
 const hook = require('./core/hook');
 const connect = require('./core/connect');
@@ -71,6 +72,22 @@ async function main() {
       store.upsert({ ...store.newAccount(name, dir, email), needsLogin: true });
       const ok = await runLogin(store.get(name));
       if (ok && flag('desktop')) { store.setDesktop(name); console.log(`  marked as your Claude desktop app account`); }
+      break;
+    }
+    case 'codex-login': {
+      if (rest.length !== 1 && !(rest.length === 2 && rest[1] === '--device-auth')) throw new Error('usage: relay codex-login <name> [--device-auth]');
+      const acct = codexAccounts.account(rest[0]);
+      const manager = codexAccounts.loginManager(({ phase, message }) => console.log(message || phase));
+      const session = manager.start(acct, rest[1] === '--device-auth');
+      const cancel = () => manager.cancel(acct);
+      process.once('SIGINT', cancel);
+      try { await session.done; } finally { process.removeListener('SIGINT', cancel); }
+      if (session.state.phase !== 'signedIn') process.exitCode = 1;
+      break;
+    }
+    case 'codex-model': {
+      if (rest.length !== 2 && !(rest.length === 3 && rest[2] === '--other')) throw new Error('usage: relay codex-model <name> <model> [--other]');
+      console.log(await codexAccounts.saveModel(codexAccounts.account(rest[0]), rest[1], rest[2] === '--other'));
       break;
     }
     case 'add-codex': {
@@ -146,7 +163,7 @@ async function main() {
       break;
     }
     default:
-      console.log('relay add | add-codex <name> <codexHome> --model <id> | login <name> | list | desktop <name> | remove <name> | connect | disconnect | remove-all | hook install|uninstall|status');
+      console.log('relay add | add-codex <name> <codexHome> --model <id> | codex-login <name> [--device-auth] | codex-model <name> <model> [--other] | login <name> | list | desktop <name> | remove <name> | connect | disconnect | remove-all | hook install|uninstall|status');
   }
 }
 

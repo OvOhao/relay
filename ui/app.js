@@ -42,6 +42,7 @@ const T = {
     cap_title: (c) => c.unknown ? `Usage unknown → up to ${c.cap} jobs at once` : c.weekFull ? `Week at 95% or more → ${c.cap ? '1 job, every other worker is full' : 'no job while another worker has room'}` : `Daily spare ${c.spare}%/day → up to ${c.cap} jobs at once`, parked_wakes: (x) => `Parked · wakes ${x}`, more_jobs: (n) => `+${n} more`,
     parked_tip: 'Long-running work was launched and checked; no worker is held until this time, then the same session checks on it.',
     signin_needed: 'Sign-in needed', sign_in: 'Sign in',
+    codex_starting: 'Starting…', codex_waiting: 'Waiting for browser…', codex_signedIn: 'Signed in', codex_failed: 'Sign-in failed', codex_cancelled: 'Cancelled', codex_device: 'Use device code', codex_refresh: 'Refresh models',
     set_leader: 'Set as this window’s account', signin_again: 'Sign in again', remove: 'Remove',
     check_health: 'Check health', health_ok: 'Health ok', health_bad: (x) => `Health: ${x}`, health_checking: 'Checking health…',
     health_tip: (p, at) => `Last health check in ${p} at ${at}: the project's health_checks commands and workspace trust. Relay never changes an account's trust or permissions; relay_health tells you the fix.`,
@@ -157,6 +158,7 @@ const T = {
     cap_title: (c) => c.unknown ? `额度未知 → 同时最多 ${c.cap} 个任务` : c.weekFull ? `本周额度已用 95% 以上 → ${c.cap ? '其他 worker 都满了，可接 1 个' : '其他 worker 有空位时不接任务'}` : `每天可用余量 ${c.spare}%/天 → 同时最多 ${c.cap} 个任务`, parked_wakes: (x) => `已挂起 · ${x} 回来检查`, more_jobs: (n) => `还有 ${n} 个`,
     parked_tip: '长时间运行的任务已启动并确认在跑；到这个时间之前不占用任何 worker，到时同一个会话回来检查。',
     signin_needed: '需要重新登录', sign_in: '登录',
+    codex_starting: '正在启动…', codex_waiting: '等待浏览器…', codex_signedIn: '已登录', codex_failed: '登录失败', codex_cancelled: '已取消', codex_device: '使用设备代码', codex_refresh: '刷新模型',
     set_leader: '设为本窗口的账号', signin_again: '重新登录', remove: '移除',
     check_health: '检查健康状态', health_ok: '健康', health_bad: (x) => `健康：${x}`, health_checking: '正在检查…',
     health_tip: (p, at) => `${p} 的上次健康检查（${at}）：项目 health_checks 里的命令和工作区信任。Relay 不会改账号的信任或权限；relay_health 会给出修复方法。`,
@@ -575,10 +577,19 @@ function modelChip(a) {
     icon('layers', 'ic sm'), h('span', {}, name), icon('down', 'ic xs'));
 }
 
-// A Codex account (agent "codex") runs its own model, set when it was added: shown as text, there is no Claude model menu.
 const isCodex = (a) => a.provider === 'codex';
-function codexModel(a) {
-  return h('span', { class: 'chip-plain', title: a.model || '' }, icon('layers', 'ic sm'), h('span', { class: 'selectable' }, a.model || t('model_default')));
+function codexControls(a) {
+  const login = a.codexLogin;
+  const active = ['starting', 'waiting'].includes(login?.phase);
+  const button = (act, label, extra = {}) => h('button', {
+    class: 'btn sm', type: 'button', 'data-act': act, 'data-name': a.name, ...extra,
+  }, t(label));
+  return [
+    modelChip(a),
+    button('codex-signin', 'signin_again', { disabled: active, class: a.status === 'login' ? 'btn sm primary' : 'btn sm' }),
+    active ? button('codex-cancel', 'cancel') : button('codex-device', 'codex_device'),
+    login ? h('span', { role: 'status', class: 'selectable' }, t('codex_' + login.phase), login.message ? ' · ' + login.message : '') : null,
+  ];
 }
 
 /* ---------- account cards ---------- */
@@ -646,8 +657,7 @@ function accountCard(a, { overview = false } = {}) {
   const s = stateOf(a);
   const codex = isCodex(a);
   const foot = [
-    !overview && !a.desktop ? (codex ? codexModel(a) : modelChip(a)) : null,
-    // a Codex login is made in a terminal (CODEX_HOME=… codex login), never by running Claude Code in its folder
+    ...(codex ? codexControls(a) : !overview && !a.desktop ? [modelChip(a)] : []),
     a.status === 'login' && !codex ? h('button', { class: 'btn sm', type: 'button', 'data-act': 'signin', 'data-name': a.name }, icon('login', 'ic sm'), t('sign_in')) : null,
     ageLine(a),
   ].filter(Boolean);
@@ -1059,7 +1069,21 @@ window.addEventListener('resize', () => closeMenu(false));
 window.addEventListener('blur', () => closeMenu(false));
 document.addEventListener('scroll', (e) => { if (MENU && !MENU.menu.contains(e.target)) closeMenu(false); }, true);
 
+async function codexModelMenu(anchor, a, refresh = false) {
+  let models = [];
+  try { ({ models } = await api('/api/accounts/codex-models', { name: a.name, refresh })); }
+  catch (e) { toast(e.message); }
+  if (!anchor.isConnected) return;
+  openMenu(anchor, [
+    ...[...new Set([a.model, ...models].filter(Boolean))].map((model) => ({
+      label: model, checked: model === a.model, run: guard(() => api('/api/accounts/model', { name: a.name, model })),
+    })),
+    { label: t('model_custom'), run: () => openModelDialog(a) },
+    { label: t('codex_refresh'), run: guard(() => codexModelMenu(anchor, a, true)) },
+  ], t('model_label'));
+}
 function modelMenu(anchor, a) {
+  if (isCodex(a)) return codexModelMenu(anchor, a);
   const pick = (model) => guard(() => api('/api/accounts/model', { name: a.name, model }));
   const custom = a.model && !MODEL_CHOICES.includes(a.model);
   openMenu(anchor, [
@@ -1133,8 +1157,8 @@ function openAddDialog(prefill) {
 }
 function openModelDialog(a) {
   inputSheet({
-    title: t('model_custom_title'), sub: t('model_custom_sub'), label: t('model_label'), placeholder: 'claude-haiku-5-5',
-    value: a.model || '', okLabel: t('save'), submit: (model) => api('/api/accounts/model', { name: a.name, model }),
+    title: t('model_custom_title'), sub: isCodex(a) ? '' : t('model_custom_sub'), label: t('model_label'), placeholder: isCodex(a) ? '' : 'claude-haiku-5-5',
+    value: a.model || '', okLabel: t('save'), submit: (model) => api('/api/accounts/model', { name: a.name, model, other: true }),
   });
 }
 // Edit (i >= 0) or add (i = -1) a task preset; Delete removes it. Saved through the settings API, which checks it.
@@ -1343,6 +1367,9 @@ const ACT = {
   add: (el) => openAddDialog(el.dataset.email || ''),
   import: guard(() => api('/api/accounts/import-current', {})),
   leader: guard((el) => api('/api/accounts/desktop', { name: el.dataset.name })),
+  'codex-signin': guard((el) => api('/api/accounts/codex-login', { name: el.dataset.name })),
+  'codex-device': guard((el) => api('/api/accounts/codex-login', { name: el.dataset.name, deviceAuth: true })),
+  'codex-cancel': guard((el) => api('/api/accounts/codex-login', { name: el.dataset.name, cancel: true })),
   signin: guard((el) => api('/api/accounts/login', { name: el.dataset.name })),
   refresh: guard(() => { const now = Date.now(); S.accounts.forEach((a) => { S.manual[a.name] = now; }); schedule(); return api('/api/usage/refresh', {}); }),
   intro: () => startIntro(),

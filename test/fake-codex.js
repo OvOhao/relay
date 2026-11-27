@@ -24,12 +24,23 @@ const home = process.env.CODEX_HOME || '';
 const account = path.basename(home || 'unknown');
 const state = process.env.FAKE_STATE;
 const log = (o) => fs.appendFileSync(path.join(state, 'invocations.jsonl'), `${JSON.stringify({ account, cwd: process.cwd(), ...o })}\n`);
-const signedOut = (process.env.FAKE_CODEX_SIGNED_OUT || '').split(',').includes(account);
+const rejected = state && path.join(state, account + ".rejected");
+// FAKE_CODEX_TOKEN_REJECTED: the local auth file is there (`login status` says logged in) but the server answers 401
+const tokenRejected = (process.env.FAKE_CODEX_TOKEN_REJECTED || '').split(',').includes(account);
+const signedOut = (rejected && fs.existsSync(rejected)) || (process.env.FAKE_CODEX_SIGNED_OUT || '').split(',').includes(account);
 
 if (args[0] === 'login' && args[1] === 'status') {
   if (signedOut) { process.stderr.write('Not logged in\n'); process.exit(1); }
   process.stderr.write('Logged in using ChatGPT\n');
   process.exit(0);
+}
+
+if (args[0] === 'login') {
+  if (args.includes('--help')) { console.log('--device-auth'); return; }
+  if (process.env.FAKE_LOGIN === 'hang') { setInterval(() => {}, 10000); return; }
+  if (process.env.FAKE_LOGIN === 'fail') { console.error('Callback failed'); process.exit(1); }
+  if (rejected && fs.existsSync(rejected)) fs.unlinkSync(rejected);
+  return;
 }
 
 if (args[0] === 'app-server') {
@@ -38,8 +49,12 @@ if (args[0] === 'app-server') {
   rl.on('line', (line) => {
     const m = JSON.parse(line);
     if (m.id === 1) send({ id: 1, result: { userAgent: 'fake' } });
+    if (m.method === 'model/list') {
+      const second = !!m.params.cursor;
+      return send({ id: m.id, result: { data: [{ model: second ? 'model-b' : 'model-a' }], nextCursor: second ? null : 'page-two' } });
+    }
     if (m.id === 2) {
-      if (signedOut) return send({ id: 2, error: { code: -32000, message: 'unexpected status 401 Unauthorized: Missing bearer or basic authentication in header' } });
+      if (signedOut || tokenRejected) return send({ id: 2, error: { code: -32000, message: 'unexpected status 401 Unauthorized: Missing bearer or basic authentication in header' } });
       send({ id: 2, result: { rateLimits: { limitId: 'codex', primary: { usedPercent: 40, windowDurationMins: 10080, resetsAt: Math.floor(Date.now() / 1000) + 86400 }, secondary: null, planType: 'pro', rateLimitReachedType: null } } });
     }
     if (m.id === 3) send({ id: 3, result: { account: signedOut ? null : { type: 'chatgpt', email: `${account}@codex.test`, planType: 'pro' }, requiresOpenaiAuth: true } });
@@ -113,6 +128,7 @@ process.stdin.on('end', async () => {
     process.exit(1);
   }
   if (behaviour === 'auth') {
+    fs.writeFileSync(rejected, '');
     out({ type: 'error', message: 'Reconnecting... 1/5 (unexpected status 401 Unauthorized: Missing bearer or basic authentication in header)' });
     out({ type: 'turn.failed', error: { message: 'unexpected status 401 Unauthorized: Missing bearer or basic authentication in header' } });
     process.exit(1);

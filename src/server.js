@@ -10,6 +10,7 @@ const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 const store = require('./core/store');
+const codexAccounts = require('./core/codex-accounts');
 const setup = require('./core/setup');
 const hook = require('./core/hook');
 const connect = require('./core/connect');
@@ -219,6 +220,7 @@ function createServer({ shell = {}, takeovers = new Takeovers() } = {}) {
       label: a.email || a.name,
       // The panel shows the plan as a tag: a Codex account reads "Codex pro", so it is told apart from Claude ones.
       plan: a.provider === 'codex' ? `Codex${a.plan ? ` ${a.plan}` : ''}` : a.plan,
+      codexLogin: a.provider === 'codex' ? codexLogin.state(a) : null,
       provider: a.provider || 'claude',
       desktop: !!a.desktop,
       model: a.model || '',
@@ -368,8 +370,19 @@ function createServer({ shell = {}, takeovers = new Takeovers() } = {}) {
     });
   }
 
+  const codexLogin = codexAccounts.loginManager(() => pushAccounts());
   const routes = {
-    'GET /api/state': () => fullState(),
+    'POST /api/accounts/codex-login': (body) => {
+      const acct = codexAccounts.account(body.name);
+      if (body.cancel === true) codexLogin.cancel(acct);
+      else codexLogin.start(acct, body.deviceAuth === true);
+      return { ok: true, state: codexLogin.state(acct) };
+    },
+    'POST /api/accounts/codex-models': async (body) => ({
+      models: await codexAccounts.models(codexAccounts.account(body.name), body.refresh === true),
+    }),
+    // The recheck asks Codex's server (a few seconds): the state answers at once, the panel hears of a change later.
+    'GET /api/state': () => { codexAccounts.recheck().then((c) => c && pushAccounts(), () => {}); return fullState(); },
 
     'POST /api/settings': (body) => {
       const before = store.loadSettings().language;
@@ -460,13 +473,13 @@ function createServer({ shell = {}, takeovers = new Takeovers() } = {}) {
     },
 
     // The model this account's worker runs use by default ('' = Claude Code's own default).
-    'POST /api/accounts/model': (body) => {
+    'POST /api/accounts/model': async (body) => {
       const target = store.get(body.name);
       if (!target) throw new Error('Unknown account.');
       const model = store.cleanModel(body.model);
       if (model === null) throw new Error('That does not look like a model name. Use an alias such as “haiku” or an id such as “claude-haiku-5-5”.');
-      if (target.provider === 'codex' && (!model || getBackend('codex').isClaudeModel(model))) throw new Error('A Codex account needs a Codex model id, such as “gpt-6-astra”.');
-      store.update(body.name, { model });
+      if (target.provider === 'codex') await codexAccounts.saveModel(target, body.model, body.other === true);
+      else store.update(body.name, { model });
       pushAccounts();
       return { ok: true, model };
     },
@@ -595,6 +608,7 @@ function createServer({ shell = {}, takeovers = new Takeovers() } = {}) {
     },
     // Returns at once: a reading takes 13-20 s, the panel follows it through the 'usage' events instead of waiting.
     'POST /api/usage/refresh': (body) => {
+      codexAccounts.recheck(true).then((c) => c && pushAccounts(), () => {});
       refreshUsage({ names: body.name ? [body.name] : null, recheck: true }); // pressed by you: signed-out ones too
       return { ok: true };
     },
@@ -845,6 +859,7 @@ function createServer({ shell = {}, takeovers = new Takeovers() } = {}) {
 
       // Quitting: every timer stops, open event streams end and the port closes, so nothing keeps the app alive.
       const close = () => {
+        codexLogin.close();
         closed = true;
         for (const t of timers) { clearTimeout(t); clearInterval(t); }
         timers.clear();
