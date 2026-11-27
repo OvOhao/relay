@@ -1,4 +1,5 @@
 'use strict';
+process.env.RELAY_TEST = '1'; // refuse `codex login` / `logout` for any CODEX_HOME outside the temp folder (backends/codex.js loginGuard)
 // Background jobs (relay_start / relay_poll / relay_wait / relay_cancel), driven through the real tool-call process
 // and the detached job runner, with the fake Claude and Codex CLIs.
 const test = require('node:test');

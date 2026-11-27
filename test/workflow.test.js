@@ -1,4 +1,5 @@
 'use strict';
+process.env.RELAY_TEST = '1'; // refuse `codex login` / `logout` for any CODEX_HOME outside the temp folder (backends/codex.js loginGuard)
 // Workflow rules around a worker run: isolated jobs and hidden paths, output_file, write_paths, the project config
 // (.relay/project.json: rules_file, protected_paths, post_checks, health_checks), the structured relay-summary and
 // presets by project. Driven with the fake Claude and Codex CLIs.

@@ -1,6 +1,8 @@
 'use strict';
 
+const fs = require('fs');
 const os = require('os');
+const path = require('path');
 const { stripVTControlCharacters } = require('util');
 const store = require('./store');
 const cli = require('./backends/codex');
@@ -63,12 +65,37 @@ async function saveModel(acct, raw, other = false) {
   return model;
 }
 
+// Every sign-in start, finish and cancel leaves a dated line in events.log with where it came from (panel, cli, api),
+// because starting one signs the account out at once (see backends/codex.js loginGuard): a lost login can then be
+// matched with whoever pressed the button.
+function noteLogin(event, acct, extra = {}) {
+  try {
+    const file = path.join(store.home(), 'events.log');
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.appendFileSync(file, `${JSON.stringify({ at: new Date().toISOString(), event, account: acct.name, configDir: acct.configDir, ...extra })}\n`);
+  } catch { /* logging must never break a sign-in */ }
+}
+
+const SOURCES = new Set(['panel', 'cli', 'api']);
+const SIGNED_IN_TEXT = 'This account is already signed in. Starting a new sign-in signs it out at once (Codex revokes the current login '
+  + 'before it shows the sign-in page or code), so if you leave the sign-in unfinished the account stays signed out.';
+
 function loginManager(notify = () => {}) {
   const sessions = new Map();
-  function start(acct, device = false) {
+  // Starts a sign-in only when you asked for one: `source` says who (panel, cli or api). An account that is signed in
+  // (and not flagged by a server 401) is refused unless `force`, because the start itself discards its login.
+  async function start(acct, { device = false, force = false, source } = {}) {
+    if (!SOURCES.has(source)) throw new Error('A Codex sign-in needs a source: panel, cli or api.');
     if (sessions.get(acct.configDir)?.active) throw new Error('Sign-in already running.');
-    const session = { active: true, state: { phase: 'starting' } };
+    const fresh = store.get(acct.name) || acct;
+    if (!force && !fresh.needsLogin && (await cli.loginStatus(acct)).loggedIn) {
+      noteLogin('codex-login-refused', acct, { source, device, why: 'already signed in' });
+      throw Object.assign(new Error(SIGNED_IN_TEXT), { code: 'already_signed_in' });
+    }
+    if (sessions.get(acct.configDir)?.active) throw new Error('Sign-in already running.');
+    const session = { active: true, source, acct, state: { phase: 'starting' } };
     sessions.set(acct.configDir, session);
+    noteLogin('codex-login-start', acct, { source, device, force: !!force });
     function report(phase, message = '') {
       session.state = { phase, message };
       notify(session.state);
@@ -82,7 +109,7 @@ function loginManager(notify = () => {}) {
         }
         if (!session.active) return;
         const child = cli.spawn(['login', ...(device ? ['--device-auth'] : [])], {
-          group: true, env: cli.env(acct), cwd: os.tmpdir(), stdio: ['ignore', 'pipe', 'pipe'],
+          group: true, allowLogin: true, env: cli.env(acct), cwd: os.tmpdir(), stdio: ['ignore', 'pipe', 'pipe'],
         });
         session.child = child;
         let output = '';
@@ -106,24 +133,29 @@ function loginManager(notify = () => {}) {
         signedIn(acct);
         cache.delete(acct.configDir);
         report('signedIn');
+        noteLogin('codex-login-finish', acct, { source, result: 'signed in' });
       } catch (e) {
-        if (session.active) report('failed', e.message);
+        if (session.active) {
+          report('failed', e.message);
+          noteLogin('codex-login-finish', acct, { source, result: 'failed', error: String(e.message).slice(0, 300) });
+        }
       } finally {
         session.active = false;
       }
     })();
     return session;
   }
-  function cancel(acct) {
+  function cancel(acct, source) {
     const session = sessions.get(acct.configDir);
     if (!session?.active) return;
     session.active = false;
     cli.killTree(session.child);
     session.state = { phase: 'cancelled' };
+    noteLogin('codex-login-cancel', acct, { source: source || session.source, started: session.source });
     notify(session.state);
   }
   return { start, cancel, state: (acct) => sessions.get(acct.configDir)?.state || null,
-    close: () => { for (const configDir of sessions.keys()) cancel({ configDir }); } };
+    close: () => { for (const s of sessions.values()) if (s.active) cancel(s.acct, 'relay-exit'); } };
 }
 
-module.exports = { account, recheck, models, saveModel, loginManager };
+module.exports = { account, recheck, models, saveModel, loginManager, SIGNED_IN_TEXT };

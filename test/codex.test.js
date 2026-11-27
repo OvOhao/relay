@@ -1,4 +1,5 @@
 'use strict';
+process.env.RELAY_TEST = '1'; // refuse `codex login` / `logout` for any CODEX_HOME outside the temp folder (backends/codex.js loginGuard)
 // The Codex backend (read-only jobs): command lines, events, the canary preflight, the read-only guard, failover only
 // between Codex accounts, and Codex homes kept away from everything that handles Claude sign-in folders.
 const test = require('node:test');

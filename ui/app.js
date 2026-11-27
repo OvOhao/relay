@@ -43,6 +43,7 @@ const T = {
     parked_tip: 'Long-running work was launched and checked; no worker is held until this time, then the same session checks on it.',
     signin_needed: 'Sign-in needed', sign_in: 'Sign in',
     codex_starting: 'Starting…', codex_waiting: 'Waiting for browser…', codex_signedIn: 'Signed in', codex_failed: 'Sign-in failed', codex_cancelled: 'Cancelled', codex_device: 'Use device code', codex_refresh: 'Refresh models',
+    codex_resign_title: 'Already signed in — sign in again?', codex_resign_body: (x) => `${x} is signed in. Starting a new sign-in signs it out at once: Codex revokes the current login before it shows the sign-in page or code. If you don’t finish the sign-in, the account stays signed out.`,
     set_leader: 'Set as this window’s account', signin_again: 'Sign in again', remove: 'Remove',
     check_health: 'Check health', health_ok: 'Health ok', health_bad: (x) => `Health: ${x}`, health_checking: 'Checking health…',
     health_tip: (p, at) => `Last health check in ${p} at ${at}: the project's health_checks commands and workspace trust. Relay never changes an account's trust or permissions; relay_health tells you the fix.`,
@@ -161,6 +162,7 @@ const T = {
     parked_tip: '长时间运行的任务已启动并确认在跑；到这个时间之前不占用任何 worker，到时同一个会话回来检查。',
     signin_needed: '需要重新登录', sign_in: '登录',
     codex_starting: '正在启动…', codex_waiting: '等待浏览器…', codex_signedIn: '已登录', codex_failed: '登录失败', codex_cancelled: '已取消', codex_device: '使用设备代码', codex_refresh: '刷新模型',
+    codex_resign_title: '已经登录，要重新登录吗？', codex_resign_body: (x) => `${x} 目前已登录。开始新的登录会立刻让它退出：Codex 会先作废当前登录，再显示登录页面或代码。如果不完成登录，这个账号会一直处于未登录状态。`,
     set_leader: '设为本窗口的账号', signin_again: '重新登录', remove: '移除',
     check_health: '检查健康状态', health_ok: '健康', health_bad: (x) => `健康：${x}`, health_checking: '正在检查…',
     health_tip: (p, at) => `${p} 的上次健康检查（${at}）：项目 health_checks 里的命令和工作区信任。Relay 不会改账号的信任或权限；relay_health 会给出修复方法。`,
@@ -392,7 +394,7 @@ const baseName = (p) => String(p).replace(/[\\/]+$/, '').split(/[\\/]/).pop() ||
 async function api(path, body) {
   const res = await fetch(path, body === undefined ? undefined : { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
   const data = await res.json().catch(() => ({}));
-  if (!res.ok) throw new Error(data.error || t('request_failed', res.status));
+  if (!res.ok) throw Object.assign(new Error(data.error || t('request_failed', res.status)), { code: data.code });
   return data;
 }
 function toast(text) {
@@ -1151,6 +1153,16 @@ function confirmSheet(title, message, okLabel, { danger = false } = {}) {
     });
   });
 }
+// A signed-in Codex account answers 409: starting a sign-in discards its login at once, so ask before forcing it.
+async function codexSignIn(name, deviceAuth) {
+  const body = { name, deviceAuth, source: 'panel' };
+  try { return await api('/api/accounts/codex-login', body); } catch (e) {
+    if (e.code !== 'already_signed_in') throw e;
+    const a = acctOf(name);
+    if (!(await confirmSheet(t('codex_resign_title'), t('codex_resign_body', a?.label || name), t('signin_again'), { danger: true }))) return null;
+    return api('/api/accounts/codex-login', { ...body, force: true });
+  }
+}
 async function removeAccount(a) {
   if (await confirmSheet(t('confirm_remove_title'), t('confirm_remove', a.label), t('remove'), { danger: true })) await api('/api/accounts/remove', { name: a.name });
 }
@@ -1383,9 +1395,9 @@ const ACT = {
   add: (el) => openAddDialog(el.dataset.email || ''),
   import: guard(() => api('/api/accounts/import-current', {})),
   leader: guard((el) => api('/api/accounts/desktop', { name: el.dataset.name })),
-  'codex-signin': guard((el) => api('/api/accounts/codex-login', { name: el.dataset.name })),
-  'codex-device': guard((el) => api('/api/accounts/codex-login', { name: el.dataset.name, deviceAuth: true })),
-  'codex-cancel': guard((el) => api('/api/accounts/codex-login', { name: el.dataset.name, cancel: true })),
+  'codex-signin': guard((el) => codexSignIn(el.dataset.name, false)),
+  'codex-device': guard((el) => codexSignIn(el.dataset.name, true)),
+  'codex-cancel': guard((el) => api('/api/accounts/codex-login', { name: el.dataset.name, cancel: true, source: 'panel' })),
   signin: guard((el) => api('/api/accounts/login', { name: el.dataset.name })),
   refresh: guard(() => { const now = Date.now(); S.accounts.forEach((a) => { S.manual[a.name] = now; }); schedule(); return api('/api/usage/refresh', {}); }),
   intro: () => startIntro(),

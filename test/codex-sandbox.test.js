@@ -1,4 +1,5 @@
 'use strict';
+process.env.RELAY_TEST = '1'; // refuse `codex login` / `logout` for any CODEX_HOME outside the temp folder (backends/codex.js loginGuard)
 // A write-capable Codex job's sandbox for normal repository work: git data outside the job folder (a linked worktree),
 // loopback-only networking by default, its own TMPDIR, system config files readable, and the preflight / session
 // checks for all of it. The last test runs the real `codex sandbox` (no model call) when the Codex CLI is installed.

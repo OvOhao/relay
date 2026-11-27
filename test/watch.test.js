@@ -1,4 +1,5 @@
 'use strict';
+process.env.RELAY_TEST = '1'; // refuse `codex login` / `logout` for any CODEX_HOME outside the temp folder (backends/codex.js loginGuard)
 // Watch probes end to end: a parked job's runner runs the worker's (or the project's) read-only status command without
 // any model call and wakes the job as soon as its output changes; the park's minutes are only a fallback. Queue waits
 // the probe sees raise the fallback for queued runs; a failing probe hands back to the timer; wakes without progress

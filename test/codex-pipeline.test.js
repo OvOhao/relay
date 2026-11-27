@@ -1,4 +1,5 @@
 'use strict';
+process.env.RELAY_TEST = '1'; // refuse `codex login` / `logout` for any CODEX_HOME outside the temp folder (backends/codex.js loginGuard)
 // The Codex-builds / Claude-analyses pipeline: write-capable Codex jobs (scope / write_paths, network), their
 // follow-up job (then) with a compact input, and the providers' token usage in job records and relay_status.
 const test = require('node:test');

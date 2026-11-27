@@ -1,4 +1,5 @@
 'use strict';
+process.env.RELAY_TEST = '1'; // refuse `codex login` / `logout` for any CODEX_HOME outside the temp folder (backends/codex.js loginGuard)
 // Which changes in a shared folder are a job's own: several jobs (from other conversations) write in one project folder
 // at the same time, and the before / after snapshot of the folder holds all of their changes. A job's own changes are
 // those inside its scope (scope, write_paths, output_file's folder) or to files its own edit tool calls named; the

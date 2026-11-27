@@ -143,9 +143,31 @@ function codexCmd() {
   return [custom || findCodex()];
 }
 
+// `codex login` (either mode) signs the account out at once: it revokes the refresh token with OpenAI's server and
+// deletes $CODEX_HOME/auth.json before it shows a URL or code, so a sign-in started and then abandoned leaves the account
+// signed out for good (measured on codex-cli 0.170). Only the sign-in manager may start one (`allowLogin`), never a
+// recheck, and under a test run (RELAY_TEST=1 or node --test) only for a CODEX_HOME inside the OS temp folder.
+const isLoginCmd = (args) => (args[0] === 'login' && !['status', '--help', '-h', 'help'].includes(args[1])) || args[0] === 'logout';
+const underTestRun = () => process.env.RELAY_TEST === '1' || !!process.env.NODE_TEST_CONTEXT;
+function insideTmp(dir) {
+  if (!dir) return false;
+  const real = (p) => { try { return fs.realpathSync(p); } catch { return path.resolve(p); } };
+  const d = real(dir);
+  return [os.tmpdir(), '/tmp'].map(real).some((t) => d === t || d.startsWith(t + path.sep));
+}
+function loginGuard(args, opts) {
+  if (!isLoginCmd(args)) return;
+  if (!opts.allowLogin) throw Object.assign(new Error(`Relay starts \`codex ${args.join(' ')}\` only from a sign-in you asked for.`), { code: 'login_not_allowed' });
+  const home = opts.env?.CODEX_HOME;
+  if (underTestRun() && !insideTmp(home)) {
+    throw Object.assign(new Error(`Refusing \`codex ${args[0]}\` during a test run: CODEX_HOME ${home || '(unset)'} is not inside the temp folder.`), { code: 'login_not_allowed' });
+  }
+}
+
 function spawn(args, opts = {}) {
+  loginGuard(args, opts);
   const [cmd, ...pre] = codexCmd();
-  const { group, ...rest } = opts;
+  const { group, allowLogin, ...rest } = opts;
   const own = !!group && process.platform !== 'win32';
   const child = spawnProc(cmd, [...pre, ...args], { windowsHide: true, shell: /\.(cmd|bat)$/i.test(cmd), ...(own ? { detached: true } : {}), ...rest });
   if (own) child.relayGroup = true;
@@ -674,5 +696,5 @@ module.exports = {
   appServer, runCmd, id, PROFILE, WRITE_PROFILE, NET_TEXT, netMode, systemReads, extraWritable, sandboxPath, pathReads, resumeAcrossAccounts, buildArgs, deniedCommandHits, commandParts, env, spawn, killTree, prepare, parseEvent, sessionIdFrom, limitFromEvent,
   resultFrom, outcome, detectLimit, detectAuth, readUsage, loginStatus, preflight, verifyRun, register,
   // for tests and the docs
-  codexCmd, profileEntries, profileArgs, isolationArgs, programPaths, unsafeCwd, parseCodexReset, rowsFromRateLimits, isClaudeModel, canaryFile, findRollout,
+  codexCmd, loginGuard, insideTmp, profileEntries, profileArgs, isolationArgs, programPaths, unsafeCwd, parseCodexReset, rowsFromRateLimits, isClaudeModel, canaryFile, findRollout,
 };

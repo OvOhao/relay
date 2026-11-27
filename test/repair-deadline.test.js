@@ -1,4 +1,5 @@
 'use strict';
+process.env.RELAY_TEST = '1'; // refuse `codex login` / `logout` for any CODEX_HOME outside the temp folder (backends/codex.js loginGuard)
 // Post-check repair in the same session (post_checks_repair), follow-ups that wait for a first job that never ran,
 // job deadlines (deadline_min / on_deadline), and the Codex "Takes code jobs" switch with its queued reasons.
 const test = require('node:test');

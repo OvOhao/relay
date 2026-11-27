@@ -375,10 +375,13 @@ function createServer({ shell = {}, takeovers = new Takeovers() } = {}) {
 
   const codexLogin = codexAccounts.loginManager(() => pushAccounts());
   const routes = {
-    'POST /api/accounts/codex-login': (body) => {
+    'POST /api/accounts/codex-login': async (body) => {
       const acct = codexAccounts.account(body.name);
-      if (body.cancel === true) codexLogin.cancel(acct);
-      else codexLogin.start(acct, body.deviceAuth === true);
+      // Only this route (a button you pressed, or a call you made) starts a Codex sign-in; nothing in Relay starts one
+      // by itself. An account that is signed in answers 409 unless `force`: the panel asks you first.
+      const source = body.source === 'panel' ? 'panel' : 'api';
+      if (body.cancel === true) codexLogin.cancel(acct, source);
+      else await codexLogin.start(acct, { device: body.deviceAuth === true, force: body.force === true, source });
       return { ok: true, state: codexLogin.state(acct) };
     },
     'POST /api/accounts/codex-models': async (body) => ({
@@ -743,7 +746,7 @@ function createServer({ shell = {}, takeovers = new Takeovers() } = {}) {
         const body = req.method === 'POST' ? JSON.parse((await readBody(req)) || '{}') : {};
         return json(200, await route(body));
       } catch (e) {
-        return json(400, { error: e.message });
+        return json(e.code === 'already_signed_in' ? 409 : 400, { error: e.message, ...(typeof e.code === 'string' ? { code: e.code } : {}) });
       }
     }
 

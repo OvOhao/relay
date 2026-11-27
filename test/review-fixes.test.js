@@ -1,4 +1,5 @@
 'use strict';
+process.env.RELAY_TEST = '1'; // refuse `codex login` / `logout` for any CODEX_HOME outside the temp folder (backends/codex.js loginGuard)
 // Fixes from a workflow review: require_scope refuses the whole folder, isolated_hide_paths, an output_file
 // the worker wrote itself, post checks on more than 50 files and on unfinished jobs, and the "Needs action" line.
 // Driven with the fake Claude CLI.

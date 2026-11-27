@@ -75,11 +75,20 @@ async function main() {
       break;
     }
     case 'codex-login': {
-      if (rest.length !== 1 && !(rest.length === 2 && rest[1] === '--device-auth')) throw new Error('usage: relay codex-login <name> [--device-auth]');
-      const acct = codexAccounts.account(rest[0]);
+      const opts = rest.filter((a) => a.startsWith('--'));
+      const names = rest.filter((a) => !a.startsWith('--'));
+      if (names.length !== 1 || opts.some((o) => !['--device-auth', '--force'].includes(o))) throw new Error('usage: relay codex-login <name> [--device-auth] [--force]');
+      const acct = codexAccounts.account(names[0]);
       const manager = codexAccounts.loginManager(({ phase, message }) => console.log(message || phase));
-      const session = manager.start(acct, rest[1] === '--device-auth');
-      const cancel = () => manager.cancel(acct);
+      let session;
+      try {
+        session = await manager.start(acct, { device: opts.includes('--device-auth'), force: opts.includes('--force'), source: 'cli' });
+      } catch (e) {
+        if (e.code === 'already_signed_in') throw new Error(`${e.message}\nTo sign in again anyway: relay codex-login ${names[0]}${opts.includes('--device-auth') ? ' --device-auth' : ''} --force`);
+        throw e;
+      }
+      if (opts.includes('--force')) console.log('Signing in again: the current login of this account is discarded now. Finish the sign-in, or the account stays signed out.');
+      const cancel = () => manager.cancel(acct, 'cli');
       process.once('SIGINT', cancel);
       try { await session.done; } finally { process.removeListener('SIGINT', cancel); }
       if (session.state.phase !== 'signedIn') process.exitCode = 1;
@@ -175,7 +184,7 @@ async function main() {
       break;
     }
     default:
-      console.log('relay add | add-codex <name> <codexHome> --model <id> | codex-login <name> [--device-auth] | codex-model <name> <model> [--other] | login <name> | list | takes-jobs <name> on|off | takes-code-jobs <name> on|off | desktop <name> | remove <name> | connect | disconnect | remove-all | hook install|uninstall|status');
+      console.log('relay add | add-codex <name> <codexHome> --model <id> | codex-login <name> [--device-auth] [--force] | codex-model <name> <model> [--other] | login <name> | list | takes-jobs <name> on|off | takes-code-jobs <name> on|off | desktop <name> | remove <name> | connect | disconnect | remove-all | hook install|uninstall|status');
   }
 }
 
