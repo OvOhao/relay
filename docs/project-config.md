@@ -41,6 +41,8 @@ list selects none from that source. For example:
   `.mcp.json` approved by name for the cwd in that account. Relay starts Claude with `--strict-mcp-config --mcp-config <file>`.
   The private temporary file contains the selected definitions and is removed when the worker exits.
   These lists support registered server definitions. Cloud connectors and dynamically supplied plugin servers have no registration to copy.
+  Each account has its own registrations: a name must be registered under the same name in every Claude account that
+  may take the job, or the job fails on the account that lacks it.
 
 Relay checks the lists against the selected account before each Claude launch, including retries and handoffs.
 A malformed list or unknown name produces an error. Concurrent jobs use their own launch settings.
@@ -52,8 +54,16 @@ directory also puts `~/.claude/CLAUDE.md` on the project ancestor path. When the
 Relay supplies the hub path in Claude Code’s `claudeMdExcludes` setting. Relay also checks `CLAUDE.md`,
 `.claude/CLAUDE.md`, and `CLAUDE.local.md` from cwd to the filesystem root for byte-identical copies.
 Files with different content remain available. Relay skips exclusions when the rules appear to contain an
-`@import`, since the same relative import can resolve to different files in two folders. The fake-CLI test checks the launch settings. The installed desktop schema describes these settings,
-but a real CLI memory-load trace is still needed to confirm which ancestor paths the installed version actually reads.
+`@import`, since the same relative import can resolve to different files in two folders.
+
+Checked with Claude Code 2.1.323 (haiku, a worker account, a cwd below the home directory): without the exclusion the
+session loaded the account's `CLAUDE.md` and `~/.claude/CLAUDE.md`, so the global rules appeared twice; with it they
+appeared once (about 2,300 fewer input tokens), and the project's own `CLAUDE.md` was still loaded.
+
+Only the allowlists remove anything, and only when they are present. A field that is left out changes nothing for that
+source. Some things are never filtered: bundled skills, project skills (`.claude/skills` in the project), and Claude
+Code's built-in plugins. With `worker_mcp`, claude.ai connectors and MCP servers that come from plugins are left out.
+Listing a project skill in `worker_skills` is an error, because the list only names the account's skills.
 
 ### `protected_paths`
 
