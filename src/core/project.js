@@ -193,7 +193,7 @@ function configCandidates(cwd) {
   return out.filter((d) => path.join(d, '.relay') !== relayHome);
 }
 
-const empty = () => ({ file: null, root: null, rules: null, protected: [], postChecks: [], healthChecks: [], requireScope: false, isolatedHide: [], watchProbe: null, localCompute: null });
+const empty = () => ({ file: null, root: null, rules: null, protected: [], postChecks: [], postChecksRepair: 0, healthChecks: [], requireScope: false, isolatedHide: [], watchProbe: null, localCompute: null });
 
 // { config } or { error }. config: { file, root, rules: { file, text, truncated, bytes } | { file, missing } | null,
 // protected: [{ pattern, appendOnly }], postChecks: [{ name, cmd, when, each, timeoutSec }], healthChecks: [...],
@@ -263,6 +263,14 @@ function loadConfig(cwd) {
     }
     const t = Number(c.timeout_sec);
     config.postChecks.push({ name: String(c.name || `check ${i + 1}`).slice(0, 80), cmd: c.cmd, when, whenGlob, each, timeoutSec: Number.isFinite(t) && t > 0 ? t : CHECK_TIMEOUT_SEC });
+  }
+
+  // post_checks_repair: 1 gives a write job whose post checks failed one more turn in the same session to fix them
+  // (core/workers.js); absent or 0 = off. At most one repair turn.
+  if (raw.post_checks_repair != null) {
+    const v = raw.post_checks_repair;
+    if (![0, 1, true, false].includes(v)) return bad('post_checks_repair must be 1 (one repair turn after failing post checks) or 0 (off).');
+    config.postChecksRepair = v === true || v === 1 ? 1 : 0;
   }
 
   if (raw.require_scope != null) {
@@ -770,6 +778,23 @@ async function runPostChecks(config, { cwd, changed, maxSec = 0 }) {
   return results;
 }
 
+// post_checks_repair: runs failing check results (from runPostChecks) once more, the same commands, under the same cap.
+async function rerunChecks(config, failed, { cwd, maxSec = 0 }) {
+  const deadline = maxSec > 0 ? Date.now() + maxSec * 1000 : Infinity;
+  const results = [];
+  for (const f of failed) {
+    const def = ((config && config.postChecks) || []).find((c) => c.name === f.name);
+    const timeoutSec = def ? def.timeoutSec : CHECK_TIMEOUT_SEC;
+    const left = (deadline - Date.now()) / 1000;
+    if (left <= 0) { results.push({ name: f.name, file: f.file, cmd: f.cmd, ok: true, capped: true, notRun: true }); continue; }
+    const byCap = left < timeoutSec;
+    const x = await runShell(f.cmd, { cwd, timeoutSec: byCap ? left : timeoutSec });
+    if (x.timedOut && byCap) results.push({ name: f.name, file: f.file, cmd: f.cmd, code: null, ok: true, capped: true, tail: tail(x.out), ms: x.ms });
+    else results.push({ name: f.name, file: f.file, cmd: f.cmd, code: x.code, ok: x.code === 0 && !x.timedOut, timedOut: x.timedOut, tail: tail(x.out), ms: x.ms });
+  }
+  return results;
+}
+
 function checksText(results) {
   if (!results || !results.length) return '';
   const lines = ['## Relay checks', ''];
@@ -1036,7 +1061,7 @@ module.exports = {
   listFiles, walkFiles, snapshot, diffSnapshots, judgeChanges, compareSnapshots, comparableAfter, comparableLists, listInfoText,
   cwdForm, ownArea, inArea, ownEditedFiles, attributeChanges,
   absRule, pathRules,
-  runPostChecks, checksText, capChecks, checksSection, CHECKS_VIEW_MAX, ideaOf, shq,
+  runPostChecks, rerunChecks, checksText, capChecks, checksSection, CHECKS_VIEW_MAX, ideaOf, shq,
   parseSummary, summaryLine,
   scanBreach, checkOutputFile, writeOutputFile,
 };

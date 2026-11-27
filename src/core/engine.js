@@ -275,6 +275,13 @@ class Engine extends EventEmitter {
         this.accepts = workers.map((x) => x.name);
         return this._wait(0);
       }
+      // ...or because every one that takes jobs has code jobs switched off (a Codex job that may change files)
+      const taking = workers.filter((x) => store.acceptsJobs(x));
+      this.allNoCode = max != null && !!this.codeJob && !accounts.length && taking.length > 0 && taking.every((x) => !store.acceptsWriteJobs(x));
+      if (this.allNoCode) {
+        this.accepts = taking.map((x) => x.name);
+        return this._wait(0);
+      }
       let open = openIn(ready, load);
       if (pinnedReady ? !pinnedRoom(load) : ready.length && !open.length) return this._wait(0);
       // The fair queue: the waiting jobs that rank before this one take the free slots first, each one the slot the
@@ -440,7 +447,10 @@ class Engine extends EventEmitter {
     // account keeps it for its later sends (handoff note, write phase, retry) after the account is paused: a pause only
     // stops new jobs, wakes and failovers going there.
     const eligible = store.acceptsJobs(x) || (x.desktop && this.maxPerAccount == null) || x.name === this.heldAccount;
-    return eligible && (!this.filter || this.filter(x)) && providerOf(x) === this.provider && homeOk;
+    // A Codex job that may change files (codeJob) only goes to accounts whose "Takes code jobs" switch is on (or the
+    // one it already runs on).
+    const codeOk = !this.codeJob || store.acceptsWriteJobs(x) || x.name === this.heldAccount;
+    return eligible && codeOk && (!this.filter || this.filter(x)) && providerOf(x) === this.provider && homeOk;
   }
 
   // Before a resume on `acct`: the backend makes the session resumable there (Claude: its transcript and session folder
@@ -540,13 +550,13 @@ class Engine extends EventEmitter {
       if (acct === BUSY) { // every ready worker already has its jobs: wait for one to come free
         if (!busySince) busySince = Date.now();
         if (Date.now() - busySince > this.busyWaitSec * 1000) throw Object.assign(new Error('Every worker is busy with other jobs.'), { code: 'workers_busy' });
-        const waitingFor = this.allPaused ? 'paused' : 'worker';
+        const waitingFor = this.allPaused ? 'paused' : this.allNoCode ? 'nocode' : 'worker';
         if (this.waitingFor !== waitingFor || this.queuePos !== this.shownPos) { this.shownPos = this.queuePos; this._state('waiting', { waitingUntil: null, waitingFor }); }
         await sleep(this.busyPollMs + Math.random() * 500, this.abort.signal);
         attempt--; // waiting for a free worker is not an account switch
         continue;
       }
-      if (this.waitingFor === 'worker' || this.waitingFor === 'paused') { busySince = 0; this._state('running', { waitingFor: null }); }
+      if (['worker', 'paused', 'nocode'].includes(this.waitingFor)) { busySince = 0; this._state('running', { waitingFor: null }); }
       if (!acct) {
         let wake = this._limitWake();
         if (wake == null) throw Object.assign(new Error('No usable account. Add one, or sign in again from the Accounts panel.'), { code: 'no_account' });

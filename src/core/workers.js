@@ -452,6 +452,44 @@ const withPostscript = (main, ps) => (ps.length ? `${String(main).replace(/\s+$/
 
 // The flags a job's post check results raise, and the note for CHECKS_INCOMPLETE (time cap, or more matching files
 // than one check runs on): { flags, note }.
+// Why a Codex job that may change files would queue now ('' when it can start): every Codex account that takes jobs
+// has code jobs switched off, or every one that takes code jobs is at its usage limit (with the first reset time).
+const CODE_OFF_REASON = 'every Codex account has code jobs switched off';
+function codeQueueReason(workers, now = store.nowSec()) {
+  const taking = workers.filter((a) => store.acceptsJobs(a) && !a.needsLogin);
+  if (!taking.length) return '';
+  const code = taking.filter((a) => store.acceptsWriteJobs(a));
+  if (!code.length) return `${CODE_OFF_REASON} (it starts once one takes code jobs again: the switch "Takes code jobs" on its card, or \`relay takes-code-jobs <name> on\`)`;
+  if (code.some((a) => store.isReady(a, now))) return '';
+  const back = Math.min(...code.map((a) => a.blockedUntil).filter((t) => t > now));
+  return `every Codex account that takes code jobs is at its usage limit (quota); the first is back at ${when(back)}, and the job starts then`;
+}
+
+// post_checks_repair: the turn that asks the worker to fix only what the failing checks report. Their output tails
+// share at most REPAIR_TAILS_MAX characters.
+const REPAIR_TAILS_MAX = 4000;
+function repairPrompt(failing) {
+  const per = Math.max(200, Math.floor(REPAIR_TAILS_MAX / Math.max(1, failing.length)));
+  const lines = [
+    `[relay] Relay ran this project's post checks on your changes, and ${failing.length === 1 ? 'one check' : `${failing.length} checks`} failed. Fix only the problems these checks report; change nothing else, and do not start other work. This is the one repair turn Relay gives: afterwards it runs the failing checks once more.`,
+    '',
+    'Failing checks (the last lines of their output):',
+  ];
+  for (const c of failing) {
+    const t = String(c.tail || '').replace(/\s+$/, '');
+    lines.push(`- ${c.name}${c.file ? ` (${c.file})` : ''}: ${c.timedOut ? 'timed out' : `exit ${c.code}`} · \`${clip(c.cmd, 300)}\``);
+    if (t) lines.push('```', (t.length > per ? `…${t.slice(-(per - 1))}` : t).replace(/```/g, "'''"), '```');
+  }
+  lines.push('', 'End with a short report of what you changed to fix them, and the relay-summary block.');
+  return lines.join('\n');
+}
+// Checks after the repair: each failing result replaced by its rerun (round 2), the rest as they were.
+function mergeRerun(checks, rerun) {
+  const key = (c) => `${c.name}\u0000${c.file || ''}\u0000${c.cmd || ''}`;
+  const again = new Map(rerun.map((r) => [key(r), r]));
+  return checks.map((c) => (again.has(key(c)) ? { ...again.get(key(c)), round: 2, firstCode: c.code ?? null, ...(c.timedOut ? { firstTimedOut: true } : {}) } : c));
+}
+
 function checkFlags(checks, capSec) {
   const flags = [];
   const notes = [];
@@ -472,6 +510,7 @@ async function runWorker({
   task, context = '', cwd, thread = '', readOnly = false, model = '', effort = '', title = '', account = '', scope = null, preset = '', agent = '',
   isolated = false, hidePaths = null, writePaths = null, outputFile = '', overwrite = false, priority = '', network = null, then = null,
   onProgress = () => {}, signal = null, validateOnly = false, wake = null, jobId = '', background = false, limitReport = false,
+  deadlineMin = null, onDeadline = '',
 }) {
   if (!task || !String(task).trim()) return { ok: false, code: 'bad_request', text: 'relay_run needs a task.' };
   const wantAgent = String(agent || '').trim().toLowerCase();
@@ -484,6 +523,8 @@ async function runWorker({
   effort = level;
   const prio = store.cleanPriority(priority);
   if (prio === null) return { ok: false, code: 'bad_request', text: `priority must be one of ${store.PRIORITIES.join(', ')} (got: ${String(priority).slice(0, 40)}).` };
+  const dl = require('./jobs').cleanDeadline(deadlineMin, onDeadline);
+  if (dl.error) return { ok: false, code: 'bad_request', text: dl.error };
   if (!cwd || !path.isAbsolute(cwd) || !fs.existsSync(cwd)) return { ok: false, code: 'bad_request', text: `cwd must be an existing absolute folder path (got: ${cwd || 'nothing'}).` };
 
   // A thread continues on the provider it started on (its session only exists in that CLI's format); a new job runs
@@ -517,9 +558,9 @@ async function runWorker({
   if (codex) await require('./codex-accounts').recheck();
   const workers = store.load().filter((a) => isWorker(a) && !a.needsLogin && providerOf(a) === provider);
   if (!workers.length) {
-    if (codex) return { ok: false, code: 'no_workers', text: 'NO_WORKER_AVAILABLE: Relay has no Codex account signed in (add one with `relay add-codex <name> <codexHome> --model <id>`). Nothing was started.' };
-    if (store.load().some((a) => a.desktop && !a.needsLogin && providerOf(a) === provider)) return { ok: false, code: 'no_workers', text: 'NO_WORKER_AVAILABLE: Relay has no worker accounts signed in, and the leader account (this window) does not take jobs (its switch "Leader takes jobs too" in Relay\'s panel is off). Do the work yourself, or ask the user to add another account or turn that switch on.' };
-    return { ok: false, code: 'no_workers', text: 'NO_WORKER_AVAILABLE: Relay has no worker accounts signed in (the leader account is this window). Do the work yourself, or ask the user to add another account in Relay.' };
+    if (codex) return { ok: false, code: 'no_workers', neverRan: true, text: 'NO_WORKER_AVAILABLE: Relay has no Codex account signed in (add one with `relay add-codex <name> <codexHome> --model <id>`). Nothing was started.' };
+    if (store.load().some((a) => a.desktop && !a.needsLogin && providerOf(a) === provider)) return { ok: false, code: 'no_workers', neverRan: true, text: 'NO_WORKER_AVAILABLE: Relay has no worker accounts signed in, and the leader account (this window) does not take jobs (its switch "Leader takes jobs too" in Relay\'s panel is off). Do the work yourself, or ask the user to add another account or turn that switch on.' };
+    return { ok: false, code: 'no_workers', neverRan: true, text: 'NO_WORKER_AVAILABLE: Relay has no worker accounts signed in (the leader account is this window). Do the work yourself, or ask the user to add another account in Relay.' };
   }
 
   const sc = cleanScopes(cwd, scope);
@@ -605,7 +646,7 @@ async function runWorker({
     }
   }
   // relay_start: the request is checked exactly as relay_run checks it, then runs later in a background process.
-  if (validateOnly) return { ok: true, code: 'valid', provider, priority: prio, healthWarning: hc.warning || '', thread: thread || '', title: clip(String(title || '').replace(/\s+/g, ' ').trim(), 60) || deriveTitle(task), ...(then ? { then: true } : {}) };
+  if (validateOnly) return { ok: true, code: 'valid', provider, priority: prio, healthWarning: hc.warning || '', queuedReason: codex && !readOnly ? codeQueueReason(workers) : '', thread: thread || '', title: clip(String(title || '').replace(/\s+/g, ' ').trim(), 60) || deriveTitle(task), ...(then ? { then: true } : {}) };
 
   const runId = `${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
   const givenTitle = clip(String(title || '').replace(/\s+/g, ' ').trim(), 60);
@@ -644,7 +685,7 @@ async function runWorker({
     memory.removeRun(runId);
     if (got.cancelled) return { ok: false, code: 'cancelled', text: 'Cancelled while waiting for the folder; nothing was started.' };
     const sec = waitSec;
-    return { ok: false, code: 'busy', text: `BUSY: another Relay worker (thread "${got.busy.thread || '?'}") is still changing the same files after waiting ${sec >= 60 ? `${Math.round(sec / 60)} min` : `${sec} s`}. Wait for it, work on something else, or give jobs on different parts of the project their own \`scope\`.` };
+    return { ok: false, code: 'busy', neverRan: true, text: `BUSY: another Relay worker (thread "${got.busy.thread || '?'}") is still changing the same files after waiting ${sec >= 60 ? `${Math.round(sec / 60)} min` : `${sec} s`}. Wait for it, work on something else, or give jobs on different parts of the project their own \`scope\`.` };
   }
   let lock = got.lock;
   let roPhase = lockFree; // the lock-free check's read-only phase
@@ -702,6 +743,8 @@ async function runWorker({
   let handoffDue = null;
   let handoffNote = null;
   let freshPrompt = null;
+  let repairSend = null; // post_checks_repair: one more turn in the same session (set once the permissions are known)
+  let modelStarted = false; // the worker got as far as a model turn (B: a follow-up waits for a job that never ran)
   let sessions = [];
   let handoffs = 0;
   const handed = [];
@@ -730,6 +773,8 @@ async function runWorker({
     if (pinned) { engine.account = pinned.name; engine.pinned = pinned.name; }
     engine.model = model; // asked for in this call: wins over the account's default model
     engine.useAccountModel = true; // otherwise each worker account runs on the model chosen for it in Relay
+    // A Codex job that may change files only goes to Codex accounts whose "Takes code jobs" switch is on.
+    engine.codeJob = codex && !readOnly;
     engine.effort = effort; // asked for in this call; '' leaves it to the project's or account's own settings
     // a pinned account wins over the account the thread last ran on (the session is carried there)
     if (existing?.sessionId) { engine.sessionId = existing.sessionId; engine.account = pinned ? pinned.name : existing.account || null; }
@@ -746,7 +791,10 @@ async function runWorker({
       engine.sessionId = wake.sessionId;
       engine.account = wake.account || null;
       engine.wakeAffinity = true;
-      if (codex && wake.account) engine.filter = (a) => isWorker(a) && (a.name === wake.account || !store.acceptsJobs(store.get(wake.account)));
+      if (codex && wake.account) {
+        const refuses = () => { const w = store.get(wake.account); return !store.acceptsJobs(w) || (engine.codeJob && !store.acceptsWriteJobs(w)); };
+        engine.filter = (a) => isWorker(a) && (a.name === wake.account || refuses());
+      }
     }
 
     // A write-capable Codex job's sandbox: writable folders (write_paths' folders, else the whole job folder: a scope
@@ -833,12 +881,14 @@ async function runWorker({
       run.account = st.status === 'waiting' ? null : st.account;
       run.status = st.status === 'waiting' ? 'waiting' : 'running';
       run.waitingUntil = st.waitingUntil;
-      run.waitReason = st.waitingFor === 'paused' ? `every ${provider[0].toUpperCase() + provider.slice(1)} account is paused` : null;
+      const Prov = provider[0].toUpperCase() + provider.slice(1);
+      run.waitReason = st.waitingFor === 'paused' ? `every ${Prov} account is paused` : st.waitingFor === 'nocode' ? CODE_OFF_REASON
+        : st.status === 'waiting' && st.waitingUntil ? `every ${Prov} account${engine.codeJob ? ' that takes code jobs' : ''} is at its usage limit; the first is back at ${when(st.waitingUntil)}` : null;
       if (st.status === 'waiting' && st.waitingUntil) {
-        run.lastLine = `Waiting for a worker: every worker is at its usage limit; it starts on the first one back (about ${park.localTime(st.waitingUntil * 1000)}).`;
+        run.lastLine = engine.codeJob ? `Waiting for a worker: ${run.waitReason}; it starts then.` : `Waiting for a worker: every worker is at its usage limit; it starts on the first one back (about ${park.localTime(st.waitingUntil * 1000)}).`;
         if (Date.now() - reported >= WAIT_REPORT_MS) { reported = Date.now(); onProgress(run.lastLine); }
       }
-      if (st.waitingFor === 'worker' || st.waitingFor === 'paused') {
+      if (['worker', 'paused', 'nocode'].includes(st.waitingFor)) {
         run.queuePos = st.queuePos || null;
         run.lastLine = run.waitReason ? `Waiting for a worker: ${run.waitReason}.` : `Waiting for a free worker: every worker is busy with another job…${st.queuePos ? ` #${st.queuePos} in line (priority ${prio}).` : ''}`;
         if (Date.now() - reported >= WAIT_REPORT_MS) { reported = Date.now(); onProgress(run.lastLine); }
@@ -855,6 +905,7 @@ async function runWorker({
         if (it.window) ctx.window = (it.windows && modelUsed && it.windows[modelUsed]) || it.window; // the session's model, else the largest
         return;
       }
+      if (['text', 'tool', 'tool_result', 'usage', 'result'].includes(it.kind)) modelStarted = true;
       if (it.kind === 'usage') { tokens = require('./tokens').add(tokens, it.tokens); return; } // every run counts, the note's too
       if (phase !== 'work') { if (it.kind === 'text' || it.kind === 'tool') { noteItems.push({ kind: it.kind, text: it.text || '' }); noteText = pickReport(noteItems).text; } return; }
       if (it.kind === 'init' && it.model) { modelUsed = it.model; run.model = it.model; }
@@ -956,6 +1007,18 @@ async function runWorker({
         prompt = freshPrompt(handoffNote);
         runItems = [];
       }
+    };
+    // post_checks_repair: one more turn in the same session, with the job's own permissions and sandbox. The handoff cap
+    // still applies: the turn stops at the next tool-round boundary once the session reaches it (no handoff follows).
+    repairSend = async (prompt) => {
+      runItems = [];
+      phase = 'work';
+      return engine.send({
+        prompt, cwd, permissionMode, workerConfig: config, recoveryPaths, deniedTools,
+        allowedTools: codex ? allowedTools : [...allowedTools, ...recoveryPaths.map((p) => project.absRule('Read', p))],
+        checkTurn: codex ? null : () => atCap(ctx),
+        appendSystemPrompt: systemText, hidePaths: hiddenAbs, isolated: isolatedJob, sandbox: codexSandbox, hidden: true,
+      });
     };
     // Hands the thread to a new session: asks the old one for a handoff note (or builds one from what Relay kept),
     // saves it under Relay's home, and clears the session so the next send starts a new one.
@@ -1137,16 +1200,16 @@ async function runWorker({
   const capSec = store.postChecksMaxSec();
   // Runs the post checks on `changed` (absolute paths) after the worker exited. Its run file comes back without an
   // account, so the job shows as "running checks" without holding a worker slot.
-  const checksPhase = async (changed) => {
+  const checksPhase = async (changed, again = null) => {
     run.status = 'running';
     run.phase = 'checks';
     run.account = null;
     run.ranOn = engine.account || null;
-    run.lastLine = 'Running the project\'s post checks…';
+    run.lastLine = again ? 'Running the failing post checks again after the repair…' : 'Running the project\'s post checks…';
     tick();
     onProgress(run.lastLine);
     try {
-      return await project.runPostChecks(config, { cwd, changed, maxSec: capSec });
+      return again ? await project.rerunChecks(config, again, { cwd, maxSec: capSec }) : await project.runPostChecks(config, { cwd, changed, maxSec: capSec });
     } finally {
       memory.removeRun(runId);
     }
@@ -1257,17 +1320,17 @@ async function runWorker({
     const err = engine.lastError;
     if (err && err.code === 'workers_busy') {
       keepSession('every worker was busy');
-      return { ok: false, code: 'busy', meta: { ...rulesMeta, ...lockMeta, ...unfinished.meta }, text: `BUSY: every worker is still busy with other jobs after waiting ${Math.round(waitSec / 60)} min. Retry later, or do the work yourself.${resumeHint}${unfinishedText}` };
+      return { ok: false, code: 'busy', neverRan: !modelStarted, meta: { ...rulesMeta, ...lockMeta, ...unfinished.meta }, text: `BUSY: every worker is still busy with other jobs after waiting ${Math.round(waitSec / 60)} min. Retry later, or do the work yourself.${resumeHint}${unfinishedText}` };
     }
     if (err && err.code === 'workers_limited') {
       keepSession('every worker account reached its limit');
       ledger({ thread, account: who, title: ledgerTitle, summary: `NOT FINISHED${unfinishedFlags}: every worker account reached its limit (the first is back at ${when(err.until)}).`, files: [...files], ok: false, ...(unfinished.flags.length ? { flags: unfinished.flags } : {}) });
-      return { ok: false, code: 'workers_limited', until: err.until, meta: { ...rulesMeta, ...lockMeta, ...unfinished.meta }, text: `NO_WORKER_AVAILABLE: every worker account has reached its limit; the first one is back at ${when(err.until)}. Tell the user, then either do the work yourself or retry later.${resumeHint}${unfinishedText}` };
+      return { ok: false, code: 'workers_limited', neverRan: !modelStarted, until: err.until, meta: { ...rulesMeta, ...lockMeta, ...unfinished.meta }, text: `NO_WORKER_AVAILABLE: every worker account has reached its limit; the first one is back at ${when(err.until)}. Tell the user, then either do the work yourself or retry later.${resumeHint}${unfinishedText}` };
     }
     keepSession(clip(err?.message || 'unknown error', 120));
     const guardNote = guard && guard.changes.length ? ` The job folder also changed during this read-only job: ${guard.changes.slice(0, 10).join('; ')}.` : '';
     ledger({ thread, account: who, title: ledgerTitle, summary: `FAILED${err?.code ? ` (${err.code})` : ''}${unfinishedFlags}: ${clip(err?.message || 'unknown error', 300)}${guardNote}`, files: [...files], ok: false, ...(unfinished.flags.length ? { flags: unfinished.flags } : {}) });
-    return { ok: false, code: ['codex_sandbox_unsafe', 'guard_violation'].includes(err?.code) ? err.code : 'failed', accountName: engine.account || null, files: [...files], meta: { ...rulesMeta, ...lockMeta, ...unfinished.meta }, text: `Worker failed: ${err?.message || 'unknown error'}${guardNote}${files.size ? `\nFiles touched before failing: ${[...files].join(', ')}` : ''}${unfinishedText}` };
+    return { ok: false, code: ['codex_sandbox_unsafe', 'guard_violation'].includes(err?.code) ? err.code : 'failed', ...(err?.code ? { errCode: err.code } : {}), neverRan: !modelStarted, accountName: engine.account || null, files: [...files], meta: { ...rulesMeta, ...lockMeta, ...unfinished.meta }, text: `Worker failed: ${err?.message || 'unknown error'}${guardNote}${files.size ? `\nFiles touched before failing: ${[...files].join(', ')}` : ''}${unfinishedText}` };
   }
 
   // The read-only guard. A Codex file-change event is always the job's own and fails it. A folder change fails it too,
@@ -1309,7 +1372,7 @@ async function runWorker({
   // A read-only Codex job verified read-only on every turn changed nothing in the folder itself.
   if (guardConcurrent) { changes = []; concurrent = allChanges; }
   // A write-capable Codex job: `git diff --stat` of what it changed, since the commit it started from.
-  const diffStat = codexSandbox && changes.length ? await gitDiffStat(cwd, headBefore, changes.map((c) => path.relative(cwd, c.abs).split(path.sep).join('/'))) : '';
+  let diffStat = codexSandbox && changes.length ? await gitDiffStat(cwd, headBefore, changes.map((c) => path.relative(cwd, c.abs).split(path.sep).join('/'))) : '';
   const judged = project.judgeChanges(area && shared.length ? changes : allChanges, { cwd, writePaths: writeOnly, config: readOnly ? null : config });
   const concurrentProtected = concurrent.filter((c) => !readOnly && project.isProtected(config, c.abs, { kind: c.kind })).length;
   // A read-only Claude job that changed the folder (edit tools are denied; an allowed shell command can still write).
@@ -1409,7 +1472,67 @@ async function runWorker({
   const finalPark = !!(parked && wake && wake.final);
   const checkNow = !parked || finalPark;
   let checks = [];
+  let firstChecks = [];
+  let repair = null; // { status: done | failed | skipped, why, stoppedAtCap, reply, rerun, flags, notes }
   let checksNote = '';
+  // The repair turn itself: the folder lock again (its scopes), the same session, its own permissions; then the
+  // failing checks once more, and what the turn changed judged against protected paths and write_paths.
+  const repairChecks = async (failing) => {
+    if (atCap(ctx)) return { status: 'skipped', why: `the session is at its handoff cap (${ctx.tokens} tokens), so it was not sent another turn` };
+    let rlock = { release: () => {} };
+    if (needsLock && !lockFree) {
+      const g = await waitForFolder(cwd, thread || '(one-off)', { signal, scopes, legacy: folderLock, waitSec, onWait: folderOnWait });
+      if (!g.lock) return { status: 'skipped', why: g.cancelled ? 'cancelled while waiting for the folder' : `another job (thread "${(g.busy && g.busy.thread) || '?'}") kept the folder` };
+      rlock = g.lock;
+    }
+    const mainItems = runItems;
+    let reply = '';
+    let turn = null;
+    let err = null;
+    if (signal) signal.addEventListener('abort', onAbort);
+    try {
+      run.phase = 'repair';
+      run.status = 'running';
+      run.lastLine = `Post checks failed (${failing.length}): one repair turn in the same session…`;
+      tick();
+      onProgress(run.lastLine);
+      if (codexSandbox && codexSandbox.tmp) { try { fs.mkdirSync(codexSandbox.tmp, { recursive: true, mode: 0o700 }); } catch { /* without its TMPDIR */ } }
+      engine.lastError = null;
+      turn = await repairSend(repairPrompt(failing));
+      reply = pickReport(runItems).text;
+      if (engine.status === 'error') err = engine.lastError;
+    } catch (e) {
+      err = e;
+    } finally {
+      runItems = mainItems;
+      if (signal) signal.removeEventListener('abort', onAbort);
+      rlock.release();
+      run.phase = null;
+      memory.removeRun(runId);
+      if (codexSandbox && codexSandbox.tmp) { try { fs.rmSync(codexSandbox.tmp, { recursive: true, force: true }); } catch { /* scratch */ } }
+    }
+    if (engine.stopped || (signal && signal.aborted)) return { status: 'failed', why: 'cancelled during the repair turn', reply };
+    if (err) return { status: 'failed', why: clip((err && err.message) || String(err), 300), reply };
+    const res = { status: 'done', reply, flags: [], notes: [], ...(turn === 'turn_limit' ? { stoppedAtCap: true } : {}) };
+    // what the repair turn changed: its own edits count as the job's, and nothing may touch protected paths or leave write_paths
+    if (snapBefore) {
+      try {
+        for (const f of project.ownEditedFiles(toolCalls.map((t) => ({ ...t, error: !!(t.id && failedTools.has(t.id)) })), { cwd })) own.add(f);
+        folderCmp = null;
+        const cmp2 = await compareFolder();
+        const mine2 = project.attributeChanges(cmp2.all, { area, own }).mine;
+        const j2 = project.judgeChanges(area && shared.length ? mine2 : cmp2.all, { cwd, writePaths: writeOnly, config });
+        const list = (xs) => `${xs.slice(0, 30).map((c) => `${c.rel} (${c.kind})`).join(', ')}${xs.length > 30 ? ` (+${xs.length - 30} more)` : ''}`;
+        if (j2.protectedHits.length) { res.flags.push('PROTECTED PATH CHANGED'); res.notes.push(`[relay] PROTECTED PATH CHANGED during the repair turn (project config ${config.file}): ${list(j2.protectedHits)}. Nothing was reverted: check these files.`); }
+        if (j2.outside.length) { res.flags.push('WRITE_PATHS_VIOLATED'); res.notes.push(`[relay] WRITE_PATHS_VIOLATED during the repair turn: files changed outside write_paths (${writeOnly.join(', ')}): ${list(j2.outside)}. Nothing was reverted: check these files.`); }
+        if (j2.protectedHits.length || j2.outside.length) res.violations = violationsMeta([...j2.protectedHits, ...j2.outside]);
+        changes = mine2;
+        if (codexSandbox && changes.length) diffStat = await gitDiffStat(cwd, headBefore, changes.map((c) => path.relative(cwd, c.abs).split(path.sep).join('/')));
+      } catch { /* judged as before the repair */ }
+    }
+    res.rerun = await checksPhase(null, failing);
+    return res;
+  };
   if (checkNow && hasChecks && checkMode === 'none') checksNote = 'Post checks: not run (a read-only job changes no files; with output_file they run on that file).';
   if (checkNow && hasChecks && checkMode === 'output' && !outputSaved) checksNote = parked ? 'Post checks: not run (a read-only job changes no files, and its report file is only saved when it finishes).' : 'Post checks: not run (the report file was not saved).';
   if (checkNow && hasChecks && (checkMode === 'changes' || checkMode === 'own' || (checkMode === 'output' && outputSaved))) {
@@ -1424,10 +1547,36 @@ async function runWorker({
     if (relayReport) changed.add(path.resolve(cwd, relayReport));
     // The worker has exited and its run file is gone, so its account's slot is already free for the next job.
     checks = await checksPhase([...changed]);
+    firstChecks = checks;
+    // post_checks_repair (project config): a write job whose checks failed gets one more turn in the same session with
+    // the failing checks' output, then those checks run once more. Never for read-only or isolated jobs or a park.
+    const failing = checks.filter((c) => !c.ok && !c.skipped && !c.capped && !c.incomplete);
+    if (failing.length && config.postChecksRepair && !readOnly && !isolatedJob && !parked && !roPhase && repairSend && engine.sessionId && !engine.stopped && !(signal && signal.aborted)) {
+      repair = await repairChecks(failing);
+      if (repair.rerun) checks = mergeRerun(checks, repair.rerun);
+    }
     const cf = checkFlags(checks, capSec);
     flags.push(...cf.flags);
+    if (repair && repair.flags) flags.push(...repair.flags.filter((x) => !flags.includes(x)));
     if (cf.note) checksNote = cf.note;
   }
+  if (repair && repair.status === 'done' && ctx.tokens && engine.sessionId) chain.context = { tokens: ctx.tokens, window: ctx.window || ctxDefaultWindow, sessionId: engine.sessionId, at: ctx.at };
+  // The repair round as the record keeps it: both rounds (the first round's failing checks, and their rerun).
+  const repairMeta = repair ? {
+    status: repair.status, ...(repair.why ? { why: repair.why } : {}), ...(repair.stoppedAtCap ? { stoppedAtCap: true } : {}),
+    firstRound: firstChecks.filter((c) => !c.ok && !c.skipped && !c.capped && !c.incomplete).map((c) => ({ ...c, tail: c.tail ? clip(c.tail, 4000) : c.tail })),
+    ...(repair.rerun ? { rerun: repair.rerun.map((c) => ({ ...c, tail: c.tail ? clip(c.tail, 4000) : c.tail })), fixed: repair.rerun.every((c) => c.ok) } : {}),
+    ...(repair.reply ? { reply: clip(repair.reply, 4000) } : {}),
+  } : null;
+  const repairText = !repair ? '' : [
+    '## Post-check repair',
+    repair.status === 'skipped' ? `Not sent: ${repair.why}.`
+      : repair.status === 'failed' ? `Relay sent the worker one repair turn with the failing checks' output (post_checks_repair), and it did not finish: ${repair.why}.`
+      : `Relay sent the worker one repair turn with the failing checks' output (post_checks_repair)${repair.stoppedAtCap ? '; it stopped early at the session\'s handoff cap' : ''}. The failing checks ran once more: ${repair.rerun.every((c) => c.ok) ? 'all passed' : `${repair.rerun.filter((c) => !c.ok).length} still failing (CHECKS_FAILED)`}.`,
+    ...(repair.reply ? ['', 'Its reply:', clip(repair.reply.trim(), 3000)] : []),
+    ...(repair.rerun && repair.rerun.length ? ['', project.checksText(repair.rerun).replace(/^## Relay checks/, '### The failing checks, run again')] : []),
+    ...((repair.notes || []).length ? ['', ...repair.notes] : []),
+  ].join('\n');
 
   const flagText = flags.length ? `${flags.join(', ')}. ` : '';
   const plain = shown.replace(/```[ \t]*relay-summary[\s\S]*?```/g, '').replace(/\s+/g, ' ').trim();
@@ -1436,6 +1585,7 @@ async function runWorker({
   ledger({
     thread, account: codex ? `${who} (codex${modelUsed ? ` ${modelUsed}` : ''})` : who, title: ledgerTitle, summary, files: [...files], commands: commands.slice(0, 8).map((c) => clip(c, 100)), ok: true,
     ...(flags.length ? { flags } : {}), ...(relaySummary ? { relaySummary } : {}), ...(scan.breaches.length ? { breach: scan.breaches.slice(0, 20) } : {}), ...concurrentMeta,
+    ...(repair ? { checksRepair: repair.status === 'done' ? (repair.rerun.every((c) => c.ok) ? 'fixed' : 'still failing') : repair.status } : {}),
     ...(carriedLog.length ? { carried: carriedLog.map((c) => ({ account: c.account, bytes: c.bytes, at: c.at })) } : {}),
   });
   const meta = {
@@ -1446,6 +1596,7 @@ async function runWorker({
     ...(out ? { outputSaved, ...(relayReport ? { relayReport } : {}), ...(outputError ? { outputError } : {}) } : {}),
     ...(checks.length ? { checks: checks.map((c) => ({ ...c, tail: c.tail ? clip(c.tail, 4000) : c.tail })) } : {}),
     ...(checksNote ? { checksNote } : {}),
+    ...(repairMeta ? { checksRepair: repairMeta } : {}), ...(repair && repair.violations ? repair.violations : {}),
     ...(roChanges.length ? { readOnlyChanges: roChanges.slice(0, 50).map((c) => ({ path: path.relative(cwd, c.abs).split(path.sep).join('/'), kind: c.kind })) } : {}),
     ...(scan.breaches.length ? { breach: scan.breaches.slice(0, 50) } : {}), ...(scan.blocked.length ? { blockedReads: scan.blocked.slice(0, 50) } : {}),
     ...(config.file ? { projectConfig: { file: config.file, healthChecks: config.healthChecks } } : {}),
@@ -1483,7 +1634,8 @@ async function runWorker({
       writeNote ? `\n${writeNote}` : '',
       relayReport ? `\nNote: the worker wrote ${outputSaved} itself (its own tool calls), so Relay kept that file and saved its report to ${relayReport} next to it (in ${cwd}).`
         : outputSaved ? `\nReport saved by Relay to ${outputSaved} (in ${cwd}).` : out && !parked ? `\nReport NOT saved to ${out.rel}: ${outputError}.` : out ? `\nRelay saves the report to ${out.rel} when the job finishes.` : '',
-      checks.length ? `\n${project.checksText(checks)}` : '',
+      firstChecks.length ? `\n${project.checksText(firstChecks)}` : '',
+      repairText ? `\n${repairText}` : '',
       checksNote ? `\n${checksNote}` : '',
       concurrentNote ? `\n${concurrentNote}` : '',
       scan.blocked.length ? `\nNote: the worker tried to reach hidden paths, and was refused: ${breachList(scan.blocked)}.` : '',
@@ -1525,6 +1677,7 @@ function statusText(cwd) {
   for (const a of accounts) {
     const u = cache[a.name]?.data;
     const paused = !a.desktop && !store.acceptsJobs(a);
+    const noCode = !paused && !a.desktop && providerOf(a) === 'codex' && !store.acceptsWriteJobs(a);
     const state = a.needsLogin ? 'SIGN-IN NEEDED' : a.blockedUntil > now ? `limited until ${when(a.blockedUntil)}` : 'ready';
     const fable = (u?.others || []).find((r) => /fable/i.test(r.label));
     const bits = [u?.session ? `${providerOf(a) === 'codex' ? 'session' : '5h'} window ${u.session.pct}% used` : '', u?.week ? `week ${u.week.pct}% used` : '', fable ? `Fable week ${fable.pct}% used` : ''].filter(Boolean).join(', ');
@@ -1558,7 +1711,7 @@ function statusText(cwd) {
       const most = own ?? cap;
       extra = ` · ${running} running, ${parkedHere} parked${capText ? ` · ${capText}` : ` (up to ${most} at once)`}${line ? ` · ${line}` : ''} · max ${most} at once (${own != null ? 'its own setting' : 'Settings'}) · tier ${store.tierOf(a)}`;
     }
-    lines.push(`  - ${label(a)} [${kind}] ${[paused && 'paused (takes no jobs)', (!paused || state !== 'ready') && state].filter(Boolean).join(' · ')}${bits ? ` (${bits})` : ''}${extra}`);
+    lines.push(`  - ${label(a)} [${kind}] ${[paused && 'paused (takes no jobs)', noCode && 'code jobs off (read-only Codex jobs only)', (!paused || state !== 'ready') && state].filter(Boolean).join(' · ')}${bits ? ` (${bits})` : ''}${extra}`);
   }
   // Each open job's live state, from the same view relay_poll uses (its run file: running, waiting for a worker or the
   // folder, running checks), not the record's stored state, which stays "queued" while the job runs.

@@ -129,6 +129,21 @@ function setTakesJobs(name, on) {
     return accounts;
   });
 }
+// A Codex account's second switch, "Takes code jobs" (`acceptsWriteJobs` on its record, default on): off, it takes no
+// Codex job that may change files (scope / write_paths); read-only Codex jobs (reviews) still go to it. The general
+// takes-jobs switch above still applies to every job.
+const isCodexAccount = (a) => !!a && (a.provider || 'claude') === 'codex';
+const acceptsWriteJobs = (a) => !!a && (!isCodexAccount(a) || a.acceptsWriteJobs !== false);
+function setTakesCodeJobs(name, on) {
+  if (typeof on !== 'boolean') throw new Error('Expected on to be a boolean.');
+  changeAccounts((accounts) => {
+    const account = accounts.find((a) => a.name === name);
+    if (!account) throw new Error('Unknown account.');
+    if (!isCodexAccount(account)) throw new Error('Only Codex accounts have the "Takes code jobs" switch.');
+    account.acceptsWriteJobs = on;
+    return accounts;
+  });
+}
 // A worker's tier (Accounts panel, 1 / 2 / 3; 1 = most preferred, the default): at the same number of running jobs a
 // lower tier is picked first. Returns 1, 2 or 3, or null for anything else.
 const TIERS = [1, 2, 3];
@@ -359,7 +374,7 @@ const saveSettings = (patch) => mutate(settingsFile(), {}, (cur) => {
 });
 
 module.exports = {
-  acceptsJobs, setTakesJobs, changeAccounts, home, accountRoots, ownsConfigDir, codexRoot, isCodexArea, load, save, get, upsert, remove, update, newAccount, isReady, cleanModel, cleanEffort, EFFORTS,
+  acceptsJobs, setTakesJobs, acceptsWriteJobs, setTakesCodeJobs, changeAccounts, home, accountRoots, ownsConfigDir, codexRoot, isCodexArea, load, save, get, upsert, remove, update, newAccount, isReady, cleanModel, cleanEffort, EFFORTS,
   PRIORITIES, PRIORITY_RANK, cleanPriority,
   markLimited, markNeedsLogin, markUsed, setDesktop, observeLeader, getLeaderSeen, rememberAccountUuid, emailForUuid, nextAvailable, earliestUnblock,
   isWorker, TIERS, cleanTier, tierOf, backgroundWaitSec,

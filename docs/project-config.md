@@ -113,6 +113,25 @@ The checks themselves:
 - `when`: `"always"` (default) or `"changed:<glob>"`: run only when the job changed a file matching the glob.
 - `timeout_sec`: default 300. A check that runs longer is stopped and counts as failed.
 
+**Repair in the same session (`post_checks_repair`).** With `"post_checks_repair": 1` in the project config (absent or
+`0`: off), a finished write job whose post checks failed gets **one** more turn in the same worker session (Claude or
+Codex, same permissions and sandbox, the folder lock of its scope taken again). The turn's prompt lists only the
+failing checks with the last lines of their output (all of them together at most 4,000 characters) and asks the worker
+to fix only those problems. Relay then runs the failing checks once more:
+
+- the report keeps the first round under `## Relay checks` and adds `## Post-check repair` (the worker's reply and the
+  rerun results);
+- the job record keeps both rounds in `checksRepair` (`firstRound`, `rerun`, `fixed`, the reply), and `checks` holds the
+  final results (each rerun marked `round: 2`); the ledger entry says `checksRepair: fixed | still failing | skipped |
+  failed`;
+- the job is flagged **CHECKS_FAILED** only if a check still fails after the rerun;
+- what the repair turn changes is judged like the job's own changes (`PROTECTED PATH CHANGED`,
+  `WRITE_PATHS_VIOLATED`).
+
+Never for read-only or isolated jobs, a park, or a job that ended unfinished. The handoff cap still applies: a session
+already at its cap gets no repair turn (`Not sent: the session is at its handoff cap`), and a turn that reaches the cap
+stops at the next tool-round boundary without a handoff.
+
 **Which jobs, on which files.**
 
 | Job | Post checks run on |

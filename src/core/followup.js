@@ -54,10 +54,24 @@ async function checkThen(raw, { cwd, parentTitle = '' } = {}) {
   return { then: c.then };
 }
 
+// Outcomes where the first job never really ran: no worker, no account, a refusal before the start, or any failure
+// before its first model turn (out.neverRan). Its follow-up does not start then; a background job with a follow-up stays
+// queued instead and tries again (job-runner.js), so the follow-up starts after the first job really ran.
+const NOT_STARTED = ['busy', 'workers_limited', 'no_workers', 'no_account', 'spawn_failed', 'codex_sandbox_unsafe'];
+function neverRan(out) {
+  if (!out || out.ok) return '';
+  if (NOT_STARTED.includes(out.code)) return out.code;
+  if (NOT_STARTED.includes(out.errCode)) return out.errCode;
+  if (out.neverRan === true && out.code !== 'cancelled' && out.code !== 'bad_request') return `${out.errCode || out.code || 'failed'} before its first model turn`;
+  return '';
+}
+
 // Does the follow-up run after this outcome? { run, why }.
 function shouldRun(then, out) {
   if (out && out.code === 'cancelled') return { run: false, why: 'the job was cancelled' };
   if (out && out.code === 'bad_request') return { run: false, why: 'the job was refused before it started' };
+  const nr = neverRan(out);
+  if (nr) return { run: false, why: `the job never really ran (${nr})` };
   if (then.on === 'success' && !(out && out.ok)) return { run: false, why: `the job did not succeed (${(out && out.code) || 'failed'}) and then.on is "success"` };
   return { run: true, why: '' };
 }
@@ -131,4 +145,4 @@ function buildInput({ id = '', title = '', provider = '', account = '', out = {}
   return required + '\n' + headTail(L.slice(4).join('\n'), INPUT_MAX - required.length - 1);
 }
 
-module.exports = { cleanThen, checkThen, childRequest, shouldRun, buildInput, KEYS, ON };
+module.exports = { cleanThen, checkThen, childRequest, shouldRun, neverRan, buildInput, KEYS, ON, NOT_STARTED };

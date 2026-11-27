@@ -67,6 +67,8 @@ const workerSchema = {
       type: 'array', items: { type: 'string' },
       description: 'Restrict changes to these project-relative paths or globs.',
     },
+    deadline_min: { type: 'number', description: 'Minutes from the start (at most 10080). At the deadline Relay applies on_deadline and lists "deadline passed" under Needs action.' },
+    on_deadline: { type: 'string', enum: ['cancel', 'flag'], default: 'flag', description: 'With deadline_min: cancel the job, or flag it and let it run (default).' },
   },
   required: ['task', 'cwd'],
 };

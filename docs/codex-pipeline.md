@@ -181,7 +181,13 @@ exceptions:
 - the first job was cancelled;
 - the first job was refused before it started;
 - the first job did not succeed and `then.on` is `"success"`. The first job's record then says why (`Follow-up: not
-  started: ...`).
+  started: ...`);
+- the first job never really ran: it ended `busy`, `workers_limited`, `no_workers`, `no_account` ("No usable
+  account"), `spawn_failed` or `codex_sandbox_unsafe`, or failed before its first model turn. A background job
+  (`relay_start`) then does not finish: the pair stays queued (`not started yet (<why>); trying again at …`) and the
+  job tries again every 5 minutes (or at the first reset), so its follow-up starts only after it really ran. No worker
+  or no account: until Settings' `backgroundMaxWaitMin` (no limit by default); any other such failure: 3 tries in all,
+  then it fails and the follow-up is not started. `relay_run` reports the failure and skips the follow-up.
 
 A parked job's follow-up starts when the job finally ends, not when it parks. `relay_cancel` on a finished job whose
 follow-up still runs stops the follow-up.

@@ -379,6 +379,47 @@ function finishChain(out, extra = {}) {
   return f;
 }
 
+// deadline_min (relay_start): at the job's deadlineAt this runner cancels it (on_deadline "cancel") or flags it
+// ("flag"); either way "deadline passed" goes into the Needs-action line (jobs.flagItems). A fresh runner (a wake's
+// handover, a revive) arms it again from the record.
+let deadlineTimer = null;
+function armDeadline(job) {
+  if (!job || !job.deadlineAt || deadlineTimer) return;
+  const fire = () => {
+    const cur = jobs.read(id);
+    if (!cur || jobs.FINISHED.has(cur.state)) return;
+    if (cur.onDeadline === 'cancel') {
+      jobs.update(id, (c) => (jobs.FINISHED.has(c.state) ? null : { ...c, deadlineCancelled: Date.now() }));
+      abort('deadline passed (on_deadline: cancel)');
+    } else {
+      jobs.update(id, (c) => (jobs.FINISHED.has(c.state) || c.deadlinePassedAt ? null : { ...c, deadlinePassedAt: Date.now() }));
+      log('deadline passed: flagged (the job keeps running)');
+    }
+  };
+  deadlineTimer = setTimeout(fire, Math.max(0, job.deadlineAt - Date.now()));
+  if (deadlineTimer.unref) deadlineTimer.unref();
+}
+const deadlineLine = (cur) => `[relay] DEADLINE PASSED: Relay cancelled this job at its deadline (${park.localTime(cur.deadlineAt)}, deadline_min ${(cur.request && cur.request.deadlineMin) || '?'}).`;
+
+// A job with a follow-up (then) whose run never really started (core/followup.js neverRan): the pair stays queued and
+// the job tries again, so its follow-up starts only after it really ran. No worker, no account, every worker busy or
+// limited: until the background wait (Settings' backgroundMaxWaitMin, no limit by default) is over. Any other failure
+// before the first model turn: NOT_STARTED_TRIES times in all.
+const NOT_STARTED_TRIES = 3;
+const CAPACITY = ['busy', 'workers_limited', 'no_workers', 'no_account'];
+function retryNotStarted(cur, out) {
+  if (!cur.request || cur.request.then == null || out.ok || controller.signal.aborted) return null;
+  const why = require('./core/followup').neverRan(out);
+  if (!why) return null;
+  const tries = ((cur.notStarted && cur.notStarted.tries) || 0) + 1;
+  const capacity = CAPACITY.includes(out.code) || CAPACITY.includes(out.errCode);
+  const waitedSec = (Date.now() - (cur.createdAt || Date.now())) / 1000;
+  if (capacity ? waitedSec >= require('./core/store').backgroundWaitSec() : tries >= NOT_STARTED_TRIES) return null;
+  const retry = Date.now() + park.RETRY_MINUTES * park.minuteMs();
+  const nextAt = out.code === 'workers_limited' && out.until ? Math.min(retry, Math.max(Date.now() + park.minuteMs(), out.until * 1000 + 5000)) : retry;
+  return { why, tries, nextAt };
+}
+
 async function main() {
   const job = jobs.read(id);
   if (!job) { log('no such job'); return; }
@@ -387,6 +428,7 @@ async function main() {
   const mine = jobs.update(id, (cur) => (cur.pid && cur.pid !== process.pid && jobs.runnerAlive(cur) ? null : { ...cur, pid: process.pid, runnerStartedAt: Date.now(), runnerCode: BOOT_CODE }));
   if (!mine || mine.pid !== process.pid) { log('another runner has this job: pid', mine && mine.pid); return; }
   log('started', JSON.stringify({ cwd: job.cwd, thread: job.request.thread, agent: job.request.agent || 'claude', state: job.state, code: BOOT_CODE }));
+  armDeadline(mine);
 
   const watch = setInterval(() => { if (fs.existsSync(jobs.cancelFile(id))) abort('cancel requested'); }, 300);
   if (fs.existsSync(jobs.cancelFile(id))) abort('cancel requested');
@@ -529,6 +571,10 @@ async function main() {
         }
       };
       let out = await runOnce(wake);
+      if (controller.signal.aborted && out.code === 'cancelled') {
+        const d = jobs.read(id);
+        if (d && d.deadlineCancelled) out = { ...out, text: `${deadlineLine(d)}\n\n${out.text || ''}` };
+      }
       // Every worker of the job's provider is at its limit at a check: a read-only job (it changes nothing, so a new
       // session on another provider can do its check) moves to a ready worker of another provider; any other job keeps
       // the usual retry below.
@@ -606,6 +652,24 @@ async function main() {
         }
         jobs.update(id, (c) => ({ ...c, ...(wake.manualReq ? { manualWake: wake.manualReq } : {}), state: 'parked', wakes: Math.max(0, (c.wakes || 1) - 1), wakeAt: at, wakeDueAt: (c.lastWake && c.lastWake.wakeAt) || c.wakeAt, parkedAt: c.parkedAt || Date.now(), wakeWhy: (c.lastWake && c.lastWake.why) || null, wakeTrigger: c.lastWake && c.lastWake.trigger === 'probe' ? 'probe' : null, lastLine: `No free worker at the scheduled check (${out.code}); trying again at ${park.localTime(at)}.` }));
         log('no worker at wake:', out.code, '; retry at', new Date(at).toISOString());
+        continue;
+      }
+      // a job with a follow-up that never really ran: the pair stays queued and the job tries again
+      const again = !wake ? retryNotStarted(jobs.read(id) || cur, out) : null;
+      if (again) {
+        const line = `Not started (${again.why}); trying again at ${park.localTime(again.nextAt)}. Its follow-up (then) starts only after this job really runs.`;
+        jobs.update(id, (c) => ({ ...c, state: 'queued', notStarted: { why: again.why, tries: again.tries, nextAt: again.nextAt, at: Date.now(), text: String(out.text || '').slice(0, 600) }, lastLine: line }));
+        log('not started:', again.why, '; try', again.tries, '; again at', new Date(again.nextAt).toISOString());
+        await pause(again.nextAt - Date.now(), controller.signal);
+        if (controller.signal.aborted) {
+          const d = jobs.read(id);
+          const text = d && d.deadlineCancelled ? deadlineLine(d) : 'Cancelled while waiting to try again; it never started.';
+          const f = finishChain({ ok: false, code: 'cancelled', text });
+          log('finished:', f.state, 'cancelled while waiting to try again');
+          await notify(f, check);
+          return;
+        }
+        jobs.update(id, (c) => ({ ...c, lastLine: `Trying again (attempt ${again.tries + 1})…` }));
         continue;
       }
       const f = finishChain(out);

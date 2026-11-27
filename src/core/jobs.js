@@ -43,6 +43,27 @@ function booleanOption(value) {
   return !!value;
 }
 
+// deadline_min / on_deadline (relay_start, relay_run): { deadlineMin (null = none), onDeadline } or { error }. At the
+// deadline Relay cancels the job ("cancel") or only flags it ("flag", the default); either way "deadline passed" goes
+// into the Needs-action line.
+const DEADLINE_MAX_MIN = 7 * 24 * 60;
+const DEADLINE_ITEM = 'deadline passed';
+function cleanDeadline(min, on) {
+  const hasMin = min != null && min !== '';
+  const o = on == null || on === '' ? '' : String(on).trim().toLowerCase();
+  if (!hasMin) return o ? { error: 'on_deadline needs deadline_min (minutes from the start).' } : { deadlineMin: null, onDeadline: '' };
+  const n = Number(min);
+  if (!Number.isFinite(n) || n <= 0 || n > DEADLINE_MAX_MIN) return { error: `deadline_min must be a number of minutes above 0 and at most ${DEADLINE_MAX_MIN} (7 days) (got: ${String(min).slice(0, 40)}).` };
+  if (o && !['cancel', 'flag'].includes(o)) return { error: `on_deadline must be "cancel" or "flag" (the default) (got: ${String(on).slice(0, 40)}).` };
+  return { deadlineMin: n, onDeadline: o || 'flag' };
+}
+// Has job record `v` passed its deadline? (cancelled or flagged at it, still running past it, or finished after it)
+function deadlinePassed(v, now = Date.now()) {
+  if (!v || !v.deadlineAt) return false;
+  if (v.deadlineCancelled || v.deadlinePassedAt) return true;
+  return FINISHED.has(v.state) ? Number(v.finishedAt || 0) >= v.deadlineAt : now >= v.deadlineAt;
+}
+
 // A job's network as its request asked for it ('' when it did not ask).
 function networkLabel(v) {
   const n = require('./workers').cleanNetwork(v);
@@ -76,6 +97,9 @@ function workerRequest(args = {}) {
     // by runWorker), and the follow-up job started when it ends (core/followup.js)
     ...(args.network != null && args.network !== '' ? { network: typeof args.network === 'string' && /^\s*(true|false)\s*$/i.test(args.network) ? booleanOption(args.network) : args.network } : {}),
     ...(then != null ? { then } : {}),
+    // a deadline (minutes from the start) and what Relay does at it (checked by runWorker: cleanDeadline)
+    ...(args.deadline_min != null && args.deadline_min !== '' ? { deadlineMin: args.deadline_min } : {}),
+    ...(args.on_deadline != null && args.on_deadline !== '' ? { onDeadline: String(args.on_deadline).trim().toLowerCase() } : {}),
   };
 }
 
@@ -357,6 +381,8 @@ function flagItems(v) {
   // processes the job left running on this computer after it ended (core/localcompute.js; LOCAL_HEAVY_COMPUTE itself
   // is one of its flags)
   if (require('./localcompute').orphansOpen(v)) out.push(require('./localcompute').ORPHANS);
+  // deadline_min: the job was cancelled at its deadline, or ran (or still runs) past it
+  if (deadlinePassed(v)) out.push(DEADLINE_ITEM);
   return out;
 }
 // The acknowledgement that resolves `item` in job `v` (the newest one), or null.
@@ -479,6 +505,9 @@ function describe(v, { withReport = true, detail = 'full', parkedEvent = newPark
     r.effort ? `effort ${r.effort}` : '',
     `priority ${priorityOf(v)}${v.queuePos ? ` (#${v.queuePos} in line for ${v.state === 'waiting for folder' ? 'its folder' : 'a worker'})` : ''}`,
     v.via === 'panel' ? 'dispatched from the panel' : '',
+    v.deadlineAt ? `deadline ${park.localTime(v.deadlineAt)} (${v.deadlineCancelled ? 'cancelled at it' : v.onDeadline === 'cancel' ? 'cancel' : 'flag'})` : '',
+    !FINISHED.has(v.state) && v.state === 'queued' && v.notStarted ? `not started yet (${v.notStarted.why}); trying again at ${park.localTime(v.notStarted.nextAt)}` : '',
+    !FINISHED.has(v.state) && v.state === 'queued' && !v.notStarted && v.queuedReason ? `queued: ${v.queuedReason}` : '',
     v.parentId ? `follow-up of job ${v.parentId}` : '',
     networkLabel(r.network),
     r.thread ? `thread "${r.thread}"` : 'one-off (no thread)',
@@ -726,6 +755,7 @@ function adoptParked(req, out, { env = process.env, detail = 'full' } = {}) {
   const base = {
     id, state: 'queued', request: req, cwd, project: path.basename(cwd), title: req.title ? String(req.title).replace(/\s+/g, ' ').trim().slice(0, 60) : require('./workers').deriveTitle(req.task),
     provider: out.provider || 'claude', priority: (out.meta && out.meta.priority) || 'normal', createdAt: Date.now(), pid: null, log: logFile(id), wakes: 0, fromRun: true,
+    ...(out.meta && out.meta.deadlineAt ? { deadlineAt: out.meta.deadlineAt, onDeadline: out.meta.onDeadline || 'flag' } : {}),
   };
   const job = { ...parkedRecord(base, out), parkSeenAt: Date.now() + 1 }; // the leader reads this park right now
   out = { ...out, park: { ...out.park, wakeAt: job.wakeAt } };
@@ -847,10 +877,15 @@ async function start(args, { env = process.env, via = '' } = {}) {
 
   const id = newId();
   const title = check.title || '';
+  const createdAt = Date.now();
+  const dl = cleanDeadline(req.deadlineMin, req.onDeadline);
+  const deadlineAt = dl.deadlineMin ? createdAt + Math.round(dl.deadlineMin * 60000) : null;
   const job = {
     id, state: 'queued', request: req, cwd: path.resolve(req.cwd), project: path.basename(path.resolve(req.cwd)), title,
-    provider: check.provider, priority: check.priority || 'normal', createdAt: Date.now(), pid: null, log: logFile(id),
+    provider: check.provider, priority: check.priority || 'normal', createdAt, pid: null, log: logFile(id),
     ...(check.healthWarning ? { healthWarning: check.healthWarning } : {}), ...(via ? { via } : {}),
+    ...(check.queuedReason ? { queuedReason: check.queuedReason } : {}),
+    ...(deadlineAt ? { deadlineAt, onDeadline: dl.onDeadline } : {}),
   };
   write(job);
   let child;
@@ -865,6 +900,8 @@ async function start(args, { env = process.env, via = '' } = {}) {
     text: [
       `Started job ${id}${title ? ` ("${title}")` : ''}: state queued, ${req.thread ? `thread "${req.thread}"` : 'one-off (no thread)'}, agent ${check.provider}, priority ${job.priority}${networkLabel(req.network) ? `, ${networkLabel(req.network)}` : ''}.`,
       ...(check.healthWarning ? [check.healthWarning] : []),
+      ...(check.queuedReason ? [`Queued: ${check.queuedReason}.`] : []),
+      ...(deadlineAt ? [`Deadline: ${park.localTime(deadlineAt)} (deadline_min ${dl.deadlineMin}): Relay then ${dl.onDeadline === 'cancel' ? 'cancels the job' : 'flags the job (it keeps running)'} and puts "${DEADLINE_ITEM}" in the Needs-action line.`] : []),
       ...(req.then ? [`Then: when it ends${req.then.on === 'success' ? ' successfully' : ' (done or failed)'}, Relay starts a ${req.then.agent || 'claude'} job with its results (report, changed files, commands with exit codes, checks). relay_wait on ${id} returns once that follow-up finishes, with the follow-up result and this job in short.`] : []),
       'It runs in the background, also if this window closes. Collect it with relay_wait (job_ids: ["' + id + '"]) or check it with relay_poll; stop it with relay_cancel.',
     ].join('\n'),
@@ -1176,7 +1213,7 @@ function notifyFinished(job, { timeoutMs = 3000, check = null, alert = null } = 
 
 module.exports = {
   wakeNow, wake, parkedOn, shortReport, lastManual, manualLine,
-  workerRequest, booleanOption, fullDetail, finishedRun, withMeta, prepareFollowUp, launchFollowUp, followUpAfterRun, followUpLines, needsAction, needsActionLine, flagItems, flagStates, flagsLabel, ackOf, ack, ackStamp, callerIdentity, isErrorResult, start, poll, wait, cancel, notifyFinished, prune, read, update, list, view, describe,
+  workerRequest, booleanOption, cleanDeadline, deadlinePassed, DEADLINE_ITEM, DEADLINE_MAX_MIN, fullDetail, finishedRun, withMeta, prepareFollowUp, launchFollowUp, followUpAfterRun, followUpLines, needsAction, needsActionLine, flagItems, flagStates, flagsLabel, ackOf, ack, ackStamp, callerIdentity, isErrorResult, start, poll, wait, cancel, notifyFinished, prune, read, update, list, view, describe,
   jobFile, cancelFile, logFile, dir, FINISHED, KEEP_MS, priorityOf,
   listLight, listParked, listRecent, peekState,
   spawnRunner, runnerAlive, reviveOne, reviveParked, overdueMs, isOverdue, overdueGraceMs, logLine, codeHash, handOver, parkedRecord, planPark, adoptParked, cancelParked, newPark, watchLines,

@@ -204,6 +204,8 @@ function createServer({ shell = {}, takeovers = new Takeovers() } = {}) {
       // takes worker jobs (every worker; the leader only with its switch on), and its tier (1 = most preferred)
       worker: store.isWorker(a),
       acceptsJobs: store.acceptsJobs(a),
+      // a Codex account's "Takes code jobs" switch: off, it takes only read-only Codex jobs
+      acceptsWriteJobs: store.acceptsWriteJobs(a),
       takesJobs: a.takesJobs === true,
       tier: store.tierOf(a),
       // the jobs it may run at once: its own maximum (accounts.json maxJobs, null = none) and the one in force
@@ -490,6 +492,12 @@ function createServer({ shell = {}, takeovers = new Takeovers() } = {}) {
       store.setTakesJobs(body.name, body.on);
       pushAccounts();
       return { ok: true, takesJobs: body.on };
+    },
+    // A Codex account's "Takes code jobs" switch (Codex jobs that may change files; read-only reviews still go to it).
+    'POST /api/accounts/takes-code-jobs': (body) => {
+      store.setTakesCodeJobs(body.name, body.on);
+      pushAccounts();
+      return { ok: true, takesCodeJobs: body.on };
     },
     // A worker's tier: 1 (most preferred, the default), 2 or 3.
     'POST /api/accounts/tier': (body) => {

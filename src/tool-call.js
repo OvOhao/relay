@@ -27,7 +27,25 @@ async function callTool(name, args, { onProgress = () => {}, signal = null } = {
   if (name === 'relay_run') {
     const createdAt = Date.now();
     const req = jobs.workerRequest(args);
-    const out = await runWorker({ ...req, signal, onProgress });
+    // deadline_min: at the deadline the call is cancelled (on_deadline "cancel") or only flagged ("flag")
+    const dl = jobs.cleanDeadline(req.deadlineMin, req.onDeadline);
+    let runSignal = signal;
+    let timer = null;
+    let hit = 0;
+    const deadlineAt = !dl.error && dl.deadlineMin ? createdAt + Math.round(dl.deadlineMin * 60000) : null;
+    if (deadlineAt) {
+      const ctl = new AbortController();
+      if (signal) { if (signal.aborted) ctl.abort(); else signal.addEventListener('abort', () => ctl.abort()); }
+      timer = setTimeout(() => { hit = Date.now(); if (dl.onDeadline === 'cancel') ctl.abort(); }, deadlineAt - Date.now());
+      runSignal = ctl.signal;
+    }
+    let out;
+    try { out = await runWorker({ ...req, signal: runSignal, onProgress }); } finally { if (timer) clearTimeout(timer); }
+    if (deadlineAt && out.code !== 'bad_request') {
+      const cancelled = !!hit && dl.onDeadline === 'cancel';
+      out = { ...out, meta: { ...(out.meta || {}), deadlineAt, onDeadline: dl.onDeadline, ...(cancelled ? { deadlineCancelled: hit } : hit ? { deadlinePassedAt: hit } : {}) } };
+      if (hit) out.text = `[relay] DEADLINE PASSED (deadline_min ${dl.deadlineMin}): ${cancelled ? 'Relay cancelled the job at its deadline.' : 'the job ran past its deadline (on_deadline "flag": it was not stopped).'}\n\n${out.text || ''}`;
+    }
     // The worker parked (RELAY_PARK): relay_run answers now, and the job continues as a background job.
     // (A follow-up, then, starts when that background job ends.)
     if (out.ok && out.park) return { text: jobs.adoptParked(req, out, { detail: args.detail || 'brief' }).text, isError: false };

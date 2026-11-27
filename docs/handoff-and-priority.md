@@ -168,6 +168,23 @@ Switch the account back on in the panel or with `node src/cli.js takes-jobs <nam
 The panel API accepts `POST /api/accounts/takes-jobs` with `{"name":"<account>","on":false}`
 and the panel session cookie. Worker accounts accept jobs by default.
 
+**Codex accounts: “Takes code jobs”.** A Codex card has a second switch, “Takes code jobs” (接写代码任务,
+`acceptsWriteJobs` on its record, on by default). Off, the account takes no Codex job that may change files (one with
+`scope` or `write_paths`); read-only Codex jobs (reviews, audits) still go to it, as long as “Takes jobs” is on. A job
+that already runs there keeps it for its later sends. When every Codex account that takes jobs has code jobs switched
+off, Codex write jobs wait in the queue: `relay_start` says `Queued: every Codex account has code jobs switched off`,
+and `relay_poll` / `relay_status` show the same reason. Set it with `node src/cli.js takes-code-jobs <name> on|off` or
+`POST /api/accounts/takes-code-jobs` with `{"name":"<account>","on":false}` (a Claude account is refused).
+When every Codex account that takes code jobs is at its usage limit, `relay_start` still queues a Codex write job and
+says so with the first reset time (`Queued: every Codex account that takes code jobs is at its usage limit (quota); the
+first is back at …`); the job starts then.
+
+**Deadlines.** `relay_start` and `relay_run` take `deadline_min` (minutes from the start, up to 10080) and
+`on_deadline`: `"flag"` (default) or `"cancel"`. At the deadline Relay cancels the job (`"cancel"`; a parked job is
+cancelled without waking) or only flags it and lets it run (`"flag"`). Either way `deadline passed` goes into the
+`Needs action:` line until it is resolved with `relay_ack` (flags `["deadline passed"]`). A job that finishes before its
+deadline raises nothing.
+
 **The leader.** The leader account (the one this Claude window is signed in to) never takes jobs, unless the switch
 "Leader takes jobs too" (`主账号也接任务`) on its card is on (`takesJobs: true` on its record in `accounts.json`). Then it
 is picked like any worker, with its own tier and quota cap, and can be named as `account`. `relay_status` says which.
