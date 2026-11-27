@@ -142,6 +142,7 @@ test('relay_health: one haiku/low job per worker runs the listed commands; resul
   assert.equal(Object.keys(saved).length, 2);
   const status = await toolCall('relay_status', { cwd: s.project });
   assert.match(status.text, /Worker health in .*:\n {2}- w1@x\.com: health: ok, checked \d\d:\d\d\n {2}- w2@x\.com: health: 1 refused \(latexmk\), 1 skipped \(untrusted: ssh\), untrusted/);
+  assert.match(status.text, /cache write 0 · 2 calls in 2 runs \(2 health\)/);
   // one account only
   await toolCall('relay_health', { cwd: s.project, account: 'w1@x.com' });
   assert.equal(s.invocations().length, 3);

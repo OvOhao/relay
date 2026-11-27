@@ -162,6 +162,8 @@ test('MCP server speaks the protocol and exposes its tools', async () => {
     const { detail, ...workerParams } = list.result.tools[0].inputSchema.properties;
     assert.deepEqual(detail.enum, ['brief', 'full']);
     assert.deepEqual(list.result.tools[4].inputSchema.properties, workerParams);
+    assert.ok(JSON.stringify(list.result.tools).length < 20000);
+    assert.match(require(`${ROOT_SRC}/tool-defs`).helpText(), /Long threads:/);
     assert.deepEqual(list.result.tools[0].inputSchema.required, ['task', 'cwd']);
 
     const status = await m.call('tools/call', { name: 'relay_status', arguments: { cwd: s.project } });
@@ -356,4 +358,31 @@ test('job title: the dispatcher\'s title wins, else one is derived from the task
   const ledger = memory.readLedger(s.project);
   assert.equal(ledger[0].title, 'Parser refactor', 'an explicit title is the ledger title');
   assert.equal(ledger[1].title, 'Refactor the parser. Keep it small.', 'without one the ledger keeps the clipped task');
+});
+
+test('long MCP wait stays open across progress notifications and ignores subsequent parks in first mode', { timeout: 20000 }, async () => {
+  sandbox({});
+  const jobs = require(`${ROOT_SRC}/core/jobs`);
+  const id = 'wait-test', job = { id, state: 'parked', parkedAt: Date.now(), wakes: 1, wakeAt: Date.now() + 600000 };
+  fs.mkdirSync(jobs.dir(), { recursive: true });
+  fs.writeFileSync(jobs.jobFile(id), JSON.stringify(job));
+  const m = mcpSession();
+  const progress = [];
+  let buffer = '';
+  m.child.stdout.on('data', (chunk) => {
+    buffer += chunk;
+    const lines = buffer.split('\n');
+    buffer = lines.pop();
+    for (const line of lines) {
+      const msg = JSON.parse(line);
+      if (msg.method !== 'notifications/progress') continue;
+      progress.push(msg.params);
+      if (progress.length === 2) jobs.update(id, (cur) => ({ ...cur, state: 'done', finishedAt: Date.now() }));
+    }
+  });
+  try {
+    const r = await m.call('tools/call', { name: 'relay_wait', arguments: { job_ids: [id], timeout_sec: 1800, include_parked: 'first' }, _meta: { progressToken: 'wait' } });
+    assert.match(r.result.content[0].text, /DONE/);
+    assert.deepEqual(progress.map((p) => [p.progressToken, p.progress]), [['wait', 1], ['wait', 2]]);
+  } finally { m.close(); }
 });

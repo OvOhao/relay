@@ -75,9 +75,9 @@ function matchPath(pattern, rel) {
 // The literal folder a pattern starts with ("ideas/*/runs" -> "ideas"; "*.md" -> "").
 const literalPrefix = (pattern) => { const segs = pattern.split('/'); const out = []; for (const s of segs) { if (hasGlob(s)) break; out.push(s); } return out.join('/'); };
 
-// Every file (not folder) under `base` the pattern covers, also files git ignores; symlinks are not followed and
-// .git is skipped. At most `limit` files.
-function expandPattern(base, pattern, { limit = EXPAND_MAX } = {}) {
+// Match paths under base, including ignored files. By default expand directories into their files.
+// With folders enabled keep a matching directory as one entry. Skip .git and do not follow symlinks.
+function expandPattern(base, pattern, { limit = EXPAND_MAX, folders = false } = {}) {
   const segs = pattern.split('/');
   const out = new Set();
   const seen = new Set();
@@ -96,7 +96,14 @@ function expandPattern(base, pattern, { limit = EXPAND_MAX } = {}) {
     const key = `${abs}\0${i}`;
     if (seen.has(key)) return;
     seen.add(key);
-    if (i >= segs.length) { addTree(abs); return; }
+    if (i >= segs.length) {
+      if (!folders) addTree(abs);
+      else {
+        try { fs.lstatSync(abs); } catch { return; }
+        out.add(abs);
+      }
+      return;
+    }
     let st;
     try { st = fs.lstatSync(abs); } catch { return; }
     if (!st.isDirectory()) { if (segs.slice(i).every((s) => s === '**')) out.add(abs); return; }
@@ -115,6 +122,40 @@ function expandPattern(base, pattern, { limit = EXPAND_MAX } = {}) {
   };
   rec(path.resolve(base), 0);
   return [...out];
+}
+
+// A whole matching directory needs one sandbox rule, including files created during the job.
+function hiddenPaths(base, pattern) {
+  const root = pattern.replace(/(?:^|\/)\*\*(?:\/\*\*)*$/, '');
+  if (!hasGlob(root)) return [path.resolve(base, root)];
+  return compactDenies(expandPattern(base, root, { limit: Infinity, folders: true }));
+}
+
+// Remove covered descendants, then widen the most crowded parent until within budget.
+function compactDenies(paths) {
+  const entries = new Set(paths);
+  function covered(p) {
+    for (let d = path.dirname(p); d !== p; p = d, d = path.dirname(d)) if (entries.has(d)) return true;
+    return false;
+  }
+  for (const p of entries) if (covered(p)) entries.delete(p);
+  while (entries.size > 200) {
+    const groups = new Map();
+    for (const p of entries) {
+      const d = path.dirname(p);
+      if (!groups.has(d)) groups.set(d, []);
+      groups.get(d).push(p);
+    }
+    // Prefer the largest sibling groups. When all paths are singletons,
+    // moving them up one level exposes their nearest common ancestors.
+    for (const [parent, children] of [...groups].sort((a, b) => b[1].length - a[1].length || b[0].length - a[0].length)) {
+      for (const p of children) entries.delete(p);
+      entries.add(parent);
+      if (entries.size <= 200) break;
+    }
+    for (const p of entries) if (covered(p)) entries.delete(p);
+  }
+  return [...entries];
 }
 
 // ---- the project config ----
@@ -971,7 +1012,7 @@ function relayReportPath(rel) {
 
 module.exports = {
   CONFIG_REL, RULES_MAX_BYTES, SUMMARY_INSTRUCTIONS, STATUSES,
-  cleanPattern, globRe, matchPath, literalPrefix, expandPattern, hasGlob,
+  cleanPattern, globRe, matchPath, literalPrefix, expandPattern, hiddenPaths, compactDenies, hasGlob,
   loadConfig, configCandidates, rulesPrompt, isProtected, gitRoot, gitDataDirs, isOwnProjectFolder, ccProjectName, ownToolResultsRules, isolatedHideFor, isolationDenies, relayReportPath,
   listFiles, walkFiles, snapshot, diffSnapshots, judgeChanges, compareSnapshots, comparableAfter, comparableLists, listInfoText,
   cwdForm, ownArea, inArea, ownEditedFiles, attributeChanges,

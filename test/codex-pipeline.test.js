@@ -154,7 +154,7 @@ test('a write-capable codex job (scope): writes inside, runs its tests, verified
   assert.equal(r.meta.commandResults.length, 1);
   assert.deepEqual([r.meta.commandResults[0].command, r.meta.commandResults[0].exitCode], ["/bin/zsh -lc 'npm test'", 0]);
   assert.match(r.meta.commandResults[0].tail, /# pass 3/);
-  assert.deepEqual(r.meta.tokens, { input: 5000, cached: 3000, output: 700, reasoning: 200, costUsd: 0, calls: 1 });
+  assert.deepEqual(r.meta.tokens, { input: 5000, cacheWrite: 0, cached: 3000, output: 700, reasoning: 200, costUsd: 0, calls: 1 });
   assert.equal(r.sandbox.status, 'ok');
   const tokens = require(`${SRC}/core/tokens`);
   assert.equal(tokens.byProvider().codex.input, 5000, 'recorded for relay_status');
@@ -218,6 +218,11 @@ test('follow-up input: compact and structured, on success and on failure; then i
   };
   const ok = fu.buildInput({ id: 'j1', title: 'Build parser', provider: 'codex', out: { ok: true, report: 'I built it.\n```relay-summary\n{}\n```', text: '[relay] Codex worker cx1 finished.\nI built it.' }, rec });
   for (const want of ['## Input from the previous job', 'Job j1 "Build parser" · agent codex · DONE', 'Relay\'s flags: CHECKS_FAILED', 'I built it.', 'src/a.js | 4 ++--', '- src/b.js (added)', '`npm test` → exit 1', 'not ok 2', 'run ids: r-1', '- lint: FAILED (exit 2)', 'x.js: bad', 'Tokens it used']) assert.ok(ok.includes(want), `missing: ${want}\n${ok}`);
+  const failures = Array.from({ length: 15 }, (_, i) => ({ command: `failed-check-${i}`, exitCode: 3, tail: 'x'.repeat(3000) }));
+  const crowded = fu.buildInput({ rec: { flags: ['CHECKS_FAILED'], commandResults: failures } });
+  assert.ok(crowded.length <= 20000);
+  for (const c of failures) assert.ok(crowded.includes(c.command));
+  assert.ok(crowded.includes('CHECKS_FAILED'));
   const bad = fu.buildInput({ id: 'j2', provider: 'codex', out: { ok: false, code: 'failed', text: 'Worker failed: the tests failed' }, rec: {} });
   assert.match(bad, /FAILED \(failed\)/);
   assert.match(bad, /How it ended[\s\S]*Worker failed: the tests failed/);
@@ -331,15 +336,15 @@ test('relay_run with then: the first job\'s result now, the follow-up in the bac
 test('token usage parse: Claude\'s result event and Codex\'s turn.completed', () => {
   sandbox({}, []);
   const claude = require(`${SRC}/core/backends`).getBackend('claude');
-  const items = claude.parseEvent({ type: 'result', is_error: false, usage: { input_tokens: 12, cache_creation_input_tokens: 300, cache_read_input_tokens: 9000, output_tokens: 450 }, total_cost_usd: 0.1234 }, { name: 'w1' });
-  assert.deepEqual(items.find((i) => i.kind === 'usage').tokens, { input: 9312, cached: 9000, output: 450, reasoning: 0, costUsd: 0.1234, calls: 1 });
+  const items = claude.parseEvent({ type: 'result', is_error: false, usage: { input_tokens: 12, cache_creation_input_tokens: 300, cache_read_input_tokens: 9000, output_tokens: 450 }, num_turns: 4, total_cost_usd: 0.1234 }, { name: 'w1' });
+  assert.deepEqual(items.find((i) => i.kind === 'usage').tokens, { input: 9312, cacheWrite: 300, cached: 9000, output: 450, reasoning: 0, costUsd: 0.1234, calls: 4 });
   assert.equal(claude.parseEvent({ type: 'result', is_error: false }, { name: 'w1' }).filter((i) => i.kind === 'usage').length, 0, 'no usage, no item');
   const tokens = require(`${SRC}/core/tokens`);
-  assert.deepEqual(tokens.fromCodex({ input_tokens: 100, cached_input_tokens: 40, output_tokens: 7 }), { input: 100, cached: 40, output: 7, reasoning: 0, costUsd: 0, calls: 1 });
+  assert.deepEqual(tokens.fromCodex({ input_tokens: 100, cached_input_tokens: 40, output_tokens: 7 }), { input: 100, cacheWrite: 0, cached: 40, output: 7, reasoning: 0, costUsd: 0, calls: 1 });
   const sum = tokens.add(tokens.fromCodex({ input_tokens: 100, output_tokens: 7 }), tokens.fromCodex({ input_tokens: 50, output_tokens: 3 }));
   assert.deepEqual([sum.input, sum.output, sum.calls], [150, 10, 2]);
   assert.equal(tokens.statusLine(), 'Tokens, last 24 h by provider: none recorded yet.');
   tokens.record({ provider: 'codex', tokens: sum });
   tokens.record({ provider: 'codex', tokens: sum, at: Date.now() - 2 * 86400e3 }); // older than 24 h
-  assert.match(tokens.statusLine(), /codex 160 tokens \(in 150; out 10\) in 1 run\./);
+  assert.match(tokens.statusLine(), /codex 160 tokens \(in 150; out 10\) .*cache write 0 · 2 calls in 1 run\./);
 });

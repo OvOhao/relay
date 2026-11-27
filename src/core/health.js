@@ -216,8 +216,11 @@ async function runJob(acct, root, checks, permissionMode, { signal = null } = {}
   engine.model = 'haiku';
   engine.effort = 'low';
   const tools = [];
+  const accounting = require('./tokens');
+  let tokens = null;
   const byId = new Map();
   engine.on('item', (it) => {
+    if (it.kind === 'usage') tokens = accounting.add(tokens, it.tokens);
     if (it.kind === 'tool') { const t = { name: it.name, id: it.id || null, input: it.input || {} }; tools.push(t); if (t.id) byId.set(t.id, t); }
     if (it.kind === 'tool_result' && it.id && byId.has(it.id)) {
       Object.assign(byId.get(it.id), { done: true, output: String(it.tail || it.text || '') }, it.error ? { error: true, errorText: it.text || '' } : {});
@@ -233,6 +236,7 @@ async function runJob(acct, root, checks, permissionMode, { signal = null } = {}
     await engine.send({ prompt: prompt(checks), cwd: root, permissionMode, deniedTools, hidden: true });
   } finally {
     if (signal) signal.removeEventListener('abort', onAbort);
+    accounting.record({ category: 'health', account: acct.name, tokens });
     memory.removeRun(runId);
   }
   const notRun = () => checks.map((c) => ({ name: c.name, cmd: c.cmd, status: 'not_run', exit: null, output: '' }));

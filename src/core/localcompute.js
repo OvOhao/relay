@@ -74,6 +74,7 @@ function cleanCmd(cmd) {
 }
 const argv0 = (cmd) => path.basename(String(cmd || '').trim().split(/\s+/)[0] || '');
 const isInterp = (cmd) => INTERP.test(argv0(cmd));
+const systemDaemon = (p) => process.platform === 'darwin' && p.ppid === 1 && /^\/(?:System|usr\/libexec)\//.test(p.cmd);
 const isRelay = (cmd) => String(cmd || '').includes(RELAY_ROOT);
 const inside = (p, root) => { const a = path.resolve(p); const r = path.resolve(root); return a === r || a.startsWith(r + path.sep); };
 const mentions = (cmd, root) => { const r = path.resolve(root); return String(cmd || '').split(/\s+/).some((t) => t === r || t.startsWith(r + path.sep)); };
@@ -217,7 +218,7 @@ function createSampler({
     const found = new Map(); // candidate pid -> job
     for (const c of candidates) {
       const d = info(c.pid);
-      if (!d || isRelay(d.cmd)) continue;
+      if (!d || systemDaemon(d) || isRelay(d.cmd)) continue;
       const j = owner(d.start, (job) => mentions(d.cmd, job.cwd));
       if (j) { found.set(c.pid, j); continue; }
       const key = `${c.pid}:${d.start}`;
@@ -250,7 +251,7 @@ function createSampler({
       const learned = { pgids: !!st.learned, pids: false };
       for (const pid of new Set([...worker, ...left])) {
         const p = info(pid);
-        if (!p || isRelay(p.cmd)) continue;
+        if (!p || systemDaemon(p) || isRelay(p.cmd)) continue;
         if (st.pids.has(pid) && st.pids.get(pid) && p.start && Math.abs(st.pids.get(pid) - p.start) > 2000) { st.pids.delete(pid); learned.pids = true; continue; } // pid reused
         procs.push(p);
         if (worker.has(pid) && p.pgid > 1 && p.pgid !== j.pid && !st.pgids.has(p.pgid) && st.pgids.size < KEEP_PGIDS) { st.pgids.add(p.pgid); learned.pgids = true; }

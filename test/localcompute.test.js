@@ -69,7 +69,7 @@ const base = (s, extra = []) => [
   { pid: 210, ppid: CLI, pgid: CLI, cpu: 60, start: s.T0 - 39000, cmd: `node ${RELAY_ROOT}/src/mcp.js` },
   ...extra,
 ];
-const sim = (s, n, cpu, { ppid = 300, pgid = 300, from = 301 } = {}) => Array.from({ length: n }, (_, i) => ({ pid: from + i, ppid, pgid, cpu, start: s.T0 - 20000, cmd: `python3 ${s.cwd}/sim.py --worker ${i} --api_key=abc123` }));
+const sim = (s, n, cpu, { ppid = 300, pgid = 300, from = 301 } = {}) => Array.from({ length: n }, (_, i) => ({ pid: from + i, ppid, pgid, cpu, start: s.T0 - 20000, cmd: `python3 sim.py --worker ${i} --api_key=abc123` }));
 
 test('parsing: the cheap table, the details, lsof, and command lines kept without secrets', () => {
   const { lc } = sandbox();
@@ -161,6 +161,7 @@ test('a busy process started during the job with no group seen: by its command l
   s.writeJob({ id: 'job-1', state: 'done', pid: RUNNER, finishedAt: s.T0 - 5000 });
   s.procs = [
     base(s)[0],
+    ...(process.platform === 'darwin' ? [{ pid: 444, ppid: 1, pgid: 444, cpu: 99, start: s.T0 - 30000, cmd: `/usr/libexec/contactsd ${s.cwd}` }] : []),
     // named a file in the project: no lsof needed
     { pid: 500, ppid: 1, pgid: 500, cpu: 99, start: s.T0 - 30000, cmd: `python3 ${s.cwd}/runs/a.py` },
     // its working folder is in the project

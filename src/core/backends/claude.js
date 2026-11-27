@@ -25,7 +25,7 @@ function sandboxSettings(hidePaths, { isolated = false } = {}) {
     ...(isolated ? ISOLATED_SETTINGS : {}),
     sandbox: {
       enabled: true, failIfUnavailable: true, allowUnsandboxedCommands: false,
-      filesystem: { denyRead: [...new Set(hidePaths)] },
+      filesystem: { denyRead: require('../project').compactDenies(hidePaths) },
       network: { allowedDomains: ['*'] },
     },
   };
@@ -124,7 +124,7 @@ function parseEvent(ev, acct) {
   if (ev.type === 'result') {
     const window = contextWindowOf(ev);
     // the run's token usage as the stream reports it (core/tokens.js), for the job record and relay_status
-    const used = require('../tokens').fromClaude(ev.usage, ev.total_cost_usd);
+    const used = require('../tokens').fromClaude(ev.usage, ev.total_cost_usd, ev.num_turns);
     return [...(window ? [{ kind: 'context', account, window, windows: contextWindows(ev) }] : []), ...(used ? [{ kind: 'usage', account, tokens: used }] : []), { kind: 'result', account, ok: !ev.is_error, durationMs: ev.duration_ms, turns: ev.num_turns }];
   }
   return [];

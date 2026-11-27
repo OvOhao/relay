@@ -296,7 +296,7 @@ none needed a revive; there were no "no worker at wake" retries and no runner cr
 the lid was closed (clamshell sleep) and ran a few minutes later, at the Mac's first DarkWake (`pmset -g log`).
 
 **Tools.**
-- `relay_wait` returns a park once as an event (`parkedAt > parkSeenAt`), unless it is called with `include_parked: false`.
+- `relay_wait` returns a park once as an event (`parkedAt > parkSeenAt`), by default. Use `include_parked: "first"` to hear only about the initial park of each job, or `false` to wait for completion. A wait accepts up to 1,800 seconds. With an MCP progress token, Relay sends a progress notification every five seconds while waiting.
 - A new park defaults to `detail: "brief"` in `relay_wait`, `relay_poll` and `relay_run`. It shows the job id,
   wake time, park plan, probe and available worker summary. Reporting a park marks it as seen.
 - With `detail: "full"`, `relay_poll` shows the number of checks, the park plan, the watch probe (command, interval,

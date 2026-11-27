@@ -162,7 +162,7 @@ test('isolated: no ledger in the prompt, Read deny rules for hide_paths and Rela
   assert.ok(inv.disallowedTools.includes(`Read(/${path.join(s.project, '.git')}/**)`), inv.disallowedTools.join('\n'));
   assert.ok(inv.disallowedTools.includes(`Read(/${path.join(process.env.RELAY_HOME, 'accounts', 'w1', 'projects', '*', 'memory', '**')})`), inv.disallowedTools.join('\n'));
   assert.ok(inv.settings.sandbox.filesystem.denyRead.includes(path.join(s.project, '.git')));
-  assert.ok(inv.settings.sandbox.filesystem.denyRead.includes(memDir));
+  assert.ok(inv.settings.sandbox.filesystem.denyRead.includes(path.dirname(memDir)));
   const abs = (rel) => `/${path.join(s.project, rel)}`;
   for (const rule of [`Read(${abs('reviews/a.md')})`, `Read(${abs('reviews/a.md')}/**)`, `Read(${abs('ideas/*/reviews')})`, `Read(${abs('ideas/*/reviews')}/**)`,
     `Read(/${path.join(process.env.RELAY_HOME, 'projects', '**')})`, `Read(/${path.join(process.env.RELAY_HOME, 'jobs', '**')})`]) {
@@ -472,7 +472,7 @@ test('post_checks: {each:} with {file} and {idea}, {changed_files}, when changed
 
 // ---- the structured summary ----
 
-test('relay-summary: asked for in every prompt, parsed tolerantly, kept in record and ledger, shown first by poll and wait', async () => {
+test('relay-summary: asked for in a fresh session, parsed tolerantly, kept in record and ledger, shown first by poll and wait', async () => {
   const p = P();
   const good = p.parseSummary(`Report.\n\n${SUMMARY}\n`);
   assert.equal(good.note, null);
@@ -501,7 +501,7 @@ test('relay-summary: asked for in every prompt, parsed tolerantly, kept in recor
   assert.ok(!e.summary.includes('relay-summary'), 'the ledger\'s text summary leaves the block out');
   assert.match(memory.ledgerText(s.project), /Status: partial · next: run the ablation · decisions needed: pick venue/);
   await workers().runWorker({ task: 'follow-up', cwd: s.project, thread: 'an' });
-  assert.match(s.last().prompt, /relay-summary/, 'also on a resumed thread');
+  assert.doesNotMatch(s.last().prompt, /relay-summary/, 'the resumed thread already received the format');
 
   const id = jobId((await toolCall('relay_start', { task: 'analyse', cwd: s.project, title: 'Analysis' })).text);
   const w = await toolCall('relay_wait', { detail: 'full', job_ids: [id], timeout_sec: WAIT_SEC });
@@ -551,4 +551,23 @@ test('presets by project: applied to every job inside the folder, together with 
   assert.equal(s.last().appendSystem, null, 'a folder whose name only starts the same is not inside');
   await workers().runWorker({ task: 'plain work', cwd: s.project, preset: 'none' });
   assert.equal(s.last().appendSystem, null, '"none" turns presets off');
+});
+
+test('sandbox covers 3000 hidden files with one directory and bounds fragmented rules', () => {
+  const s = sandbox({});
+  const p = P();
+  fs.mkdirSync(path.join(s.project, 'codex'));
+  for (let i = 0; i < 3000; i++) fs.writeFileSync(path.join(s.project, 'codex', String(i)), '');
+  assert.deepEqual(p.hiddenPaths(s.project, 'codex/**'), [path.join(s.project, 'codex')]);
+  assert.deepEqual(p.hiddenPaths(s.project, 'codex/*'), [path.join(s.project, 'codex')]);
+  const files = Array.from({ length: 300 }, (_, i) => path.join(s.project, 'codex', String(i)));
+  assert.deepEqual(p.compactDenies(files), [path.join(s.project, 'codex')]);
+  const memory = require(`${SRC}/core/memory`);
+  for (let i = 0; i < 8; i++) memory.appendLedger(s.project, { title: 'entry', summary: 'x'.repeat(800), commands: Array(8).fill('command'.repeat(40)) });
+  memory.appendLedger(s.project, { kind: 'note', title: 'orphans', flags: ['LOCAL_ORPHANS'], summary: 'LOCAL_ORPHANS: still running after the job ended: pid 1 /usr/libexec/contactsd | pid 2 python experiment.py.' });
+  const ledger = memory.ledgerText(s.project);
+  assert.match(ledger, /python experiment/);
+  assert.doesNotMatch(ledger, /contactsd/);
+  assert.ok(ledger.length <= 3000);
+  assert.ok(ledger.split('\n').filter((line) => line.startsWith('Commands run:')).every((line) => line.length < 240));
 });

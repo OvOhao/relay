@@ -202,7 +202,7 @@ Its task, then a section `## Input from the previous job (built by Relay)`:
 - Relay's post-check results (the last 20 lines of a failing one);
 - the tokens it used.
 
-The whole input is at most 40,000 characters. Nothing of the transcript is included. The follow-up reads the files it
+The whole input is at most 20,000 characters. Nothing of the transcript is included. The follow-up reads the files it
 needs itself, in the same folder.
 
 ## Token accounting
@@ -212,10 +212,10 @@ needs itself, in the same folder.
 - **Codex:** each `turn.completed` event's `usage` from `codex exec --json`: `input_tokens` (which already include the
   cached ones), `cached_input_tokens`, `output_tokens` and `reasoning_output_tokens`.
 
-A record is `{ input, cached, output, reasoning, costUsd, calls }`. `input` is the whole input (new, cache writes and
-cache reads) and `cached` is the part read from the cache, so the two providers compare. A job record keeps `tokens`,
+A record is `{ input, cached, cacheWrite, output, reasoning, costUsd, calls }`. `input` is the whole input (new, cache writes and
+cache reads). `cached` counts reads and `cacheWrite` counts writes. Claude reports calls in `num_turns`. Each Codex turn completion counts as one call. A job record keeps `tokens`,
 summed over a parked job's segments. `relay_poll` shows `Tokens (as <provider> reported them): ...`. Every worker run
-also appends one line to `~/.relay/tokens.jsonl`, `relay_run` included. `relay_status` sums that file into
+and every health-check session with reported usage (category `health`) appends one line to `~/.relay/tokens.jsonl`, `relay_run` included. `relay_status` sums that file into
 `Tokens, last 24 h by provider: claude ... · codex ...`. Relay never estimates: a run whose stream reports no usage
 adds nothing.
 

@@ -27,7 +27,7 @@ const RUNNER = path.join(__dirname, '..', 'job-runner.js');
 const KEEP_MS = 7 * 86400e3;
 const FINISHED = new Set(['done', 'failed', 'cancelled']);
 const WAIT_DEFAULT_SEC = 300;
-const WAIT_MAX_SEC = 600;
+const WAIT_MAX_SEC = 1800;
 const LIST_LIMIT = 10;
 
 const dir = () => path.join(store.home(), 'jobs');
@@ -978,6 +978,7 @@ async function wait({ job_ids: ids, timeout_sec: timeoutSec, mode, detail = 'bri
   // waited on as well: then each counts by itself).
   let kids = new Map();
   const ended = (v) => FINISHED.has(v.state) || v.state === 'unknown';
+  const eligiblePark = (v) => includeParked !== false && newPark(v) && (includeParked !== 'first' || !v.wakes);
   const doneOf = (v) => ended(v) && (!kids.has(v.id) || ended(kids.get(v.id)));
   for (;;) {
     views = ids.map((id) => { const j = read(id); return j ? view(j) : { id, state: 'unknown' }; });
@@ -987,8 +988,11 @@ async function wait({ job_ids: ids, timeout_sec: timeoutSec, mode, detail = 'bri
       if (c) { const j = read(c); kids.set(v.id, j ? view(j) : { id: c, state: 'unknown' }); }
     }
     const finished = views.filter(doneOf);
-    const parkEvent = includeParked !== false && (views.some(newPark) || [...kids.values()].some(newPark));
-    const settled = views.every((v) => doneOf(v) || v.state === 'parked' || (kids.has(v.id) && kids.get(v.id).state === 'parked'));
+    const parkEvent = views.some(eligiblePark) || [...kids.values()].some(eligiblePark);
+    const settled = views.every((v) => {
+      const current = kids.get(v.id) || v;
+      return doneOf(v) || (current.state === 'parked' && (includeParked !== 'first' || !current.wakes));
+    });
     const ready = all ? finished.length === views.length || (parkEvent && settled) : finished.length > 0 || parkEvent;
     if (ready || Date.now() >= deadline || signal?.aborted) break;
     if (Date.now() - lastReport >= 5000) {
@@ -998,8 +1002,8 @@ async function wait({ job_ids: ids, timeout_sec: timeoutSec, mode, detail = 'bri
     await sleep(pollMs, signal);
   }
   const done = views.filter((v) => FINISHED.has(v.state) && doneOf(v));
-  const kidParked = includeParked !== false ? [...kids.entries()].filter(([, k]) => newPark(k)).map(([pid]) => pid) : [];
-  const parkedNew = includeParked !== false ? views.filter((v) => newPark(v) || kidParked.includes(v.id)) : [];
+  const kidParked = [...kids.entries()].filter(([, k]) => eligiblePark(k)).map(([pid]) => pid);
+  const parkedNew = views.filter((v) => eligiblePark(v) || kidParked.includes(v.id));
   const open = views.filter((v) => !done.includes(v) && v.state !== 'unknown' && !parkedNew.includes(v));
   const unknown = views.filter((v) => v.state === 'unknown');
   const n = views.length;
@@ -1010,13 +1014,13 @@ async function wait({ job_ids: ids, timeout_sec: timeoutSec, mode, detail = 'bri
       : (done.length || parkedNew.length) && (!all || done.length + views.filter((v) => v.state === 'parked').length === n)
         ? `${done.length} of ${n} job${n > 1 ? 's' : ''} finished.${parkNote} Call relay_wait again for the others${parkedNew.length ? ' (a parked job returns when it finishes or parks again)' : ''}.`
         : `Timed out after ${sec} s: ${done.length} of ${n} finished. The jobs keep running; call relay_wait again.`;
-  markParksSeen([...parkedNew, ...[...kids.values()].filter(newPark)]);
+  markParksSeen([...parkedNew, ...[...kids.values()].filter(eligiblePark)]);
   // A job with a finished follow-up: the job in short (its summary line and the follow-up's id), the follow-up in full.
   const withKid = (v) => (kids.has(v.id) && kids.get(v.id).state !== 'unknown' ? [describe(v, { detail, withReport: false }), describe(kids.get(v.id), { detail, withReport: ended(kids.get(v.id)) || newPark(kids.get(v.id)) })].join('\n\n') : describe(v, { detail }));
   const blocks = [
     ...done.map(withKid),
     ...parkedNew.map(withKid),
-    ...open.map((v) => describe(v, { detail })),
+    ...open.map((v) => describe(v, { detail, parkedEvent: false, withReport: false })),
     ...unknown.map((v) => `## Job ${v.id} · UNKNOWN: no such job (finished jobs are kept for 7 days).`),
   ];
   const na = needsActionLine([...done, ...parkedNew, ...open, ...kids.values()]);

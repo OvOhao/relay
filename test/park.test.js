@@ -76,7 +76,8 @@ test('park line: clamped to 5..1440 minutes, malformed lines are recognised, oth
   assert.match(park.wakePrompt(3), /^Scheduled check \(wake 3 of the job\)/);
   const { buildPrompt } = require(`${SRC}/core/workers`);
   assert.match(buildPrompt({ task: 't' }), /RELAY_PARK: <minutes> \| <what to check on wake>/);
-  assert.match(buildPrompt({ task: 't', resumed: true }), /RELAY_PARK/);
+  assert.doesNotMatch(buildPrompt({ task: 't', resumed: true }), /RELAY_PARK|fenced block tagged relay-summary/);
+  assert.match(buildPrompt({ task: 't' }), /CLAUDE.md is already in your context/);
 });
 
 test('park → account released → wake → park again → wake → finish, all in one session', async () => {
@@ -85,7 +86,7 @@ test('park → account released → wake → park again → wake → finish, all
   const memory = require(`${SRC}/core/memory`);
   const id = jobId((await toolCall('relay_start', { task: 'launch the experiment', cwd: s.project, thread: 'exp', title: 'Run exp' })).text);
 
-  const first = await toolCall('relay_wait', { detail: 'full', job_ids: [id], timeout_sec: WAIT_SEC });
+  const first = await toolCall('relay_wait', { detail: 'full', job_ids: [id], timeout_sec: WAIT_SEC, include_parked: 'first' });
   assert.match(first.text, new RegExp(`Job ${id} · PARKED`), first.text);
   assert.match(first.text, /1 parked/);
   assert.match(first.text, /Parked until .*scheduled checks so far: 0 of at most 48\. On wake it checks: check whether out\.txt says done/);

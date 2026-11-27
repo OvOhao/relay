@@ -258,10 +258,8 @@ function buildPrompt({ task, context, ledger, resumed, scopes = null, isolated =
       ...rules.map((r) => `\n${r}`),
       context ? `\nExtra background:\n${context}` : '',
       isolated ? `\n${ISOLATED_NOTE}` : ledger ? `\nWhile you were away, other workers did this in the same project:\n${ledger}` : '',
+      watchProject ? 'Use watch: project for monitored runs.' : '',
       '\nFinish with a short report: what you did, files changed, how you verified, open issues.',
-      `\n${project.SUMMARY_INSTRUCTIONS}`,
-      `\n${park.INSTRUCTIONS}`,
-      watchProject ? park.PROJECT_WATCH : '',
     ].filter((x) => x !== '').join('\n');
   }
   return [
@@ -281,7 +279,7 @@ function buildPrompt({ task, context, ledger, resumed, scopes = null, isolated =
     task,
     '',
     '## Background from the dispatcher',
-    context || '(none given: read the project files and CLAUDE.md to orient yourself)',
+    context || 'CLAUDE.md is already in your context; read only the files the task names.',
     '',
     ...(isolated ? ['## Independence', ISOLATED_NOTE] : ['## Project ledger: what earlier workers already did here (oldest first)', ledger || '(nothing yet)']),
     '',
@@ -842,13 +840,13 @@ async function runWorker({
     const now = store.loadSettings();
     const allowedTools = store.cleanAllowedTools(now.allowedTools).rules;
     const deniedTools = store.cleanAllowedTools(now.deniedTools).rules;
-    // Hidden paths as absolute paths (globs expanded to files) for the backend's sandbox: Codex's read-deny profile, and
+    // Hidden paths as absolute paths (a matching folder covers its tree) for the backend's sandbox: Codex's read-deny profile, and
     // for Claude the bash sandbox's filesystem.denyRead. Read deny rules alone do not stop shell commands: a live probe
     // (Claude Code 2.1.32x, auto mode) showed `grep -r TOKEN .` printing hidden files while Read was refused.
-    let hiddenAbs = hide.flatMap((h) => (project.hasGlob(h) ? project.expandPattern(cwd, h, { limit: 2000 }) : [path.join(cwd, h)]));
+    let hiddenAbs = hide.flatMap((h) => project.hiddenPaths(cwd, h));
     // isolated_hide_paths outside cwd: denied the same way, relative to the project root
     for (const h of isoHide.outside) {
-      hiddenAbs.push(...(project.hasGlob(h) ? project.expandPattern(config.root, h, { limit: 2000 }) : [path.join(config.root, h)]));
+      hiddenAbs.push(...project.hiddenPaths(config.root, h));
       if (!codex) deniedTools.push(...project.pathRules('Read', config.root, h));
     }
     if (!codex) {

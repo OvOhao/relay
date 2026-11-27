@@ -16,7 +16,7 @@ const ON = ['always', 'success'];
 const KEYS = ['task', 'agent', 'thread', 'effort', 'model', 'title', 'priority', 'account', 'read_only', 'scope', 'write_paths', 'context', 'on'];
 const clip = (s, n) => (String(s).length > n ? `${String(s).slice(0, n - 1)}…` : String(s));
 const REPORT_MAX = 12000;
-const INPUT_MAX = 40000;
+const INPUT_MAX = 20000;
 
 // { then } (cleaned) or { error }.
 function cleanThen(raw) {
@@ -66,8 +66,10 @@ function shouldRun(then, out) {
 function headTail(text, max) {
   const t = String(text || '');
   if (t.length <= max) return t;
-  const tail = Math.floor(max / 4);
-  return `${t.slice(0, max - tail)}\n\n[… ${t.length - max} characters left out: the full report is in the job record …]\n\n${t.slice(-tail)}`;
+  const marker = '\n\n[… omitted; full report in the job record …]\n\n';
+  const budget = Math.max(0, max - marker.length);
+  const tail = Math.floor(budget / 4);
+  return t.slice(0, budget - tail) + marker + (tail ? t.slice(-tail) : '');
 }
 const fence = (s) => { const t = String(s || '').replace(/\s+$/, ''); return t ? ['```', t.replace(/```/g, "'''"), '```'] : []; };
 
@@ -120,7 +122,11 @@ function buildInput({ id = '', title = '', provider = '', account = '', out = {}
     if (rec.checksNote) L.push(rec.checksNote);
   }
   if (rec.tokens) L.push('', `Tokens it used (as its provider reported): ${require('./tokens').fmt(rec.tokens)}.`);
-  return headTail(L.join('\n'), INPUT_MAX);
+  const text = L.join('\n');
+  if (text.length <= INPUT_MAX) return text;
+  const failures = cmds.filter((c) => c.exitCode != null && c.exitCode !== 0);
+  const required = [...L.slice(0, 4), ...failures.map((c) => `- ${clip(c.command, 300)} → exit ${c.exitCode}`)].join('\n');
+  return required + '\n' + headTail(L.slice(4).join('\n'), INPUT_MAX - required.length - 1);
 }
 
 module.exports = { cleanThen, checkThen, childRequest, shouldRun, buildInput, KEYS, ON };

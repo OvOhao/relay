@@ -115,11 +115,23 @@ function recentProjects(limit = 15) {
 }
 const stamp = (ms) => new Date(ms).toISOString().slice(0, 16).replace('T', ' ');
 
+// Older orphan notes only saved command text. Recognize the known launchd daemons
+// in those notes by their system executable path, retaining other processes in mixed notes.
+function ledgerNote(entry) {
+  if (entry.kind !== 'note' || !entry.flags?.includes('LOCAL_ORPHANS')) return entry;
+  const prefix = 'LOCAL_ORPHANS: still running after the job ended: ';
+  if (!entry.summary?.startsWith(prefix)) return entry;
+  const processes = entry.summary.slice(prefix.length).replace(/\.$/, '').split(/ \| (?=pid \d+ )/);
+  const kept = processes.filter((p) => !/^pid \d+ \/(?:System|usr\/libexec)\/(?:[^|]*\/)?(?:mdworker_shared|contactsd|powerexperienced)(?:\s|$)/.test(p));
+  return kept.length ? { ...entry, summary: prefix + kept.join(' | ') + '.' } : null;
+}
+
 // Markdown the next worker (or the dispatcher after its context was compacted) can read.
 // `sinceMs` + `excludeThread` give a resumed worker only what the OTHER threads did meanwhile.
-function ledgerText(cwd, { sinceMs = 0, excludeThread = '', maxChars = 6000 } = {}) {
+function ledgerText(cwd, { sinceMs = 0, excludeThread = '', maxChars = 3000 } = {}) {
   const blocks = readLedger(cwd)
     .filter((e) => e.at > sinceMs && (!excludeThread || e.thread !== excludeThread))
+    .map(ledgerNote).filter(Boolean)
     .map((e) => (e.kind === 'ack' ? [
       `### ${stamp(e.at)} · flags resolved by the leader (relay_ack) · ${e.account || '?'}`,
       `Task: ${e.title}`,
@@ -135,10 +147,13 @@ function ledgerText(cwd, { sinceMs = 0, excludeThread = '', maxChars = 6000 } = 
       e.outputFile ? `Report file: ${e.outputFile}` : '',
       e.files && e.files.length ? `Files touched: ${e.files.join(', ')}` : '',
       e.concurrentChanges ? `Concurrent changes by other jobs (not attributed to this one): ${e.concurrentChanges} file${e.concurrentChanges === 1 ? '' : 's'}` : '',
-      e.commands && e.commands.length ? `Commands run: ${e.commands.join(' | ')}` : '',
+      e.commands && e.commands.length ? `Commands run: ${e.commands.slice(-3).map((c) => String(c).slice(0, 72)).join(' | ')}` : '',
     ]).filter(Boolean).join('\n'));
   let text = blocks.join('\n\n');
-  if (text.length > maxChars) text = `…(older entries omitted)\n${text.slice(-maxChars)}`;
+  if (text.length > maxChars) {
+    const prefix = '…(older entries omitted)\n'.slice(0, maxChars);
+    text = prefix + text.slice(text.length - maxChars + prefix.length);
+  }
   return text;
 }
 

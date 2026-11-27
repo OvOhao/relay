@@ -105,7 +105,7 @@ test('codex events become transcript items; results, limits and auth failures ar
   assert.equal(p({ type: 'item.completed', item: { id: 'i4', type: 'error', message: 'Model metadata not found' } })[0].kind, 'notice');
   assert.deepEqual(p({ type: 'turn.completed', usage: {} }), [{ kind: 'result', account: 'cx', ok: true }]);
   assert.deepEqual(p({ type: 'turn.completed', usage: { input_tokens: 1200, cached_input_tokens: 1000, output_tokens: 80, reasoning_output_tokens: 30 } })[0],
-    { kind: 'usage', account: 'cx', tokens: { input: 1200, cached: 1000, output: 80, reasoning: 30, costUsd: 0, calls: 1 } }, 'the turn\'s token usage');
+    { kind: 'usage', account: 'cx', tokens: { input: 1200, cacheWrite: 0, cached: 1000, output: 80, reasoning: 30, costUsd: 0, calls: 1 } }, 'the turn\'s token usage');
   assert.deepEqual(p({ type: 'unknown.future' }), []);
 
   // an `error` stands in for the result until the turn ends, and never replaces a finished turn
