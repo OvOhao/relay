@@ -78,6 +78,7 @@ test('park line: clamped to 5..1440 minutes, malformed lines are recognised, oth
   assert.match(buildPrompt({ task: 't' }), /RELAY_PARK: <minutes> \| <what to check on wake>/);
   assert.doesNotMatch(buildPrompt({ task: 't', resumed: true }), /RELAY_PARK|fenced block tagged relay-summary/);
   assert.match(buildPrompt({ task: 't' }), /CLAUDE.md is already in your context/);
+  assert.match(buildPrompt({ task: 't', codexInfo: { write: [] } }), /AGENTS\.md or CLAUDE\.md/);
 });
 
 test('park → account released → wake → park again → wake → finish, all in one session', async () => {

@@ -223,6 +223,9 @@ test('follow-up input: compact and structured, on success and on failure; then i
   assert.ok(crowded.length <= 20000);
   for (const c of failures) assert.ok(crowded.includes(c.command));
   assert.ok(crowded.includes('CHECKS_FAILED'));
+  const checksCut = fu.buildInput({ out: { ok: true, report: 'r'.repeat(15000) }, rec: { flags: ['CHECKS_FAILED'], commandResults: failures, checks: [{ name: 'unit-tests', ok: false, code: 1, tail: 'z'.repeat(9000) }] } });
+  assert.ok(checksCut.length <= 20000);
+  assert.match(checksCut, /post check unit-tests: FAILED \(exit 1\)/);
   const bad = fu.buildInput({ id: 'j2', provider: 'codex', out: { ok: false, code: 'failed', text: 'Worker failed: the tests failed' }, rec: {} });
   assert.match(bad, /FAILED \(failed\)/);
   assert.match(bad, /How it ended[\s\S]*Worker failed: the tests failed/);

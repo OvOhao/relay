@@ -279,7 +279,7 @@ function buildPrompt({ task, context, ledger, resumed, scopes = null, isolated =
     task,
     '',
     '## Background from the dispatcher',
-    context || 'CLAUDE.md is already in your context; read only the files the task names.',
+    context || (codexInfo ? '(none given: read the project\'s AGENTS.md or CLAUDE.md and the files the task names)' : 'CLAUDE.md is already in your context; read only the files the task names.'),
     '',
     ...(isolated ? ['## Independence', ISOLATED_NOTE] : ['## Project ledger: what earlier workers already did here (oldest first)', ledger || '(nothing yet)']),
     '',
@@ -844,6 +844,7 @@ async function runWorker({
     // for Claude the bash sandbox's filesystem.denyRead. Read deny rules alone do not stop shell commands: a live probe
     // (Claude Code 2.1.32x, auto mode) showed `grep -r TOKEN .` printing hidden files while Read was refused.
     let hiddenAbs = hide.flatMap((h) => project.hiddenPaths(cwd, h));
+    const denyKeep = [cwd];
     // isolated_hide_paths outside cwd: denied the same way, relative to the project root
     for (const h of isoHide.outside) {
       hiddenAbs.push(...project.hiddenPaths(config.root, h));
@@ -863,6 +864,7 @@ async function runWorker({
         const iso = project.isolationDenies({ cwd, configDirs, ownSessions: [engine.sessionId].filter(Boolean) });
         deniedTools.push(...iso.rules);
         hiddenAbs.push(...iso.abs);
+        denyKeep.push(...iso.own);
       }
       // its own saved large tool outputs stay readable with the Read tool (outside cwd it would ask, and be refused)
       allowedTools.push(...project.ownToolResultsRules({ cwd, configDirs: [...store.load().filter((a) => providerOf(a) !== 'codex').map((a) => a.configDir), path.join(os.homedir(), '.claude')] }));
@@ -876,6 +878,9 @@ async function runWorker({
       if (readOnly) for (const c of wakeCmds) allowedTools.push(`Bash(${c.trim()})`);
       if (!readOnly) for (const p of config.protected) if (!p.appendOnly) deniedTools.push(...project.pathRules('Edit', config.root, p.pattern), ...project.pathRules('Write', config.root, p.pattern));
     }
+    // One sandbox entry per denied folder, at most ~200 (crowded folders denied whole, never the job's folder or its own
+    // Claude project folder).
+    hiddenAbs = project.compactDenies(hiddenAbs, { keep: denyKeep });
     // read-only: Codex needs 'plan' (its read-only profile); Claude runs in 'default' with every edit tool denied.
     // (A write-capable Codex job: any mode but 'plan'; its sandbox, not the mode, says what it may write.)
     const permissionMode = readOnly ? (codex ? 'plan' : 'default') : writeOnly.length || codex ? 'default' : now.permissionMode;

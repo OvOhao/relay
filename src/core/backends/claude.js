@@ -25,7 +25,7 @@ function sandboxSettings(hidePaths, { isolated = false } = {}) {
     ...(isolated ? ISOLATED_SETTINGS : {}),
     sandbox: {
       enabled: true, failIfUnavailable: true, allowUnsandboxedCommands: false,
-      filesystem: { denyRead: require('../project').compactDenies(hidePaths) },
+      filesystem: { denyRead: require('../project').compactDenies(hidePaths, { max: Infinity }) }, // compacted with keep paths by the caller
       network: { allowedDomains: ['*'] },
     },
   };

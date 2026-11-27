@@ -562,6 +562,15 @@ test('sandbox covers 3000 hidden files with one directory and bounds fragmented 
   assert.deepEqual(p.hiddenPaths(s.project, 'codex/*'), [path.join(s.project, 'codex')]);
   const files = Array.from({ length: 300 }, (_, i) => path.join(s.project, 'codex', String(i)));
   assert.deepEqual(p.compactDenies(files), [path.join(s.project, 'codex')]);
+  // widening never reaches a kept folder (the job's own Claude project folder) or the filesystem root
+  const own = path.join(s.root, 'cc', 'projects', 'own');
+  const sessions = Array.from({ length: 1500 }, (_, i) => path.join(own, `session-${i}`));
+  const kept = p.compactDenies(sessions, { keep: [own] });
+  assert.equal(kept.length, 1500, 'over budget rather than denying the own project folder');
+  assert.ok(!kept.includes(own) && !kept.some((d) => own.startsWith(`${d}${path.sep}`)));
+  const top = Array.from({ length: 300 }, (_, i) => `/relay-test-${i}`);
+  assert.equal(p.compactDenies(top).length, 300, 'never widened to /');
+  assert.equal(p.compactDenies(top, { max: Infinity }).length, 300);
   const memory = require(`${SRC}/core/memory`);
   for (let i = 0; i < 8; i++) memory.appendLedger(s.project, { title: 'entry', summary: 'x'.repeat(800), commands: Array(8).fill('command'.repeat(40)) });
   memory.appendLedger(s.project, { kind: 'note', title: 'orphans', flags: ['LOCAL_ORPHANS'], summary: 'LOCAL_ORPHANS: still running after the job ended: pid 1 /usr/libexec/contactsd | pid 2 python experiment.py.' });

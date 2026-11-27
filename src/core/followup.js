@@ -125,7 +125,9 @@ function buildInput({ id = '', title = '', provider = '', account = '', out = {}
   const text = L.join('\n');
   if (text.length <= INPUT_MAX) return text;
   const failures = cmds.filter((c) => c.exitCode != null && c.exitCode !== 0);
-  const required = [...L.slice(0, 4), ...failures.map((c) => `- ${clip(c.command, 300)} → exit ${c.exitCode}`)].join('\n');
+  const failedChecks = (Array.isArray(rec.checks) ? rec.checks : []).filter((c) => !c.ok && !c.skipped);
+  const required = [...L.slice(0, 4), ...failures.map((c) => `- ${clip(c.command, 300)} → exit ${c.exitCode}`),
+    ...failedChecks.slice(0, 20).map((c) => `- post check ${c.name}: FAILED${c.code != null ? ` (exit ${c.code})` : c.timedOut ? ' (timed out)' : ''}`)].join('\n');
   return required + '\n' + headTail(L.slice(4).join('\n'), INPUT_MAX - required.length - 1);
 }
 

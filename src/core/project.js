@@ -124,6 +124,8 @@ function expandPattern(base, pattern, { limit = EXPAND_MAX, folders = false } = 
   return [...out];
 }
 
+const DENY_MAX = 200; // sandbox deny entries a job gets before crowded folders are denied whole (compactDenies)
+
 // A whole matching directory needs one sandbox rule, including files created during the job.
 function hiddenPaths(base, pattern) {
   const root = pattern.replace(/(?:^|\/)\*\*(?:\/\*\*)*$/, '');
@@ -131,27 +133,34 @@ function hiddenPaths(base, pattern) {
   return compactDenies(expandPattern(base, root, { limit: Infinity, folders: true }));
 }
 
-// Remove covered descendants, then widen the most crowded parent until within budget.
-function compactDenies(paths) {
+// Remove covered descendants (lossless), then, above `max` entries, widen the most crowded parent until within budget.
+// Widening only ever denies more, and never to the filesystem root, a glob, or a folder that is or contains a `keep`
+// path (the job's folder, its own Claude project folder whose new session folder must stay readable): when nothing
+// can be widened any more the list stays over budget.
+function compactDenies(paths, { max = DENY_MAX, keep = [] } = {}) {
   const entries = new Set(paths);
+  const kept = keep.filter(Boolean).map((k) => path.resolve(k));
+  const widenable = (d) => path.dirname(d) !== d && !hasGlob(d) && !kept.some((k) => k === d || k.startsWith(d + path.sep));
   function covered(p) {
     for (let d = path.dirname(p); d !== p; p = d, d = path.dirname(d)) if (entries.has(d)) return true;
     return false;
   }
   for (const p of entries) if (covered(p)) entries.delete(p);
-  while (entries.size > 200) {
+  while (entries.size > max) {
     const groups = new Map();
     for (const p of entries) {
       const d = path.dirname(p);
+      if (!widenable(d)) continue;
       if (!groups.has(d)) groups.set(d, []);
       groups.get(d).push(p);
     }
     // Prefer the largest sibling groups. When all paths are singletons,
     // moving them up one level exposes their nearest common ancestors.
+    if (!groups.size) break;
     for (const [parent, children] of [...groups].sort((a, b) => b[1].length - a[1].length || b[0].length - a[0].length)) {
       for (const p of children) entries.delete(p);
       entries.add(parent);
-      if (entries.size <= 200) break;
+      if (entries.size <= max) break;
     }
     for (const p of entries) if (covered(p)) entries.delete(p);
   }
@@ -398,6 +407,7 @@ function isolationDenies({ cwd, configDirs = [], ownSessions = [] }) {
   const rules = [];
   const abs = [];
   const sessionDeny = { whole: new Set(), sessions: new Map() };
+  const ownFolders = new Set(); // the job's own Claude project folders: never denied whole (compactDenies keep)
   for (const d of gitDataDirs(cwd)) { rules.push(absRule('Read', d), absRule('Read', `${d}/**`)); abs.push(d); }
   for (const c of [...new Set(configDirs.filter(Boolean).map((d) => path.resolve(d)))]) {
     rules.push(absRule('Read', path.join(c, 'projects', '*', 'memory', '**')));
@@ -419,6 +429,7 @@ function isolationDenies({ cwd, configDirs = [], ownSessions = [] }) {
       let real;
       try { real = fs.realpathSync(path.join(projects, n)); if (!fs.statSync(real).isDirectory()) continue; } catch { continue; }
       if (!isOwnProjectFolder(n, cwd)) { sessionDeny.whole.add(real); continue; }
+      ownFolders.add(real); ownFolders.add(path.join(projects, n));
       let sess = [];
       try { sess = fs.readdirSync(real, { withFileTypes: true }).filter((d) => d.isDirectory() && d.name !== 'memory' && !ownSessions.includes(d.name)); } catch { /* none */ }
       for (const d of sess) { const p = path.join(real, d.name); let t = 0; try { t = fs.statSync(p).mtimeMs; } catch { /* 0 */ } sessionDeny.sessions.set(p, t); }
@@ -428,7 +439,7 @@ function isolationDenies({ cwd, configDirs = [], ownSessions = [] }) {
   for (const d of sessionDeny.whole) { rules.push(absRule('Read', `${d}/**`)); abs.push(d); }
   const sessions = [...sessionDeny.sessions.entries()].sort((a, b) => b[1] - a[1]);
   for (const [d] of sessions.slice(0, OWN_SESSIONS_MAX)) { rules.push(absRule('Read', `${d}/**`)); abs.push(d); }
-  return { rules: [...new Set(rules)], abs: [...new Set(abs)], sessionsNotListed: Math.max(0, sessions.length - OWN_SESSIONS_MAX) };
+  return { rules: [...new Set(rules)], abs: [...new Set(abs)], own: [...ownFolders], sessionsNotListed: Math.max(0, sessions.length - OWN_SESSIONS_MAX) };
 }
 
 // Root-relative (config patterns) and cwd-relative paths of one absolute path.
