@@ -78,7 +78,7 @@ test('relay_ack: acked flags leave Needs action but stay visible, marked resolve
   assert.deepEqual(job.flags, ['CHECKS_FAILED', 'PROTECTED PATH CHANGED'], 'the flags themselves stay');
 
   // relay_poll: the other job still needs action; the acked one is shown, marked resolved
-  const poll = jobs.poll({ job_ids: ['ack1-1', 'ack1-2'] });
+  const poll = jobs.poll({ detail: 'full', job_ids: ['ack1-1', 'ack1-2'] });
   assert.match(poll.text.split('\n')[0], /^Needs action: ack1-2 "job ack1-2": guard_violation\./);
   assert.ok(!poll.text.split('\n')[0].includes('ack1-1'));
   assert.match(poll.text, /## Job ack1-1 · DONE · CHECKS_FAILED \(resolved\) · PROTECTED PATH CHANGED \(resolved\)/);
@@ -166,7 +166,7 @@ test('relay_ack: the same flag raised again by a later segment or wake needs act
   assert.ok(jobs.ackOf(cur, 'OUTPUT_NOT_SAVED'), 'not raised again: still resolved');
   fs.writeFileSync(jobs.jobFile('ack4-1'), JSON.stringify({ ...cur, state: 'done' }));
   assert.match(jobs.poll({ job_ids: ['ack4-1'] }).text, /^Needs action: ack4-1 "job ack4-1": CHECKS_FAILED, 1 in protected paths\./);
-  assert.match(jobs.poll({ job_ids: ['ack4-1'] }).text, /## Job ack4-1 · DONE · CHECKS_FAILED · OUTPUT_NOT_SAVED \(resolved\)/);
+  assert.match(jobs.poll({ detail: 'full', job_ids: ['ack4-1'] }).text, /## Job ack4-1 · DONE · CHECKS_FAILED · OUTPUT_NOT_SAVED \(resolved\)/);
   // a code-only item (guard_violation) raised by a segment is stamped too
   const g = jobs.withMeta({ id: 'x', flags: [] }, { code: 'guard_violation' }, 123);
   assert.deepEqual(g.flagAt, { guard_violation: 123 });

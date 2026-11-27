@@ -94,7 +94,7 @@ test('start returns at once and the job outlives the process that started it; po
   // while it runs, the panel's run file is there (the Overview tab shows it like a relay_run job)
   await until(() => memory.listRuns().find((r) => r.pid === rec.pid && r.title === 'Background one'));
 
-  const waited = await toolCall('relay_wait', { job_ids: [id], timeout_sec: WAIT_SEC });
+  const waited = await toolCall('relay_wait', { detail: 'full', job_ids: [id], timeout_sec: WAIT_SEC });
   assert.equal(waited.isError, false);
   assert.match(waited.text, /All 1 job finished/);
   assert.match(waited.text, new RegExp(`Job ${id} · DONE · "Background one"`));
@@ -109,7 +109,7 @@ test('start returns at once and the job outlives the process that started it; po
   assert.ok(done.finishedAt >= done.createdAt);
   assert.equal(memory.getThread(s.project, 'bg-one').stopped, false, 'the thread record is updated as relay_run does');
   assert.match(memory.ledgerText(s.project), /thread "bg-one"/);
-  const polled = await toolCall('relay_poll', { cwd: s.project });
+  const polled = await toolCall('relay_poll', { detail: 'full', cwd: s.project });
   assert.ok(polled.text.includes('END-OF-REPORT'), 'poll by project lists it with its full report');
   await until(() => !alive(rec.pid));
 });
@@ -174,7 +174,7 @@ test('relay_start refuses exactly what relay_run refuses, with the same text; a 
   const ok = await toolCall('relay_start', { task: 'review a.txt', cwd: s.project, agent: 'codex', read_only: true, thread: 'audit' });
   assert.equal(ok.isError, false, ok.text);
   assert.match(ok.text, /agent codex/);
-  const w = await toolCall('relay_wait', { job_ids: [jobId(ok.text)], timeout_sec: WAIT_SEC });
+  const w = await toolCall('relay_wait', { detail: 'full', job_ids: [jobId(ok.text)], timeout_sec: WAIT_SEC });
   assert.match(w.text, /DONE/);
   assert.match(w.text, /Codex worker cx1 · model gpt-test/);
   assert.match(w.text, /job folder unchanged/);
@@ -259,7 +259,7 @@ test('a 700 KB job record: relay_poll and relay_wait return; the worker report i
   fslock.writeJson(jobs.jobFile('big-1'), { id: 'big-1', state: 'done', title: 'big', request: { task: 't', thread: '' }, cwd: s.project, createdAt: Date.now() - 60000, finishedAt: Date.now(), report, checks });
   assert.ok(fs.statSync(jobs.jobFile('big-1')).size > 700e3, `record is ${fs.statSync(jobs.jobFile('big-1')).size} bytes`);
 
-  for (const call of [() => toolCall('relay_poll', { job_ids: ['big-1'] }), () => toolCall('relay_wait', { job_ids: ['big-1'], timeout_sec: 5 })]) {
+  for (const call of [() => toolCall('relay_poll', { detail: 'full', job_ids: ['big-1'] }), () => toolCall('relay_wait', { detail: 'full', job_ids: ['big-1'], timeout_sec: 5 })]) {
     const r = await call();
     assert.ok(r && typeof r.text === 'string' && !/without an answer/.test(r.text), 'an answer came back');
     assert.ok(r.text.includes(worker), 'the worker report is there in full');
@@ -285,7 +285,7 @@ test('the tool-call process writes a result of several hundred KB in full before
   // No checks section: nothing is shortened, so the whole 400 KB report must come through the pipe.
   const report = Array.from({ length: 8000 }, (_, i) => `line ${i} ${'r'.repeat(40)}`).join('\n') + '\nTHE END';
   fslock.writeJson(jobs.jobFile('huge-1'), { id: 'huge-1', state: 'done', title: 'huge', request: { task: 't', thread: '' }, cwd: s.project, createdAt: Date.now() - 1000, finishedAt: Date.now(), report });
-  const r = await toolCall('relay_poll', { job_ids: ['huge-1'] });
+  const r = await toolCall('relay_poll', { detail: 'full', job_ids: ['huge-1'] });
   assert.ok(r.text.includes(report), `the whole report arrived (${r.text.length} chars)`);
 });
 
@@ -319,4 +319,54 @@ test('a finished job tells the Relay app, which shows a notification; no app run
     srv.close?.();
     srv.server?.close?.();
   }
+});
+
+test('poll and wait default to brief, preserve action flags, and expand individual results', async () => {
+  const s = sandbox({});
+  const jobs = require(`${SRC}/core/jobs`);
+  fs.mkdirSync(jobs.dir(), { recursive: true });
+  const record = (id, fields) => fs.writeFileSync(jobs.jobFile(id), JSON.stringify({
+    id, cwd: s.project, createdAt: Date.now(), state: 'done', report: 'Verbose worker report', ...fields,
+  }));
+  record('done-fixture', {
+    relaySummary: { status: 'done', run_ids: ['sample'], key_files: ['result'], checks: ['verified'], decisions_needed: ['review'], next_step: 'publish' },
+    flags: ['CHECKS_FAILED', 'CHECKS_INCOMPLETE'],
+    checks: [{ name: 'clean', ok: true }, { name: 'unused', ok: true, skipped: 'no match' },
+      { name: 'lint', file: 'sample.js', ok: false, code: 2 }, { name: 'audit', capped: true, ok: true }],
+  });
+  record('failed-fixture', { state: 'failed', report: 'x'.repeat(1500) + 'end-marker' });
+  const ids = { job_ids: ['done-fixture', 'failed-fixture'] };
+  for (const collect of [jobs.poll, jobs.wait]) {
+    const brief = (await collect(ids)).text;
+    const full = (await collect({ ...ids, detail: JSON.stringify('full') })).text;
+    assert.equal(brief.split('\n')[0], full.split('\n')[0]);
+    assert.match(brief, /^Needs action: .*CHECKS_FAILED, CHECKS_INCOMPLETE/);
+    assert.match(brief, /Summary: DONE · runs: sample · key files: result · checks: verified · decisions needed: review · next: publish/);
+    assert.match(brief, /1 passed, 1 skipped/);
+    assert.match(brief, /FAILED: lint \(sample.js\): exit 2/);
+    assert.match(brief, /INCOMPLETE: audit: time cap/);
+    assert.ok(brief.includes('x'.repeat(1500)));
+    assert.doesNotMatch(brief, /Verbose worker report|end-marker|unused/);
+    assert.match(full, /Verbose worker report/);
+    assert.match(full, /end-marker/);
+    assert.ok(brief.includes(jobs.jobFile('done-fixture')));
+  }
+
+  record('park-fixture', { state: 'parked', parkedAt: Date.now(), wakeAt: Date.now() + 60000,
+    parkCheck: 'inspect output', probe: { status: 'active', cmd: 'date', intervalMs: 60000 }, relaySummary: { status: 'partial' } });
+  const parkIds = { job_ids: ['park-fixture'] };
+  const brief = (await jobs.wait(parkIds)).text;
+  assert.match(brief, /Parked until .*\nPark plan: inspect output\nWatch probe .*date.*\nSummary: PARTIAL/);
+  assert.doesNotMatch(brief, /Verbose worker report|No worker is held/);
+  assert.match(jobs.poll({ ...parkIds, detail: 'full' }).text, /Latest report:\nVerbose worker report/);
+});
+
+test('relay_run brief result points to a retrievable full report', async () => {
+  const s = sandbox({ w1: ['ok'] });
+  process.env.FAKE_REPORT_CHARS = '5000';
+  const result = await toolCall('relay_run', { task: 'report', cwd: s.project });
+  assert.doesNotMatch(result.text, /END-OF-REPORT/);
+  const id = result.text.match(/relay_poll \{job_ids:\["([a-z0-9-]+)"\], detail:"full"\}/)[1];
+  const expanded = await toolCall('relay_poll', { job_ids: [id], detail: 'full' });
+  assert.match(expanded.text, /END-OF-REPORT/);
 });

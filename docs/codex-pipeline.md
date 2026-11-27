@@ -40,8 +40,8 @@ relay_start {
 ```
 
 `relay_start` returns the Codex job's id. `relay_wait` on that id returns when the follow-up has finished. It shows the
-Codex job in short (its summary line, its tokens and the follow-up's id) and the follow-up's full report. The Codex job's
-full report stays available through `relay_poll` on its id. You can also wait on both ids, and then each one counts by
+Codex job in short (its summary line, its tokens and the follow-up's id) and the follow-up result in the requested detail. The Codex job's
+full report stays available through `relay_poll` with `detail: "full"` on its id. You can also wait on both ids, and then each one counts by
 itself.
 
 `relay_run` with `then` returns the Codex job's result at once. It starts the follow-up as a background job and gives its
@@ -218,3 +218,13 @@ summed over a parked job's segments. `relay_poll` shows `Tokens (as <provider> r
 also appends one line to `~/.relay/tokens.jsonl`, `relay_run` included. `relay_status` sums that file into
 `Tokens, last 24 h by provider: claude ... · codex ...`. Relay never estimates: a run whose stream reports no usage
 adds nothing.
+
+## Result detail
+
+`relay_run`, `relay_wait` and `relay_poll` default to `detail: "brief"`. Finished results show the worker's
+structured summary, flags, failed or incomplete post-checks, counts of passed and skipped checks, token usage
+when available, and the job record path. If the worker omitted its summary, Relay shows the first 1,500 characters
+of the report. A park event shows the wake time, plan, probe and available summary.
+
+Use `detail: "full"` for the previous detailed output. To expand one result later, pass its job id and
+`detail: "full"` to `relay_poll`. The JSON job record retains the complete report, including large check logs.

@@ -86,9 +86,12 @@ function workerRequest(args = {}) {
 function withMeta(cur, out, now = Date.now()) {
   const m = (out && out.meta) || {};
   const raised = segmentItems(m, out && out.code);
-  if (!Object.keys(m).length && !raised.length) return cur;
+  if (!Object.keys(m).length && !raised.length && !out?.text) return cur;
   return {
     ...cur, ...m,
+    // A wake that failed before the worker wrote anything must show this failure, not its last park summary.
+    ...(out?.text ? { relaySummary: m.relaySummary, summaryNote: m.summaryNote,
+      reportPreview: !m.relaySummary && out.report ? out.report.slice(0, 1500) : undefined } : {}),
     // token usage adds up over a parked job's segments (core/tokens.js)
     ...(cur.tokens || m.tokens ? { tokens: require('./tokens').add(cur.tokens || null, m.tokens || null) } : {}),
     flags: [...new Set([...(cur.flags || []), ...(m.flags || [])])],
@@ -393,10 +396,78 @@ function followUpLines(v) {
   return [];
 }
 
-// One job as text for the leader: a header line, details, and for a finished job its full report (never cut).
-function describe(v, { withReport = true } = {}) {
+// Older callers can pass a JSON-encoded string as the argument value.
+const fullDetail = (detail) => typeof detail === 'string' && /^\s*(?:full|"full")\s*$/i.test(detail);
+
+function briefChecks(checks) {
+  if (!checks?.length) return [];
+  const lines = [];
+  let passed = 0;
+  let skipped = 0;
+  for (const c of checks) {
+    const incomplete = c.incomplete || c.capped || c.notRun;
+    if (incomplete || (!c.ok && !c.skipped)) {
+      const reason = incomplete ? c.skipped || 'time cap' : c.timedOut ? 'timed out' : `exit ${c.code ?? '?'}`;
+      lines.push(`${incomplete ? 'INCOMPLETE' : 'FAILED'}: ${clipText(c.name, 150)}${c.file ? ` (${clipText(c.file, 200)})` : ''}: ${clipText(reason, 200)}`);
+    } else if (c.skipped) skipped++;
+    else passed++;
+  }
+  return [`Post-checks: ${passed} passed, ${skipped} skipped.`, ...lines];
+}
+
+const flagReasons = {
+  CHECKS_FAILED: 'A project post-check failed.',
+  CHECKS_INCOMPLETE: 'Some project post-checks could not finish.',
+  'PROTECTED PATH CHANGED': 'A protected path changed.',
+  WRITE_PATHS_VIOLATED: 'Files changed outside the allowed paths.',
+  READ_ONLY_VIOLATED: 'The read-only job changed files.',
+  DENIED_COMMAND: 'The worker attempted a denied command.',
+  'ISOLATION BREACH': 'The worker accessed a hidden path.',
+  too_many_wakes: 'The job reached its scheduled wake limit.',
+  guard_violation: 'The worker failed its sandbox guard.',
+  LOCAL_HEAVY_COMPUTE: 'Local processes exceeded the compute limit.',
+  LOCAL_ORPHANS: 'Worker processes remained after the job ended.',
+};
+
+function briefResult(v, elapsed, parkedEvent) {
+  const project = require('./project');
+  const summary = v.relaySummary || (!v.summaryNote && project.parseSummary(v.report).summary);
+  const header = [`## Job ${v.id}`, `${v.state.toUpperCase()}${v.state !== 'done' && v.code && v.code !== v.state && v.code !== 'parked' ? ` (${v.code})` : ''}`, flagsLabel(v), v.title && `"${v.title}"`,
+    v.account && `account ${accountLabel(v.account)}`, (v.model || v.request?.model) && `model ${v.model || v.request.model}`,
+    `${parkedEvent ? 'elapsed' : 'took'} ${elapsed}`].filter(Boolean).join(' · ');
+  const lines = [header];
+  if (parkedEvent) {
+    lines.push(`Parked until ${park.localTime(v.wakeAt)}`, `Park plan: ${clipText([v.parkCheck, v.parkNote].filter(Boolean).join(' · '), 400)}`,
+      v.probe ? clipText(probeLine(v.probe), 480) : 'Watch probe: none.');
+  }
+  if (summary) lines.push(project.summaryLine(summary).replace(/\s+/g, ' '));
+  else if (!parkedEvent) lines.push((v.reportPreview || v.report || '(no report)').slice(0, 1500));
+  if (parkedEvent) return lines.join('\n');
+  const localReasons = require('./localcompute').describeLines(v);
+  for (const item of needsAction(v)) {
+    const local = localReasons.find((line) => line.startsWith(item + ':'));
+    let reason = flagReasons[item] || 'See the job record.';
+    if (local) reason = local.slice(item.length + 1);
+    else if (item === 'OUTPUT_NOT_SAVED') reason = v.outputError || 'Relay could not save the requested report.';
+    else if (item.endsWith('in protected paths')) reason = 'Concurrent changes touched protected paths.';
+    else if (item === 'CHECKS_INCOMPLETE' && v.checksNote) reason = v.checksNote;
+    else if (item === 'PROTECTED PATH CHANGED' || item === 'WRITE_PATHS_VIOLATED') {
+      const paths = (v.violations || []).filter((x) => Boolean(x.protected) === (item === 'PROTECTED PATH CHANGED'));
+      if (paths.length) reason += ' ' + paths.slice(0, 3).map((x) => x.path).join(', ');
+    }
+    lines.push(`${item}: ${clipText(reason, 240)}`);
+  }
+  lines.push(...briefChecks(v.checks));
+  if (v.tokens) lines.push(`Tokens (as ${v.provider || v.request?.agent || 'claude'} reported them): ${require('./tokens').fmt(v.tokens)}.`);
+  lines.push(...followUpLines(v), `Full report: ${jobFile(v.id)}`, `relay_poll {job_ids:["${v.id}"], detail:"full"} for the full report`);
+  return lines.join('\n');
+}
+
+// The tools select brief by default. Internal callers keep their existing detailed view.
+function describe(v, { withReport = true, detail = 'full', parkedEvent = newPark(v) } = {}) {
   const r = v.request || {};
   const elapsed = dur((v.finishedAt || Date.now()) - (v.createdAt || Date.now()));
+  if (!fullDetail(detail) && (FINISHED.has(v.state) || parkedEvent)) return briefResult(v, elapsed, parkedEvent);
   const bits = [
     v.account ? `account ${accountLabel(v.account)}` : v.lastAccount ? `no worker yet (last ran on ${accountLabel(v.lastAccount)})` : '',
     r.isolated ? 'isolated' : '',
@@ -434,9 +505,9 @@ function describe(v, { withReport = true } = {}) {
   if (v.keepAwake && v.keepAwake.pid) lines.push(`Keeping the Mac awake for this job's wake (caffeinate pid ${v.keepAwake.pid}, ${v.keepAwake.phase || ''}; Settings › preventSleepForWakes).`);
   if (v.state === 'parked') {
     lines.push(`${v.wakeAt < Date.now() ? 'Parked, wake was due' : 'Parked until'} ${park.localTime(v.wakeAt)} (${v.wakeAt < Date.now() ? `${dur(Date.now() - v.wakeAt)} ago` : `in ${dur(v.wakeAt - Date.now())}`}); scheduled checks so far: ${v.wakes || 0} of at most ${park.maxWakes()}. On wake it checks: ${v.parkCheck || '?'}`);
-    lines.push(...watchLines(v));
-    lines.push('No worker is held while it is parked. relay_wait returns again when it finishes or parks again; relay_cancel stops it.');
-    if (withReport) lines.push('', 'Latest report:', reportView(v));
+    lines.push(...watchLines(v, fullDetail(detail)));
+    if (fullDetail(detail)) lines.push('No worker is held while it is parked. relay_wait returns again when it finishes or parks again; relay_cancel stops it.');
+    if (withReport && fullDetail(detail)) lines.push('', 'Latest report:', reportView(v));
     return lines.join('\n');
   }
   if (v.lastWake && v.lastWake.why) lines.push(`Last wake ${v.lastWake.wake}: ${v.lastWake.why}.`);
@@ -444,19 +515,24 @@ function describe(v, { withReport = true } = {}) {
   if (!FINISHED.has(v.state) && v.lastLine) lines.push(`Last progress: ${v.lastLine}`);
   if (FINISHED.has(v.state) && v.wakes) lines.push(`Finished after ${v.wakes} scheduled check${v.wakes > 1 ? 's' : ''}.`);
   if (FINISHED.has(v.state) && withReport) lines.push('', reportView(v));
-  if (FINISHED.has(v.state) && !withReport) lines.push(`Its full report: relay_poll (job_ids: ["${v.id}"]). The follow-up got a compact version of it.`);
+  if (FINISHED.has(v.state) && !withReport) lines.push(`Its full report: relay_poll (job_ids: ["${v.id}"], detail: "full"). The follow-up got a compact version of it.`);
   return lines.join('\n');
 }
 
+function probeLine(p) {
+  const last = p.last;
+  const state = p.status === 'active' ? 'watching' : `stopped (${p.stopWhy || p.status}); the timer wakes it`;
+  return `Watch probe (${state}): \`${String(p.cmd).slice(0, 200)}\`, every ${dur(p.intervalMs)}; ${p.count || 0} run${p.count === 1 ? '' : 's'} so far${last ? `, last ${park.localTime(last.at)}: exit ${last.exit}${last.counts ? `, ${['queued', 'running', 'ended'].filter((k) => last.counts[k]).map((k) => `${last.counts[k]} ${k}`).join(', ') || 'no run states read'}` : ''}${p.failures ? `, ${p.failures} failure${p.failures === 1 ? '' : 's'} in a row` : ''}` : ''}.`;
+}
+
 // A parked job's watch probe and park plan, for relay_poll (and the queue waits its project's probes saw).
-function watchLines(v) {
+function watchLines(v, showQueue = true) {
   const out = [];
   const p = v.probe;
   if (v.parkNote) out.push(`Park plan: ${v.parkNote}`);
   if (p) {
     const last = p.last;
-    const state = p.status === 'active' ? 'watching' : `stopped (${p.stopWhy || p.status}); the timer wakes it`;
-    out.push(`Watch probe (${state}): \`${String(p.cmd).slice(0, 200)}\`, every ${dur(p.intervalMs)}; ${p.count || 0} run${p.count === 1 ? '' : 's'} so far${last ? `, last ${park.localTime(last.at)}: exit ${last.exit}${last.counts ? `, ${['queued', 'running', 'ended'].filter((k) => last.counts[k]).map((k) => `${last.counts[k]} ${k}`).join(', ') || 'no run states read'}` : ''}${p.failures ? `, ${p.failures} failure${p.failures === 1 ? '' : 's'} in a row` : ''}` : ''}.`);
+    out.push(probeLine(p));
     // a non-zero exit is a reading, not a failure: its last output line shows whether the probe itself is broken
     const tail = last && last.exit !== 0 ? String(last.out || '').trim().split('\n').pop() : '';
     if (tail) out.push(`Probe output (exit ${last.exit}), last line: ${clipText(tail, 200)}`);
@@ -466,6 +542,7 @@ function watchLines(v) {
   if (require('./probe').blindNow(v)) out.push(`Probe blind: ${clipText(v.probeBlind.reason, 200)} (since ${park.localTime(v.probeBlind.since)}); the timer wakes it at ${park.localTime(v.wakeAt)}.${v.probeBlind.source === 'worker' ? ' No project watch_probe took over (docs/project-config.md, watch_probe).' : ''}`);
   if (v.probeSwitch) out.push(`Watch command replaced: ${v.probeSwitch.why}; now watching with the project's probe \`${clipText(v.probeSwitch.to, 200)}\`.`);
   if (Number(v.noProgress) > 0) out.push(`Wakes in a row without progress: ${v.noProgress}${Number(v.noProgress) >= require('./probe').BACKOFF_FROM ? ' (the timer grows 1.5× per wake from the 2nd)' : ''}.`);
+  if (!showQueue) return out;
   try {
     const qs = require('./probe').queueStats(v.cwd);
     if (qs.n) out.push(`Project ${require('./probe').queueLine(qs)}.`);
@@ -642,7 +719,7 @@ function parkedRecord(cur, out) {
 }
 
 // relay_run whose worker parked: the job carries on as a background job (a detached runner sleeps until wakeAt).
-function adoptParked(req, out, { env = process.env } = {}) {
+function adoptParked(req, out, { env = process.env, detail = 'full' } = {}) {
   const id = newId();
   const cwd = path.resolve(req.cwd);
   const base = {
@@ -662,7 +739,7 @@ function adoptParked(req, out, { env = process.env } = {}) {
   notifyFinished(job).catch(() => {});
   return {
     id,
-    text: `${out.text}\n\n[relay] Park: ${job.parkNote}\nPARKED until ${park.localTime(out.park.wakeAt)}, job id ${id}; collect with relay_poll/relay_wait (job_ids: ["${id}"])${note}. ` +
+    text: !fullDetail(detail) ? [needsActionLine([job]), describe(job, { detail, parkedEvent: true }), note.trim()].filter(Boolean).join('\n') : `${out.text}\n\n[relay] Park: ${job.parkNote}\nPARKED until ${park.localTime(out.park.wakeAt)}, job id ${id}; collect with relay_poll/relay_wait (job_ids: ["${id}"])${note}. ` +
       'It continues as a background job: at that time the worker resumes this session by itself, and the results also land in the project ledger (relay_ledger) and relay_status.',
   };
 }
@@ -787,7 +864,7 @@ async function start(args, { env = process.env, via = '' } = {}) {
     text: [
       `Started job ${id}${title ? ` ("${title}")` : ''}: state queued, ${req.thread ? `thread "${req.thread}"` : 'one-off (no thread)'}, agent ${check.provider}, priority ${job.priority}${networkLabel(req.network) ? `, ${networkLabel(req.network)}` : ''}.`,
       ...(check.healthWarning ? [check.healthWarning] : []),
-      ...(req.then ? [`Then: when it ends${req.then.on === 'success' ? ' successfully' : ' (done or failed)'}, Relay starts a ${req.then.agent || 'claude'} job with its results (report, changed files, commands with exit codes, checks). relay_wait on ${id} returns once that follow-up finishes, with the follow-up's full report and this job's in short.`] : []),
+      ...(req.then ? [`Then: when it ends${req.then.on === 'success' ? ' successfully' : ' (done or failed)'}, Relay starts a ${req.then.agent || 'claude'} job with its results (report, changed files, commands with exit codes, checks). relay_wait on ${id} returns once that follow-up finishes, with the follow-up result and this job in short.`] : []),
       'It runs in the background, also if this window closes. Collect it with relay_wait (job_ids: ["' + id + '"]) or check it with relay_poll; stop it with relay_cancel.',
     ].join('\n'),
     job: { id, thread: req.thread, state: 'queued' },
@@ -825,19 +902,38 @@ function launchFollowUp(id, env = process.env) {
   }
 }
 // relay_run with then: the job ran in the call itself; its follow-up starts as a background job. The line to append.
-function followUpAfterRun(req, out, { env = process.env } = {}) {
+function followUpAfterRun(req, out, { env = process.env, parentId = '' } = {}) {
   if (!req || req.then == null) return '';
   const title = req.title ? String(req.title).replace(/\s+/g, ' ').trim().slice(0, 60) : require('./workers').deriveTitle(req.task);
   let r;
-  try { r = prepareFollowUp({ req, rec: withMeta({}, out), out, title, provider: out.provider || req.agent || 'claude', account: out.accountName || '' }); } catch (e) { r = { skipped: `Relay error: ${e.message}` }; }
+  try { r = prepareFollowUp({ parentId, req, rec: withMeta({}, out), out, title, provider: out.provider || req.agent || 'claude', account: out.accountName || '' }); } catch (e) { r = { skipped: `Relay error: ${e.message}` }; }
+  if (parentId) update(parentId, (cur) => ({ ...cur, followUp: r }));
   if (!r.id) return `[relay] Follow-up (then): not started: ${r.skipped}.`;
   const l = launchFollowUp(r.id, env);
   return l.ok ? `[relay] Follow-up (then): job ${r.id} (agent ${r.agent}) started with this job's results. Collect it with relay_wait (job_ids: ["${r.id}"]).`
     : `[relay] Follow-up (then): job ${r.id} could not be started: ${l.error}.`;
 }
 
+// Synchronous runs have no runner record. Keep the report before returning a brief view
+// so its poll hint works in a later tool-call process.
+function finishedRun(req, out, createdAt, startFollowUp) {
+  const job = {
+    id: newId(),
+    state: out.ok ? 'done' : out.code === 'cancelled' ? 'cancelled' : 'failed',
+    ...withMeta({}, out), request: req, cwd: req.cwd, project: path.basename(req.cwd), title: clipText(req.title, 60) || require('./workers').deriveTitle(req.task),
+    code: out.code, account: out.accountName, model: out.model, provider: out.provider || req.agent,
+    report: out.text, createdAt, finishedAt: Date.now(), fromRun: true,
+  };
+  try { write(job); } catch (error) {
+    const followUp = startFollowUp ? followUpAfterRun(req, out) : '';
+    return [`[relay] Could not save the job record: ${error.message}`, out.text, followUp].filter(Boolean).join('\n');
+  }
+  const followUp = startFollowUp ? followUpAfterRun(req, out, { parentId: job.id }) : '';
+  return [needsActionLine([job]), describe(job, { detail: 'brief' }), followUp].filter(Boolean).join('\n');
+}
+
 // ---- relay_poll ----
-function poll({ job_ids: ids, cwd } = {}) {
+function poll({ job_ids: ids, cwd, detail = 'brief' } = {}) {
   try { prune(); } catch { /* best effort */ }
   let jobs;
   if (Array.isArray(ids) && ids.length) {
@@ -850,7 +946,7 @@ function poll({ job_ids: ids, cwd } = {}) {
   }
   const views = jobs.map(({ id, job }) => ({ id, v: job ? view(job) : null }));
   markParksSeen(views.map((x) => x.v).filter(Boolean));
-  const blocks = views.map(({ id, v }) => (v ? describe(v) : `## Job ${id} · UNKNOWN: no such job (finished jobs are kept for 7 days).`));
+  const blocks = views.map(({ id, v }) => (v ? describe(v, { detail }) : `## Job ${id} · UNKNOWN: no such job (finished jobs are kept for 7 days).`));
   const na = needsActionLine(views.map((x) => x.v));
   return { text: [...(na ? [na, ''] : []), blocks.join('\n\n')].join('\n'), isError: jobs.every(({ job }) => !job) };
 }
@@ -870,7 +966,7 @@ function markParksSeen(views) {
     try { update(v.id, (cur) => (cur.state === 'parked' && cur.parkedAt === v.parkedAt ? { ...cur, parkSeenAt: Date.now() } : null)); } catch { /* reported again next time */ }
   }
 }
-async function wait({ job_ids: ids, timeout_sec: timeoutSec, mode, include_parked: includeParked = true } = {}, { onProgress = () => {}, signal = null, pollMs = 500 } = {}) {
+async function wait({ job_ids: ids, timeout_sec: timeoutSec, mode, detail = 'brief', include_parked: includeParked = true } = {}, { onProgress = () => {}, signal = null, pollMs = 500 } = {}) {
   if (!Array.isArray(ids) || !ids.length) return { text: 'relay_wait needs job_ids (from relay_start).', isError: true };
   ids = [...new Set(ids.map(String))];
   const all = mode === 'all';
@@ -907,19 +1003,20 @@ async function wait({ job_ids: ids, timeout_sec: timeoutSec, mode, include_parke
   const open = views.filter((v) => !done.includes(v) && v.state !== 'unknown' && !parkedNew.includes(v));
   const unknown = views.filter((v) => v.state === 'unknown');
   const n = views.length;
-  const parkNote = parkedNew.length ? ` ${parkedNew.length} parked (long-running work launched; no worker is held until it wakes at ${parkedNew.map((v) => park.localTime(v.wakeAt)).join(', ')}).` : '';
+  const parkNote = parkedNew.length && !fullDetail(detail) ? ` ${parkedNew.length} parked.` : parkedNew.length ? ` ${parkedNew.length} parked (long-running work launched; no worker is held until it wakes at ${parkedNew.map((v) => park.localTime(v.wakeAt)).join(', ')}).` : '';
   const head = signal?.aborted ? 'Wait cancelled; the jobs keep running.'
+    : parkedNew.length && !fullDetail(detail) ? `${done.length} of ${n} finished.${parkNote}`
     : done.length === n ? `All ${n} job${n > 1 ? 's' : ''} finished.`
       : (done.length || parkedNew.length) && (!all || done.length + views.filter((v) => v.state === 'parked').length === n)
         ? `${done.length} of ${n} job${n > 1 ? 's' : ''} finished.${parkNote} Call relay_wait again for the others${parkedNew.length ? ' (a parked job returns when it finishes or parks again)' : ''}.`
         : `Timed out after ${sec} s: ${done.length} of ${n} finished. The jobs keep running; call relay_wait again.`;
   markParksSeen([...parkedNew, ...[...kids.values()].filter(newPark)]);
   // A job with a finished follow-up: the job in short (its summary line and the follow-up's id), the follow-up in full.
-  const withKid = (v) => (kids.has(v.id) && kids.get(v.id).state !== 'unknown' ? [describe(v, { withReport: false }), describe(kids.get(v.id), { withReport: ended(kids.get(v.id)) || newPark(kids.get(v.id)) })].join('\n\n') : describe(v));
+  const withKid = (v) => (kids.has(v.id) && kids.get(v.id).state !== 'unknown' ? [describe(v, { detail, withReport: false }), describe(kids.get(v.id), { detail, withReport: ended(kids.get(v.id)) || newPark(kids.get(v.id)) })].join('\n\n') : describe(v, { detail }));
   const blocks = [
     ...done.map(withKid),
     ...parkedNew.map(withKid),
-    ...open.map((v) => describe(v)),
+    ...open.map((v) => describe(v, { detail })),
     ...unknown.map((v) => `## Job ${v.id} · UNKNOWN: no such job (finished jobs are kept for 7 days).`),
   ];
   const na = needsActionLine([...done, ...parkedNew, ...open, ...kids.values()]);
@@ -1074,7 +1171,7 @@ function notifyFinished(job, { timeoutMs = 3000, check = null, alert = null } = 
 
 module.exports = {
   wakeNow, wake, parkedOn, shortReport, lastManual, manualLine,
-  workerRequest, booleanOption, withMeta, prepareFollowUp, launchFollowUp, followUpAfterRun, followUpLines, needsAction, needsActionLine, flagItems, flagStates, flagsLabel, ackOf, ack, ackStamp, callerIdentity, isErrorResult, start, poll, wait, cancel, notifyFinished, prune, read, update, list, view, describe,
+  workerRequest, booleanOption, fullDetail, finishedRun, withMeta, prepareFollowUp, launchFollowUp, followUpAfterRun, followUpLines, needsAction, needsActionLine, flagItems, flagStates, flagsLabel, ackOf, ack, ackStamp, callerIdentity, isErrorResult, start, poll, wait, cancel, notifyFinished, prune, read, update, list, view, describe,
   jobFile, cancelFile, logFile, dir, FINISHED, KEEP_MS, priorityOf,
   listLight, listParked, listRecent, peekState,
   spawnRunner, runnerAlive, reviveOne, reviveParked, overdueMs, isOverdue, overdueGraceMs, logLine, codeHash, handOver, parkedRecord, planPark, adoptParked, cancelParked, newPark, watchLines,

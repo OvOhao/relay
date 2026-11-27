@@ -297,13 +297,15 @@ the lid was closed (clamshell sleep) and ran a few minutes later, at the Mac's f
 
 **Tools.**
 - `relay_wait` returns a park once as an event (`parkedAt > parkSeenAt`), unless it is called with `include_parked: false`.
-- `relay_poll` shows `PARKED`, the wake time, the number of checks, the park plan, the watch probe (command, interval,
+- A new park defaults to `detail: "brief"` in `relay_wait`, `relay_poll` and `relay_run`. It shows the job id,
+  wake time, park plan, probe and available worker summary. Reporting a park marks it as seen.
+- With `detail: "full"`, `relay_poll` shows the number of checks, the park plan, the watch probe (command, interval,
   runs so far, latest result, failures), wakes without progress, the project's queue waits, and the latest report.
-  Every job shows why its last wake happened. Reporting a park marks it as seen.
+  The detailed view also shows why the last wake happened.
 - `relay_status` lists each parked job with *watched by its probe (N probe runs: 1 queued)* and *K wakes in a row
   without progress*, and the queue waits of the project and of projects with a watched parked job.
 - `relay_cancel` cancels a parked job. Without a live runner, it does so directly in the record.
-- A `relay_run` whose worker parks returns at once, with the report and "PARKED until …, job id …". The job is then
+- A `relay_run` whose worker parks returns at once with the park event. The job is then
   adopted as a background job (`jobs.adoptParked`).
 
 ## Pick order (`engine.pickOrder`)
@@ -335,7 +337,7 @@ carried to the account that resumes it, the same wake prompt, asking first for o
 `wakeLog` entry says `manual: true, kind: "manual check"`, who asked and the time it was scheduled for. When the check
 ends, its `manualChecks` entry becomes `done` with the outcome (finished, parked again, failed) and a short report (the
 worker's `Progress:` line, else the first plain paragraph); the tray app shows it as a notification, the worker card
-lists it (a click opens the full report), and `relay_poll` shows it above the report. A worker with no parked jobs
+lists it (a click opens the full report), and `relay_poll` with `detail: "full"` shows it above the report. A worker with no parked jobs
 gets "has no parked jobs".
 
 ## Waiting for a worker or a folder

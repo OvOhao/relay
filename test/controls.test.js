@@ -90,7 +90,7 @@ test('the leader takes jobs only with its switch on: named while off is refused;
   assert.match(r.text, /lead@x\.com is the leader account \(this window\) and does not take jobs.*Nothing was started/);
   assert.equal(s.invocations().length, 0);
   s.store.update('lead', { takesJobs: true });
-  r = await toolCall('relay_run', { task: 'x', cwd: s.project, account: 'lead@x.com' });
+  r = await toolCall('relay_run', { detail: 'full', task: 'x', cwd: s.project, account: 'lead@x.com' });
   assert.match(r.text, /\[relay\] worker lead@x\.com .*finished/);
   assert.equal(s.invocations()[0].account, 'lead');
 });
@@ -129,7 +129,7 @@ test('the dispatch dialog starts a background job like relay_start; refusals com
     const inv = s.invocations().find((x) => /Write the parser/.test(x.prompt));
     assert.equal(inv.model, 'haiku');
     assert.equal(inv.effort, 'low');
-    const poll = await toolCall('relay_poll', { cwd: s.project });
+    const poll = await toolCall('relay_poll', { detail: 'full', cwd: s.project });
     assert.match(poll.text, new RegExp(`## Job ${r.id} · DONE .*"Parser"`));
     assert.match(poll.text, /dispatched from the panel/);
     // the folder now shows among the dialog's recent folders (from the ledger)
@@ -186,7 +186,7 @@ test('relay_wake: a parked job wakes now through the normal wake path, marked ma
     assert.match(wakeInv.prompt, /Progress check requested by the user now \(wake 1 of the job\)/);
     assert.match(wakeInv.prompt, /Start your reply with one line "Progress:/);
     assert.ok(wakeInv.resume, 'the same session was resumed');
-    const poll = await toolCall('relay_poll', { job_ids: [id] });
+    const poll = await toolCall('relay_poll', { detail: 'full', job_ids: [id] });
     assert.match(poll.text, /Manual progress check \(wake 1, asked for by .*, finished .*\): epoch 7 of 10, loss 0\.31/);
     assert.match(poll.text, /Last check \(1\): a manual progress check/);
     assert.match(poll.text, /Details: the run is healthy\./, 'the full report');

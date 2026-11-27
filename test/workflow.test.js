@@ -223,7 +223,7 @@ test('isolation breach: a Read or a shell command on a hidden path flags the job
   // through relay_start: the job record keeps the flag, the breach and the request's isolation
   process.env.FAKE_TOOLS = JSON.stringify([{ name: 'Read', input: { file_path: path.join(s.project, 'reviews', 'a.md') } }]);
   const id = jobId((await toolCall('relay_start', { task: 'review', cwd: s.project, read_only: true, isolated: true, hide_paths: ['reviews'], title: 'Independent review' })).text);
-  const w = await toolCall('relay_wait', { job_ids: [id], timeout_sec: WAIT_SEC });
+  const w = await toolCall('relay_wait', { detail: 'full', job_ids: [id], timeout_sec: WAIT_SEC });
   assert.match(w.text, new RegExp(`## Job ${id} · DONE · ISOLATION BREACH · "Independent review"`));
   assert.match(w.text, / isolated /);
   const jobs = require(`${SRC}/core/jobs`);
@@ -339,7 +339,7 @@ test('write_paths: default permission mode with Edit/Write allow rules; a change
   // through a job: the record says failed with the flag
   process.env.FAKE_WRITE = 'other.md';
   const id = jobId((await toolCall('relay_start', { task: 'write', cwd: s.project, write_paths: ['notes'] })).text);
-  const w = await toolCall('relay_wait', { job_ids: [id], timeout_sec: WAIT_SEC });
+  const w = await toolCall('relay_wait', { detail: 'full', job_ids: [id], timeout_sec: WAIT_SEC });
   assert.match(w.text, new RegExp(`Job ${id} · FAILED · WRITE_PATHS_VIOLATED`));
   assert.match(w.text, /write only notes/);
   assert.equal(require(`${SRC}/core/jobs`).read(id).code, 'write_violation');
@@ -462,7 +462,7 @@ test('post_checks: {each:} with {file} and {idea}, {changed_files}, when changed
   // through a job: the flag is in the record and in relay_poll's header
   s.config({ post_checks: [{ name: 'fails', cmd: 'exit 1' }] });
   const id = jobId((await toolCall('relay_start', { task: 'x', cwd: s.project, scope: ['notes'] })).text);
-  const w = await toolCall('relay_wait', { job_ids: [id], timeout_sec: WAIT_SEC });
+  const w = await toolCall('relay_wait', { detail: 'full', job_ids: [id], timeout_sec: WAIT_SEC });
   assert.match(w.text, new RegExp(`Job ${id} · DONE · CHECKS_FAILED`));
   const rec = require(`${SRC}/core/jobs`).read(id);
   assert.equal(rec.state, 'done');
@@ -504,7 +504,7 @@ test('relay-summary: asked for in every prompt, parsed tolerantly, kept in recor
   assert.match(s.last().prompt, /relay-summary/, 'also on a resumed thread');
 
   const id = jobId((await toolCall('relay_start', { task: 'analyse', cwd: s.project, title: 'Analysis' })).text);
-  const w = await toolCall('relay_wait', { job_ids: [id], timeout_sec: WAIT_SEC });
+  const w = await toolCall('relay_wait', { detail: 'full', job_ids: [id], timeout_sec: WAIT_SEC });
   const lines = w.text.split('\n');
   const head = lines.findIndex((l) => l.startsWith(`## Job ${id}`));
   assert.match(lines[head + 2], /^Summary: PARTIAL · runs: r-17/, 'right below the header');
@@ -512,7 +512,7 @@ test('relay-summary: asked for in every prompt, parsed tolerantly, kept in recor
 
   process.env.FAKE_REPORT = 'Just text, no block.';
   const id2 = jobId((await toolCall('relay_start', { task: 'analyse', cwd: s.project })).text);
-  const w2 = await toolCall('relay_wait', { job_ids: [id2], timeout_sec: WAIT_SEC });
+  const w2 = await toolCall('relay_wait', { detail: 'full', job_ids: [id2], timeout_sec: WAIT_SEC });
   assert.match(w2.text, /Summary: none \(the worker gave no relay-summary block\)\./);
   assert.match(w2.text, /Note: the worker gave no relay-summary block \(Relay has no structured summary for this job\)\./);
   const rec = require(`${SRC}/core/jobs`).read(id2);

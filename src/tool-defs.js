@@ -2,6 +2,8 @@
 // The tools Relay gives each Claude window. Kept apart, with no dependencies, so the MCP server can read the current
 // definitions again after Relay is updated (and tell the window they changed) without being restarted.
 
+const DETAIL = { type: 'string', enum: ['brief', 'full'], default: 'brief', description: 'Applies when collecting results (run, wait, poll). Brief returns the summary, actionable checks and report location. Full returns the detailed report.' };
+
 const TOOLS = [
   {
     name: 'relay_run',
@@ -9,7 +11,7 @@ const TOOLS = [
       'Hand a substantial, self-contained job to a Relay worker account (a separate Claude login running the official Claude Code), so it uses that account\'s usage instead of this window\'s. ' +
       'The worker CANNOT see this conversation: put everything it needs in `task` and `context`. ' +
       'Use a stable `thread` name per line of work: calling again with the same thread continues it and the worker remembers everything. ' +
-      'Returns the worker\'s final report. If it returns NO_WORKER_AVAILABLE or BUSY, tell the user and then decide whether to do the work yourself. ' +
+      'Returns a brief result by default. Use detail "full" for the complete worker report. If it returns NO_WORKER_AVAILABLE or BUSY, tell the user and then decide whether to do the work yourself. ' +
       'relay_run blocks until the job is done (and up to 30 minutes when every worker is busy): use it for one short job. For several jobs at once, or a long one, prefer relay_start + relay_wait, so you can keep talking to the user and take each result as it comes. ' +
       'Every worker ends its report with a ```relay-summary JSON block (status, run_ids, key_files, checks, decisions_needed, next_step); relay_poll / relay_wait show it first. ' +
       'A project can add rules in .relay/project.json (rules_file appended to every worker\'s instructions, protected_paths no job may change, post_checks Relay runs after each job that may change files (a read-only job runs none, or with output_file only on that file): a failure flags the job CHECKS_FAILED, checks cut by the time cap or skipped past 50 files CHECKS_INCOMPLETE; failed and cancelled jobs are checked too; the worker\'s account is free for the next job while they run; require_scope: true refuses a job that may change files without scope, write_paths or output_file, and a scope of "." / cwd / the git root; isolated_hide_paths are hidden from every isolated job; local_compute: {"max_cores": 1.0, "window_sec": 180, "action": "flag"} sets the limit for LOCAL_HEAVY_COMPUTE and tells its Claude workers to run experiments on servers). Relay flags LOCAL_HEAVY_COMPUTE on any job whose processes on this computer use more than 1 core over 3 min (or 3+ busy python/R/julia processes), and LOCAL_ORPHANS for processes a job left running after it ended (pids and commands in relay_poll); it never stops them. relay_poll, relay_wait and relay_status start with a "Needs action:" line listing every flag to act on; once you have looked into a flag and resolved it (e.g. proven a false positive), record that with relay_ack so it leaves the line. ' +
@@ -47,7 +49,7 @@ const TOOLS = [
           description: 'Optional follow-up job, started by Relay when this job ends (done or failed; not when cancelled or refused): typically {"agent": "claude", "task": "Analyse the test results and decide ..."} after a Codex job that wrote code. ' +
             'The follow-up gets a compact input instead of the first job\'s transcript: its final report, git diff --stat and the changed files (paths only: it reads what it needs), the commands it ran with exit codes and their last ~50 lines, the run ids and outputs it reported, and Relay\'s flags and post-check results. ' +
             'Fields: task (required), agent ("claude" default or "codex"), thread, model, effort, title, priority, account, context, read_only (default true unless scope or write_paths is given), scope, write_paths, on ("always" default, or "success": skip it when the first job failed). One level only. ' +
-            'The follow-up\'s job id appears in the first job\'s output, relay_poll and relay_status; relay_wait on the first job\'s id returns when the follow-up finishes (with the follow-up\'s full report and the first job in short). relay_run with then returns the first job\'s result and starts the follow-up in the background (collect it with relay_wait).',
+            'The follow-up\'s job id appears in the first job\'s output, relay_poll and relay_status; relay_wait on the first job\'s id returns when the follow-up finishes (with the follow-up\'s requested detail and the first job in short). relay_run with then returns the first job\'s result and starts the follow-up in the background (collect it with relay_wait).',
           properties: {
             task: { type: 'string' }, agent: { type: 'string', enum: ['claude', 'codex'] }, thread: { type: 'string' }, model: { type: 'string' },
             effort: { type: 'string', enum: ['low', 'medium', 'high', 'xhigh', 'max'] }, title: { type: 'string' }, priority: { type: 'string', enum: ['high', 'normal', 'low'] },
@@ -115,26 +117,29 @@ const TOOLS = [
 ];
 
 // Background jobs: the same job as relay_run, started at once and collected later.
+const workerSchema = TOOLS[0].inputSchema;
+TOOLS[0].inputSchema = { ...workerSchema, properties: { ...workerSchema.properties, detail: DETAIL } };
 const JOB_IDS = { type: 'array', items: { type: 'string' }, description: 'Job ids returned by relay_start.' };
 TOOLS.push(
   {
     name: 'relay_start',
     description:
-      'Start a Relay worker job in the background and return at once with its job id. Same parameters, checks and behaviour as relay_run (thread memory, ledger, scope locks, waiting for a free worker, agent "codex", then), ' +
+      'Start a Relay worker job in the background and return at once with its job id. Same worker parameters, checks and behaviour as relay_run (thread memory, ledger, scope locks, waiting for a free worker, agent "codex", then), ' +
       'but you are not blocked: start several jobs (one call each, in the same turn), keep talking to the user, then collect results with relay_wait (or check with relay_poll). ' +
       'Prefer it to relay_run for several jobs in parallel or any long job. The job keeps running if this window closes; its result stays available for 7 days. Invalid requests are refused at once with relay_run\'s message.',
-    inputSchema: TOOLS[0].inputSchema,
+    inputSchema: workerSchema,
   },
   {
     name: 'relay_wait',
     description:
       'Wait for background jobs from relay_start. Returns as soon as ANY of them finishes (default) or when ALL have (mode "all"), or after timeout_sec; ' +
-      'finished jobs come with their full report (exactly what relay_run would have returned), the others with their state. A timeout does not stop the jobs: call relay_wait again for the rest. ' +
+      'finished jobs come with a brief result by default or their detailed report with detail "full", the others with their state. A timeout does not stop the jobs: call relay_wait again for the rest. ' +
       'A job that PARKS (its worker launched long-running work and will check back at a set time, holding no worker meanwhile) also counts as an event: it is returned once with its report and wake time, unless include_parked is false. ' +
-      'A job started with `then` counts as finished once its follow-up has: it comes back in short (its summary and the follow-up\'s id) with the follow-up\'s full report (relay_poll shows the first job\'s full report).',
+      'A job started with `then` counts as finished once its follow-up has: it comes back in short (its summary and the follow-up\'s id) with the follow-up result in the requested detail.',
     inputSchema: {
       type: 'object',
       properties: {
+        detail: DETAIL,
         job_ids: JOB_IDS,
         mode: { type: 'string', enum: ['any', 'all'], description: '"any" (default): return when the first job finishes. "all": wait for every job.' },
         timeout_sec: { type: 'number', description: 'Longest wait in seconds (default 300, max 600).' },
@@ -146,11 +151,13 @@ TOOLS.push(
   {
     name: 'relay_poll',
     description:
-      'Check background jobs without waiting: per job its state (queued, waiting for worker, waiting for folder, running, running checks, parked, done, failed, cancelled), account, model, priority (and its place in line while waiting for a worker), context handoffs, elapsed time and last progress line, for parked jobs the wake time, number of checks, park plan, watch probe (latest result), wakes without progress and the project\'s queue waits, and the latest report, why the last wake happened, and for finished jobs the full report. ' +
+      'Check jobs without waiting. Live results show state, account, model, priority, queue position and latest progress. Park events show the wake time, plan, probe and summary. ' +
+      'Finished jobs default to detail "brief": worker summary or report excerpt, actionable flags and checks, token usage and the full report location. Use detail "full" for the detailed report and latest wake and probe information. ' +
       'Give job_ids, or only cwd to list that project\'s recent jobs (e.g. after your context was compacted).',
     inputSchema: {
       type: 'object',
       properties: {
+        detail: DETAIL,
         job_ids: JOB_IDS,
         cwd: { type: 'string', description: 'Absolute project folder: lists its recent jobs when no job_ids are given.' },
       },
@@ -262,7 +269,7 @@ function helpText() {
     const t = TOOLS.find((x) => x.name === name);
     if (!t) continue;
     out.push('', `## ${t.name}`, t.description, '', 'Parameters:');
-    if (t.name === 'relay_start' && t.inputSchema === TOOLS[0].inputSchema) out.push('  The same as relay_run (above): every relay_run parameter works here too.');
+    if (t.name === 'relay_start') out.push('  The same as relay_run (above): worker parameters apply here. Choose detail when collecting results.');
     else out.push(...paramLines(t.inputSchema));
   }
   return out.join('\n');

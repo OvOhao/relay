@@ -85,7 +85,7 @@ test('park → account released → wake → park again → wake → finish, all
   const memory = require(`${SRC}/core/memory`);
   const id = jobId((await toolCall('relay_start', { task: 'launch the experiment', cwd: s.project, thread: 'exp', title: 'Run exp' })).text);
 
-  const first = await toolCall('relay_wait', { job_ids: [id], timeout_sec: WAIT_SEC });
+  const first = await toolCall('relay_wait', { detail: 'full', job_ids: [id], timeout_sec: WAIT_SEC });
   assert.match(first.text, new RegExp(`Job ${id} · PARKED`), first.text);
   assert.match(first.text, /1 parked/);
   assert.match(first.text, /Parked until .*scheduled checks so far: 0 of at most 48\. On wake it checks: check whether out\.txt says done/);
@@ -100,7 +100,7 @@ test('park → account released → wake → park again → wake → finish, all
   const second = await toolCall('relay_wait', { job_ids: [id], timeout_sec: WAIT_SEC });
   assert.match(second.text, /PARKED/, 'it parked again after the first wake');
   assert.equal(jobs.read(id).wakes, 1);
-  const third = await toolCall('relay_wait', { job_ids: [id], timeout_sec: WAIT_SEC });
+  const third = await toolCall('relay_wait', { detail: 'full', job_ids: [id], timeout_sec: WAIT_SEC });
   assert.match(third.text, /All 1 job finished/);
   assert.match(third.text, new RegExp(`Job ${id} · DONE`));
   assert.match(third.text, /Finished after 2 scheduled checks/);
@@ -127,7 +127,7 @@ test('a parked job is no load: another job runs on the only worker meanwhile (on
   const a = jobId((await toolCall('relay_start', { task: 'long one', cwd: s.project, title: 'Long' })).text);
   assert.match((await toolCall('relay_wait', { job_ids: [a], timeout_sec: WAIT_SEC })).text, /PARKED/);
   const t0 = Date.now();
-  const b = await toolCall('relay_run', { task: 'quick one', cwd: s.project });
+  const b = await toolCall('relay_run', { detail: 'full', task: 'quick one', cwd: s.project });
   assert.match(b.text, /finished/);
   assert.ok(Date.now() - t0 < Math.min(T.ms(15000), 25000), 'no waiting for a free worker (until the parked job wakes)');
   assert.equal(jobs.read(a).state, 'parked', 'the parked job was still parked while the other ran');
@@ -140,7 +140,7 @@ test('a parked job is no load: another job runs on the only worker meanwhile (on
 test('a malformed park line is ignored: the job ends normally and says so', async () => {
   const s = sandbox({ w1: ['parkbad'] });
   const id = jobId((await toolCall('relay_start', { task: 'x', cwd: s.project })).text);
-  const w = await toolCall('relay_wait', { job_ids: [id], timeout_sec: WAIT_SEC });
+  const w = await toolCall('relay_wait', { detail: 'full', job_ids: [id], timeout_sec: WAIT_SEC });
   assert.match(w.text, /DONE/);
   assert.match(w.text, /looked like a RELAY_PARK request but could not be read/);
   assert.equal(s.invocations().length, 1);
@@ -154,7 +154,7 @@ test('at most RELAY_MAX_WAKES scheduled checks, then the job fails with a clear 
   fs.writeFileSync(path.join(s.project, '.relay', 'project.json'), JSON.stringify({ post_checks: [{ name: 'final check', cmd: 'echo FINAL-CHECK-RAN; exit 3' }] }));
   const jobs = require(`${SRC}/core/jobs`);
   const id = jobId((await toolCall('relay_start', { task: 'x', cwd: s.project })).text);
-  const w = await toolCall('relay_wait', { job_ids: [id], timeout_sec: WAIT_SEC, include_parked: false });
+  const w = await toolCall('relay_wait', { detail: 'full', job_ids: [id], timeout_sec: WAIT_SEC, include_parked: false });
   assert.match(w.text, new RegExp(`Job ${id} · FAILED`), w.text);
   assert.match(w.text, /parked again after 2 scheduled checks/);
   assert.equal(s.invocations().length, 3);
@@ -205,7 +205,7 @@ test('a parked job whose wake time passed while nothing ran wakes as soon as a r
 test('relay_run whose worker parks returns at once and continues as a background job; cancel stops a parked job', async () => {
   const s = sandbox({ w1: ['park:5', 'ok'] }, undefined, { minuteMs: 300 });
   const jobs = require(`${SRC}/core/jobs`);
-  const r = await toolCall('relay_run', { task: 'launch it', cwd: s.project, thread: 'exp2', title: 'Exp two' });
+  const r = await toolCall('relay_run', { detail: 'full', task: 'launch it', cwd: s.project, thread: 'exp2', title: 'Exp two' });
   assert.equal(r.isError, false);
   assert.match(r.text, /worker w1@x\.com · model fake-model · thread "exp2" parked\./);
   assert.match(r.text, /PARKED until .*, job id [a-z0-9-]+; collect with relay_poll\/relay_wait/);

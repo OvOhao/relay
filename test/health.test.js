@@ -205,7 +205,7 @@ test('worker choice: a job naming a refused command avoids that worker; an untru
   const started = await toolCall('relay_start', { task: 'Build the paper with latexmk.', cwd: s.project });
   assert.match(started.text, /HEALTH WARNING/);
   const id = started.text.match(/Started job ([a-z0-9-]+)/)[1];
-  const done = await toolCall('relay_wait', { job_ids: [id], timeout_sec: WAIT_SEC });
+  const done = await toolCall('relay_wait', { detail: 'full', job_ids: [id], timeout_sec: WAIT_SEC });
   assert.match(done.text, new RegExp(`## Job ${id} · DONE[^\\n]*\\n[^\\n]*\\nHEALTH WARNING`), done.text);
   // an account asked for explicitly is kept, with a warning
   process.env.FAKE_HEALTH = JSON.stringify({ w1: { [CHECKS[2]]: 'refused' } });

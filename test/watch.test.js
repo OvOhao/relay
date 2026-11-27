@@ -80,7 +80,7 @@ test('a watch probe that flips wakes the job within one probe interval, long bef
   assert.equal(p.probeLog[0].decision, 'baseline');
   assert.equal(p.probeLog[0].exit, 0);
   await until(() => (rec(id).probeLog || []).some((e) => e.decision === 'unchanged'));
-  const poll = await toolCall('relay_poll', { job_ids: [id] });
+  const poll = await toolCall('relay_poll', { detail: 'full', job_ids: [id] });
   assert.match(poll.text, /Watch probe \(watching\): `test -f done\.flag && echo done \|\| echo pending`/);
   assert.match(poll.text, /Park plan: woken by .*360 min; the worker asked for 120\): fallback timer 3× the estimate; watching/);
   const flipAt = Date.now();
@@ -150,7 +150,7 @@ test('a probe that keeps failing stops after 3 tries: the timer (the worker\'s o
   assert.equal(stopped.probeLog.length, 3);
   assert.match(stopped.probe.stopWhy, /3 failures in a row, last: the command could not run \(exit 127\)/);
   assert.ok(Math.abs(stopped.wakeAt - (stopped.parkedAt + 61 * 100)) < 300, 'back to the 61-minute timer');
-  const poll = await toolCall('relay_poll', { job_ids: [id] });
+  const poll = await toolCall('relay_poll', { detail: 'full', job_ids: [id] });
   assert.match(poll.text, /Probe blind: the watch command failed 3 times in a row \(exit 127: .*\) \(since .*\); the timer wakes it at/);
   assert.doesNotMatch(poll.text, /Needs action/, 'blind for minutes only: a note, not Needs action');
   assert.match((await toolCall('relay_status', { cwd: s.project })).text, /PARKED.*probe blind: the watch command failed 3 times in a row/);
@@ -172,7 +172,7 @@ test('wakes without progress back off from the 2nd and put the job into Needs ac
   assert.deepEqual(six.history.filter((h) => h.state === 'parked').map((h) => h.noProgress), [0, 1, 2, 3, 4, 5, 6]);
   assert.deepEqual(six.history.filter((h) => h.state === 'parked').map((h) => h.minutes), [5, 5, 8, 11, 17, 25, 38]);
   assert.deepEqual(jobsMod().needsAction(six), ['6 wakes without progress']);
-  const poll = await toolCall('relay_poll', { job_ids: [id] });
+  const poll = await toolCall('relay_poll', { detail: 'full', job_ids: [id] });
   assert.match(poll.text, new RegExp(`Needs action: ${id} "Stuck": 6 wakes without progress`));
   assert.match(poll.text, /Wakes in a row without progress: 6 \(the timer grows 1\.5× per wake from the 2nd\)/);
   assert.match(fs.readFileSync(jobsMod().logFile(id), 'utf8'), /needs action: 6 wakes without progress/);
@@ -291,7 +291,7 @@ test('a worker\'s own watch command that reads no run states is replaced by the 
   assert.match(sw.probeSwitch.why, /2 readings of the worker's watch command found no run states/);
   assert.deepEqual(sw.probeLog.map((e) => e.decision).slice(0, 3), ['baseline', 'switched to the project probe', 'baseline']);
   assert.match(sw.parkNote, /Switched to the project's probe/);
-  assert.match((await toolCall('relay_poll', { job_ids: [id] })).text, /Watch command replaced: 2 readings/);
+  assert.match((await toolCall('relay_poll', { detail: 'full', job_ids: [id] })).text, /Watch command replaced: 2 readings/);
   status('running');
   const done = await until(() => (['done', 'failed'].includes(rec(id).state) ? rec(id) : null));
   assert.match(done.wakeLog[0].why, /run r1 started \(queued → running\)/);
@@ -312,7 +312,7 @@ test('watch: project with no run ids anywhere: the job parks on the timer and sh
   const p = await until(() => parkedNo(id, 0));
   assert.equal(p.probe, null);
   assert.equal(p.noRunIds, true);
-  const poll = await toolCall('relay_poll', { job_ids: [id] });
+  const poll = await toolCall('relay_poll', { detail: 'full', job_ids: [id] });
   assert.match(poll.text, new RegExp(`Needs action: ${id} "NoIds": parked without run ids — probe cannot watch`));
   assert.match(poll.text, /not watching: the project's watch_probe needs run ids/);
   await toolCall('relay_cancel', { job_ids: [id] });
@@ -367,7 +367,7 @@ test('a worker command that fails the same way every run (a write refused in the
   assert.match(sw.probeSwitch.why, /^the watch command failed 3 times in a row \(exit 1: sqlite3\.OperationalError: attempt to write a readonly database\)$/);
   assert.equal(sw.probeSwitch.fail.kind, 'command');
   assert.equal(sw.probeBlind || null, null, 'switched, so not blind');
-  assert.match((await toolCall('relay_poll', { job_ids: [id] })).text, /Watch command replaced: the watch command failed 3 times in a row/);
+  assert.match((await toolCall('relay_poll', { detail: 'full', job_ids: [id] })).text, /Watch command replaced: the watch command failed 3 times in a row/);
   status('running');
   const done = await until(() => (['done', 'failed'].includes(rec(id).state) ? rec(id) : null));
   assert.match(done.wakeLog[0].why, /run r1 started \(queued → running\)/);
@@ -390,7 +390,7 @@ test('ssh connection failures retry with backoff and do not switch at once; afte
   assert.ok(early.probeLog.every((e) => e.kind === 'transient' && /^connection failed: retry in \d+ min/.test(e.decision)), JSON.stringify(early.probeLog.map((e) => e.decision)));
   const gaps = early.probeLog.slice(1).map((e, i) => e.at - early.probeLog[i].at);
   assert.ok(gaps[gaps.length - 1] > gaps[0] * 1.5, `the retries back off: ${gaps.join(', ')} ms`);
-  assert.match((await toolCall('relay_poll', { job_ids: [id] })).text, /Last probe failure \(connection\): exit 255: Connection timed out during banner exchange; \d+ connection failures in a row, retrying with backoff/);
+  assert.match((await toolCall('relay_poll', { detail: 'full', job_ids: [id] })).text, /Last probe failure \(connection\): exit 255: Connection timed out during banner exchange; \d+ connection failures in a row, retrying with backoff/);
   const sw = await until(() => { const r = rec(id); return r && r.probe && r.probe.source === 'project' ? r : null; });
   assert.ok(sw.probeSwitch.at - sw.parkedAt >= 30 * 200, 'only after 30 minutes');
   assert.match(sw.probeSwitch.why, /^the connection failed for \d+ min \(\d+ tries; last: Connection timed out during banner exchange\)$/);
@@ -408,7 +408,7 @@ test('without a project probe, lasting connection failures make the probe blind:
   assert.equal(b.probe.status, 'active', 'a connection problem keeps retrying');
   assert.ok(Math.abs(b.wakeAt - (b.parkedAt + 120 * 100)) < 300, 'the timer (the worker\'s estimate), not the ×3 fallback');
   assert.match(b.parkNote, /Probe blind: the connection failed for \d+ min .*no project probe takes over: the project has no watch_probe/);
-  assert.match((await toolCall('relay_poll', { job_ids: [id] })).text, /Probe blind: the connection failed for/);
+  assert.match((await toolCall('relay_poll', { detail: 'full', job_ids: [id] })).text, /Probe blind: the connection failed for/);
   fs.unlinkSync(path.join(s.project, 'down'));
   fs.writeFileSync(path.join(s.project, 'net.txt'), 'r1 running\n');
   const ok = await until(() => { const r = rec(id); return r && r.probe && r.probe.last ? r : null; });

@@ -260,7 +260,7 @@ test('codex builds, claude analyses: relay_wait on the codex job returns with th
   assert.equal(st.isError, false, st.text);
   assert.match(st.text, /Then: when it ends \(done or failed\), Relay starts a claude job/);
   const id = jobId(st.text);
-  const w = await toolCall('relay_wait', { job_ids: [id], timeout_sec: WAIT_SEC });
+  const w = await toolCall('relay_wait', { detail: 'full', job_ids: [id], timeout_sec: WAIT_SEC });
   assert.match(w.text, /All 1 job finished/, w.text);
   const jobs = require(`${SRC}/core/jobs`);
   const parent = jobs.read(id);
@@ -281,7 +281,7 @@ test('codex builds, claude analyses: relay_wait on the codex job returns with th
     assert.ok(claudeRun.prompt.includes(want), `the follow-up's input lacks: ${want}`);
   }
   // relay_poll: tokens by provider, the follow-up line; relay_status: the 24-hour totals by provider
-  const p = await toolCall('relay_poll', { job_ids: [id, kid.id] });
+  const p = await toolCall('relay_poll', { detail: 'full', job_ids: [id, kid.id] });
   assert.match(p.text, /Tokens \(as codex reported them\): 5\.7k tokens/);
   assert.match(p.text, /Tokens \(as claude reported them\): 520 tokens \(in 500, 400 of them cached; out 20\) · \$0\.01/);
   assert.match(p.text, /follow-up of job/);
@@ -317,12 +317,15 @@ test('relay_run with then: the first job\'s result now, the follow-up in the bac
   const s = sandbox({ cx1: ['build'], w1: ['ok'] });
   const r = await toolCall('relay_run', { task: 'build', cwd: s.project, agent: 'codex', scope: ['src'], network: 'true', read_only: 'false', then: JSON.stringify({ task: 'Analyse the results.' }) });
   assert.equal(r.isError, false, r.text);
-  assert.match(r.text, /Built by cx1/);
-  assert.match(r.text, /network on \(asked for\)/);
+  const parentId = r.text.match(/## Job ([a-z0-9-]+) · DONE/)[1];
+  assert.doesNotMatch(r.text, /Built by cx1/);
+  const full = await toolCall('relay_poll', { detail: 'full', job_ids: [parentId] });
+  assert.match(full.text, /Built by cx1/);
+  assert.match(full.text, /network on \(asked for\)/);
   const kidId = r.text.match(/Follow-up \(then\): job ([a-z0-9-]+) \(agent claude\) started/)[1];
-  const w = await toolCall('relay_wait', { job_ids: [kidId], timeout_sec: WAIT_SEC });
+  const w = await toolCall('relay_wait', { detail: 'full', job_ids: [kidId], timeout_sec: WAIT_SEC });
   assert.match(w.text, /\[relay\] worker w1@x\.com · model fake-model finished/);
-  assert.match(s.claudeRuns()[0].prompt, /Job \(relay_run\) "build" · agent codex .*· DONE\./);
+  assert.ok(s.claudeRuns()[0].prompt.includes(`Job ${parentId} "build" · agent codex`));
 });
 
 test('token usage parse: Claude\'s result event and Codex\'s turn.completed', () => {

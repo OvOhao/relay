@@ -159,14 +159,16 @@ test('MCP server speaks the protocol and exposes its tools', async () => {
     assert.equal(init.result.protocolVersion, '2025-06-18');
     const list = await m.call('tools/list', {});
     assert.deepEqual(list.result.tools.map((t) => t.name), ['relay_run', 'relay_status', 'relay_health', 'relay_ledger', 'relay_start', 'relay_wait', 'relay_poll', 'relay_cancel', 'relay_ack', 'relay_wake', 'relay_help']);
-    assert.deepEqual(list.result.tools[4].inputSchema, list.result.tools[0].inputSchema, 'relay_start takes exactly relay_run\'s parameters');
+    const { detail, ...workerParams } = list.result.tools[0].inputSchema.properties;
+    assert.deepEqual(detail.enum, ['brief', 'full']);
+    assert.deepEqual(list.result.tools[4].inputSchema.properties, workerParams);
     assert.deepEqual(list.result.tools[0].inputSchema.required, ['task', 'cwd']);
 
     const status = await m.call('tools/call', { name: 'relay_status', arguments: { cwd: s.project } });
     assert.match(status.result.content[0].text, /lead@x\.com \[LEADER/);
     assert.match(status.result.content[0].text, /w1@x\.com \[worker\]/);
 
-    const run = await m.call('tools/call', { name: 'relay_run', arguments: { task: 'do it', cwd: s.project, thread: 'demo' } });
+    const run = await m.call('tools/call', { name: 'relay_run', arguments: { detail: 'full', task: 'do it', cwd: s.project, thread: 'demo' } });
     assert.equal(run.result.isError, false);
     assert.match(run.result.content[0].text, /worker w1@x\.com · model fake-model · thread "demo" finished/);
 

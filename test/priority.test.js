@@ -126,7 +126,7 @@ test('a parked job keeps its priority when it wakes: it goes before an older nor
   process.env.RELAY_BUSY_POLL_MS = '100';
   assert.match(started.text, /priority high/);
   const id = started.text.match(/Started job ([a-z0-9-]+)/)[1];
-  const parked = await toolCall('relay_wait', { job_ids: [id], timeout_sec: WAIT_SEC });
+  const parked = await toolCall('relay_wait', { detail: 'full', job_ids: [id], timeout_sec: WAIT_SEC });
   assert.match(parked.text, /PARKED/);
   assert.match(parked.text, /priority high/);
   const jobs = require(`${SRC}/core/jobs`);

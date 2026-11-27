@@ -86,7 +86,8 @@ the job is flagged **CHECKS_INCOMPLETE** (not CHECKS_FAILED), and the report say
 Each result (exit code and the last 20 lines of output) is appended to the job's report under **Relay checks** and kept
 in the job record (`checks`). Any non-zero exit or timeout (the check's own `timeout_sec`) flags the job
 **CHECKS_FAILED**: its state stays `done`, and the flag shows in `relay_poll`, `relay_wait`, `relay_status` and the
-ledger. So does CHECKS_INCOMPLETE.
+ledger. So does CHECKS_INCOMPLETE. The default brief result lists failed and incomplete checks individually and
+counts the passed and skipped checks. Request `detail: "full"` to read the detailed check output.
 
 **Needs action.** Every flag that needs the leader's action is also gathered in one line at the very top of
 `relay_poll`, `relay_wait` and `relay_status` (status: jobs that are open or finished in the last 24 h):
@@ -112,7 +113,7 @@ to some flags; by default it covers every flag of those jobs that is still open.
 entry `{ at, by, flags, resolution }` in the job record's `acks` (`by` is the calling window's account,
 `CLAUDE_CODE_USER_EMAIL`) and a `kind: "ack"` entry in the project ledger. Resolved flags leave the Needs action line
 and the panel's warning badge (the alert icon on a run in *Recent*), but stay visible: the job header in `relay_poll` /
-`relay_wait` shows `CHECKS_FAILED (resolved)` with a line `CHECKS_FAILED: resolved: <reason> (relay_ack by …, <time>)`,
+`relay_wait` marks it resolved. With `detail: "full"` it adds a line `CHECKS_FAILED: resolved: <reason> (relay_ack by …, <time>)`,
 and *Flagged jobs* in `relay_status` shows `(resolved: <reason>)` and `[resolved]`. An ack covers only what was raised
 before it: the job record keeps when a segment last raised each item (`flagAt`), so the same flag raised again by a
 later segment or wake of the job needs action again. Relay worker sessions (`RELAY_TAKEOVER` set) are refused.

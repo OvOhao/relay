@@ -83,7 +83,7 @@ test('every wake records when it was due, when it woke and how late, in the job 
   const id = jobId((await toolCall('relay_start', { task: 'launch', cwd: s.project, thread: 'exp', title: 'Exp' })).text);
   assert.match((await toolCall('relay_wait', { job_ids: [id], timeout_sec: WAIT_SEC })).text, /PARKED/);
   const due = jobs.read(id).wakeAt;
-  const done = await toolCall('relay_wait', { job_ids: [id], timeout_sec: WAIT_SEC });
+  const done = await toolCall('relay_wait', { detail: 'full', job_ids: [id], timeout_sec: WAIT_SEC });
   assert.match(done.text, /DONE/);
   const rec = jobs.read(id);
   assert.equal(rec.wakeLog.length, 1);
@@ -223,7 +223,7 @@ test('Settings › preventSleepForWakes: caffeinate -i -s -w <runner> from preve
     await until(() => jobs.read(id).state === 'parked' && jobs.read(id).keepAwake);
     const parked = jobs.read(id);
     assert.equal(parked.keepAwake.phase, 'before wake');
-    assert.match((await toolCall('relay_poll', { job_ids: [id] })).text, /Keeping the Mac awake for this job's wake \(caffeinate pid \d+/);
+    assert.match((await toolCall('relay_poll', { detail: 'full', job_ids: [id] })).text, /Keeping the Mac awake for this job's wake \(caffeinate pid \d+/);
     await until(() => jobs.read(id).state === 'done');
     const calls = fs.readFileSync(callsFile, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
     assert.ok(calls.length >= 2, JSON.stringify(calls));

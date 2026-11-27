@@ -197,7 +197,7 @@ test('a parked job whose session is full is handed off at its wake; poll shows "
   assert.match(parked.text, /PARKED/, parked.text);
   const rec = jobs.read(id);
   assert.equal(rec.context.tokens, 180000);
-  const done = await toolCall('relay_wait', { job_ids: [id], timeout_sec: WAIT_SEC });
+  const done = await toolCall('relay_wait', { detail: 'full', job_ids: [id], timeout_sec: WAIT_SEC });
   assert.match(done.text, new RegExp(`Job ${id} · DONE`), done.text);
   assert.match(done.text, /handed off \(1\)/);
   const inv = s.invocations();
@@ -211,7 +211,7 @@ test('a parked job whose session is full is handed off at its wake; poll shows "
   assert.equal(fin.handoffs, 1);
   assert.equal(fin.sessions[0].id, rec.sessionId);
   assert.ok(fin.sessions[0].note.endsWith(`job-${id}-1.md`));
-  const poll = await toolCall('relay_poll', { job_ids: [id] });
+  const poll = await toolCall('relay_poll', { detail: 'full', job_ids: [id] });
   assert.match(poll.text, /handed off \(1\)/);
 });
 
