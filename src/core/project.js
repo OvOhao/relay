@@ -202,6 +202,14 @@ function loadConfig(cwd) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return bad('it must hold one JSON object.');
   const config = { ...empty(), file, root };
 
+  for (const field of ['worker_skills', 'worker_plugins', 'worker_mcp']) {
+    if (!(field in raw)) continue;
+    if (!Array.isArray(raw[field]) || raw[field].some(name => typeof name !== 'string' || !/^[A-Za-z0-9_][A-Za-z0-9_.@-]*$/.test(name))) {
+      return bad(`${field} must be a list of names (letters, numbers, underscores, dots, @ or dashes).`);
+    }
+    config[field] = [...new Set(raw[field])];
+  }
+
   if (raw.rules_file != null && raw.rules_file !== '') {
     if (typeof raw.rules_file !== 'string') return bad('rules_file must be a path (a string).');
     const p = path.resolve(root, raw.rules_file);

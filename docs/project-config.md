@@ -20,6 +20,41 @@ A Markdown file whose content Relay appends to every worker's system prompt in t
 must follow. At most the first 20 KB are given; a longer file is cut, the worker is told where to read the rest, and the
 job's report says so. A missing file does not stop the job; its report says the rules could not be read.
 
+### `worker_skills`, `worker_plugins`, and `worker_mcp`
+
+These lists narrow the context of Claude worker jobs. Omit a field to keep its normal discovery behavior. An empty
+list selects none from that source. For example:
+
+```json
+{
+  "worker_skills": ["review"],
+  "worker_plugins": ["formatter@team"],
+  "worker_mcp": ["issues"]
+}
+```
+
+- Skills use the directory names in the account’s shared `skills/` folder that contain a `SKILL.md`. Relay passes
+  Claude Code’s `skillOverrides` setting with unlisted names set to `off`. Project skills and bundled skills have their own sources.
+- Plugins use full IDs from the account’s plugin installation registry or its `enabledPlugins` settings.
+  Relay passes `enabledPlugins: false` for each unlisted ID. Listing a disabled plugin preserves its existing setting.
+- MCP names come from the chosen account’s user and cwd-local registrations, plus servers in the cwd’s
+  `.mcp.json` approved by name for the cwd in that account. Relay starts Claude with `--strict-mcp-config --mcp-config <file>`.
+  The private temporary file contains the selected definitions and is removed when the worker exits.
+  These lists support registered server definitions. Cloud connectors and dynamically supplied plugin servers have no registration to copy.
+
+Relay checks the lists against the selected account before each Claude launch, including retries and handoffs.
+A malformed list or unknown name produces an error. Concurrent jobs use their own launch settings.
+
+### Global Claude rules
+
+Relay synchronizes the hub’s `CLAUDE.md` to `$CLAUDE_CONFIG_DIR/CLAUDE.md` by content. A cwd below the home
+directory also puts `~/.claude/CLAUDE.md` on the project ancestor path. When the hub and account copies match,
+Relay supplies the hub path in Claude Code’s `claudeMdExcludes` setting. Relay also checks `CLAUDE.md`,
+`.claude/CLAUDE.md`, and `CLAUDE.local.md` from cwd to the filesystem root for byte-identical copies.
+Files with different content remain available. Relay skips exclusions when the rules appear to contain an
+`@import`, since the same relative import can resolve to different files in two folders. The fake-CLI test checks the launch settings. The installed desktop schema describes these settings,
+but a real CLI memory-load trace is still needed to confirm which ancestor paths the installed version actually reads.
+
 ### `protected_paths`
 
 Globs no job may change: frozen plans, raw evidence, records of runs. Each entry is a pattern, or

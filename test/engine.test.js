@@ -118,3 +118,57 @@ test('parseReset handles the formats Claude Code prints', () => {
   assert.ok(looksLikeLimit("You've hit your weekly limit"));
   assert.ok(!looksLikeLimit('Context limit reached · /compact'));
 });
+
+test('Claude worker selects shared context per invocation on the same account', async () => {
+  const { store, engine, root, invocations } = sandbox({ a: ['ok'] }, ['a']);
+  const setup = require('../src/core/setup');
+  const project = require('../src/core/project');
+  const hub = setup.hubDir();
+  const dir = store.get('a').configDir;
+  for (const skill of ['one', 'two']) {
+    fs.mkdirSync(path.join(hub, 'skills', skill), { recursive: true });
+    fs.writeFileSync(path.join(hub, 'skills', skill, 'SKILL.md'), skill);
+  }
+  fs.writeFileSync(path.join(hub, 'CLAUDE.md'), 'global');
+  fs.writeFileSync(path.join(hub, 'settings.json'), JSON.stringify({ enabledPlugins: { 'one@market': true, 'two@market': true } }));
+  setup.prepareConfigDir(dir);
+  fs.writeFileSync(path.join(root, 'CLAUDE.md'), 'global');
+  fs.writeFileSync(path.join(root, 'CLAUDE.local.md'), 'additional project rule');
+  fs.writeFileSync(path.join(dir, '.claude.json'), JSON.stringify({ mcpServers: { allowed: {}, other: {} } }));
+  fs.mkdirSync(path.join(root, '.relay'));
+  fs.writeFileSync(path.join(root, '.relay', 'project.json'), JSON.stringify({ worker_skills: ['one'], worker_plugins: ['two@market'], worker_mcp: ['allowed'] }));
+  const { config } = project.loadConfig(root);
+  await engine.send({ prompt: 'go', cwd: root, workerConfig: config });
+  await engine.send({ prompt: 'go', cwd: root });
+  const [filtered, ordinary] = invocations();
+  assert.deepEqual(filtered.settings.skillOverrides, { two: 'off' });
+  assert.deepEqual(filtered.settings.enabledPlugins, { 'one@market': false });
+  assert.deepEqual(filtered.settings.claudeMdExcludes, [hub, root].map(folder => path.join(folder, 'CLAUDE.md').split(path.sep).join('/')));
+  assert.equal(fs.readFileSync(path.join(dir, 'CLAUDE.md'), 'utf8'), 'global');
+  assert.equal(filtered.strictMcp, true);
+  assert.deepEqual(filtered.mcpNames, ['allowed']);
+  assert.equal(ordinary.strictMcp, false);
+  assert.equal(ordinary.settings.skillOverrides, undefined);
+  for (const field of ['worker_skills', 'worker_plugins', 'worker_mcp']) {
+    assert.throws(() => require('../src/core/worker-context')({ configDir: dir }, { [field]: ['typo'] }, root), new RegExp(field + '.*typo'));
+  }
+  const empty = require('../src/core/worker-context')({ configDir: dir }, { worker_mcp: [] }, root);
+  assert.deepEqual(JSON.parse(fs.readFileSync(empty.mcpFile)), { mcpServers: {} });
+  empty.cleanup();
+  assert.equal(fs.existsSync(empty.mcpFile), false);
+  fs.writeFileSync(path.join(hub, 'CLAUDE.md'), 'revised');
+  fs.utimesSync(path.join(hub, 'CLAUDE.md'), 1, 1);
+  setup.syncSharedFiles(dir);
+  assert.equal(fs.readFileSync(path.join(dir, 'CLAUDE.md'), 'utf8'), 'revised');
+  fs.unlinkSync(path.join(hub, 'CLAUDE.md'));
+  setup.syncSharedFiles(dir);
+  assert.equal(fs.existsSync(path.join(dir, 'CLAUDE.md')), false);
+  fs.writeFileSync(path.join(hub, 'CLAUDE.md'), 'hub rules');
+  setup.syncSharedFiles(dir);
+  fs.writeFileSync(path.join(dir, 'CLAUDE.md'), 'account rules');
+  fs.unlinkSync(path.join(hub, 'CLAUDE.md'));
+  setup.syncSharedFiles(dir);
+  assert.equal(fs.readFileSync(path.join(dir, 'CLAUDE.md'), 'utf8'), 'account rules');
+  fs.writeFileSync(path.join(root, '.relay', 'project.json'), '{"worker_skills":["../escape"]}');
+  assert.match(project.loadConfig(root).error, /worker_skills must be a list of names/);
+});

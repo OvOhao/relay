@@ -31,7 +31,7 @@ function sandboxSettings(hidePaths, { isolated = false } = {}) {
   };
 }
 
-function buildArgs({ sessionId, model, effort, permissionMode, allowedTools = [], deniedTools = [], appendSystemPrompt = '', extraArgs = [], hidePaths = [], isolated = false } = {}) {
+function buildArgs({ context, sessionId, model, effort, permissionMode, allowedTools = [], deniedTools = [], appendSystemPrompt = '', extraArgs = [], hidePaths = [], isolated = false } = {}) {
   const args = ['-p', '--output-format', 'stream-json', '--verbose'];
   if (permissionMode) args.push('--permission-mode', permissionMode);
   if (model) args.push('--model', model);
@@ -40,7 +40,15 @@ function buildArgs({ sessionId, model, effort, permissionMode, allowedTools = []
   if (allowedTools.length) args.push('--allowedTools', ...allowedTools); // the rules from Settings, one value each
   if (deniedTools.length) args.push('--disallowedTools', ...deniedTools); // and the ones workers may never use
   if (appendSystemPrompt) args.push('--append-system-prompt', appendSystemPrompt); // a task preset's background
-  if ((hidePaths && hidePaths.length) || isolated) args.push('--settings', JSON.stringify(sandboxSettings(hidePaths || [], { isolated })));
+  const settings = { ...context?.settings };
+  if (hidePaths?.length || isolated) Object.assign(settings, sandboxSettings(hidePaths || [], { isolated }));
+  if (Object.keys(settings).length) args.push('--settings', JSON.stringify(settings));
+  if (context?.mcpFile) {
+    if (extraArgs.some(arg => arg === '--mcp-config' || arg.startsWith('--mcp-config='))) {
+      throw new Error('worker_mcp conflicts with --mcp-config in Relay extra arguments.');
+    }
+    args.push('--strict-mcp-config', '--mcp-config', context.mcpFile);
+  }
   args.push(...extraArgs);
   return args;
 }
@@ -158,6 +166,6 @@ const readUsage = (acct, timeoutMs) => require('../usage').fetchUsage(acct, time
 const loginStatus = (acct, timeoutMs) => authStatus(acct, timeoutMs);
 
 module.exports = {
-  id, buildArgs, sandboxSettings, carrySession, ISOLATED_SETTINGS, ISOLATED_ENV, isolatedEnv, env, spawn, killTree, prepare, parseEvent, sessionIdFrom, limitFromEvent, resultFrom, outcome,
+  workerContext: require('../worker-context'), id, buildArgs, sandboxSettings, carrySession, ISOLATED_SETTINGS, ISOLATED_ENV, isolatedEnv, env, spawn, killTree, prepare, parseEvent, sessionIdFrom, limitFromEvent, resultFrom, outcome,
   detectLimit, detectAuth, readUsage, loginStatus, toolSummary, toolInput, contextTokens, contextWindowOf, contextWindows,
 };

@@ -885,7 +885,7 @@ async function runWorker({
     const roTools = { permissionMode: 'default', allowedTools: [...new Set([...allowedTools, ...(config.healthChecks || []).filter((c) => c && c.cmd).map((c) => `Bash(${String(c.cmd).trim()})`), ...wakeCmds.map((c) => `Bash(${c.trim()})`)])], deniedTools: [...new Set([...deniedTools, ...EDIT_TOOLS])] };
     // A Codex job's read-only phase (a lock-free wake check) runs read-only ('plan', no writable sandbox).
     const roCodex = { permissionMode: 'plan', allowedTools: [], deniedTools: [] };
-    const sendWork = (p) => { runItems = []; const perms = roPhase ? (codex ? roCodex : roTools) : { permissionMode, allowedTools, deniedTools }; return engine.send({ prompt: p, cwd, ...perms, appendSystemPrompt: systemText, hidePaths: hiddenAbs, isolated: isolatedJob, sandbox: roPhase ? null : codexSandbox, hidden: true }); };
+    const sendWork = (p) => { runItems = []; const perms = roPhase ? (codex ? roCodex : roTools) : { permissionMode, allowedTools, deniedTools }; return engine.send({ prompt: p, cwd, ...perms, workerConfig: config, appendSystemPrompt: systemText, hidePaths: hiddenAbs, isolated: isolatedJob, sandbox: roPhase ? null : codexSandbox, hidden: true }); };
     // Hands the thread to a new session: asks the old one for a handoff note (or builds one from what Relay kept),
     // saves it under Relay's home, and clears the session so the next send starts a new one.
     const handOff = async (reason, at) => {
@@ -901,7 +901,7 @@ async function runWorker({
       // a lost session (nowhere to resume it) cannot write a note: Relay builds one from the thread's reports and ledger
       // (so does a check that moved to another provider: the old session lives on the limited one)
       if (oldSid && reason !== 'lost' && reason !== 'provider' && !(signal && signal.aborted)) {
-        await engine.send({ prompt: HANDOFF_PROMPT, cwd, permissionMode: codex ? 'plan' : 'default', allowedTools: [], deniedTools: [...new Set([...deniedTools, ...EDIT_TOOLS])], appendSystemPrompt: systemText, hidePaths: hiddenAbs, isolated: isolatedJob, hidden: true });
+        await engine.send({ prompt: HANDOFF_PROMPT, cwd, permissionMode: codex ? 'plan' : 'default', allowedTools: [], deniedTools: [...new Set([...deniedTools, ...EDIT_TOOLS])], workerConfig: config, appendSystemPrompt: systemText, hidePaths: hiddenAbs, isolated: isolatedJob, hidden: true });
         if (engine.status !== 'error' && !engine.stopped) note = String(noteText || '').trim();
       }
       phase = 'work';

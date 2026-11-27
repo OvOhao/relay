@@ -10,7 +10,6 @@ const store = require('./store');
 const fslock = require('./fslock');
 
 const SHARED_DIRS = ['projects', 'skills', 'plugins', 'agents', 'commands'];
-const SHARED_FILES = ['CLAUDE.md'];
 
 const hubDir = () => process.env.RELAY_HUB || path.join(os.homedir(), '.claude');
 const accountDir = (name) => path.join(store.home(), 'accounts', name);
@@ -81,7 +80,7 @@ function workerSettings() {
 }
 
 // Bring a worker account's shared files up to date; cheap enough to call before every run. settings.json is compared
-// by content (so a change of the allowed commands applies at once); CLAUDE.md is copied when the hub's is newer.
+// by content (so a change of the allowed commands applies at once); CLAUDE.md is compared by content too.
 function syncSharedFiles(dir) {
   if (path.resolve(dir) === path.resolve(hubDir())) return; // the main login: its settings are yours, never rewritten
   const dst = path.join(dir, 'settings.json');
@@ -97,14 +96,23 @@ function syncSharedFiles(dir) {
       if (cur !== text && (Object.keys(want).length || cur !== null)) fslock.writeFileAtomic(dst, text);
     }
   } catch { /* the next run tries again */ }
-  for (const f of SHARED_FILES) {
-    const src = path.join(hubDir(), f);
-    const dst = path.join(dir, f);
-    try {
-      // atomically: several jobs on one account start at once, and a run must never read a half-copied file
-      if (!exists(dst) || fs.statSync(src).mtimeMs > fs.statSync(dst).mtimeMs) fslock.writeFileAtomic(dst, fs.readFileSync(src));
-    } catch { /* hub file absent: nothing to share */ }
+  const source = path.join(hubDir(), 'CLAUDE.md');
+  const copy = path.join(dir, 'CLAUDE.md');
+  const stamp = path.join(dir, '.relay-global-rules.sha256');
+  const digest = bytes => require('crypto').createHash('sha256').update(bytes).digest('hex');
+  let rules;
+  try { rules = fs.readFileSync(source); } catch (e) {
+    if (e.code !== 'ENOENT') throw e;
+    // A worker can have its own instructions when there is no hub file.
+    if (exists(stamp)) {
+      if (exists(copy) && digest(fs.readFileSync(copy)) === fs.readFileSync(stamp, 'utf8')) fs.rmSync(copy, { force: true });
+      fs.rmSync(stamp, { force: true });
+    }
+    return;
   }
+  if (!exists(copy) || !rules.equals(fs.readFileSync(copy))) fslock.writeFileAtomic(copy, rules);
+  const hash = digest(rules);
+  if (!exists(stamp) || fs.readFileSync(stamp, 'utf8') !== hash) fslock.writeFileAtomic(stamp, hash);
 }
 
 // Unlink the shared junctions first (removing the link, never its target), then the rest.
