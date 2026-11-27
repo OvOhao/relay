@@ -126,7 +126,7 @@ process.stdin.on('end', async () => {
   const ctxTokens = Number(process.env.FAKE_CONTEXT || 0);
   const usage = ctxTokens ? { input_tokens: 10, cache_creation_input_tokens: 0, cache_read_input_tokens: ctxTokens - 10, output_tokens: 50 } : undefined;
   const out = (o) => {
-    if (o.type === 'assistant' && usage) o = { ...o, message: { ...o.message, usage } };
+    if (o.type === 'assistant' && usage && !o.message.usage) o = { ...o, message: { ...o.message, usage } };
     // the run's token usage, as Claude Code's result event carries it (FAKE_NO_USAGE: none)
     if (o.type === 'result' && !o.usage && !process.env.FAKE_NO_USAGE) o = { ...o, usage: { input_tokens: 100, cache_creation_input_tokens: 0, cache_read_input_tokens: 400, output_tokens: 20 }, total_cost_usd: 0.01 };
     if (o.type === 'result' && ctxTokens) o = { ...o, modelUsage: { ...(process.env.FAKE_SIDE_WINDOW ? { 'side-model': { inputTokens: 3, contextWindow: Number(process.env.FAKE_SIDE_WINDOW) } } : {}), 'fake-model': { inputTokens: 10, contextWindow: Number(process.env.FAKE_CONTEXT_WINDOW || 200000) } } }; // FAKE_SIDE_WINDOW: a second model in the run
@@ -170,12 +170,28 @@ process.stdin.on('end', async () => {
   const [kind, arg] = behaviour.split(':');
   const result = (is_error, text) => out({ type: 'result', subtype: 'success', is_error, result: text, duration_ms: 5, num_turns: 1 });
 
+  // tool-round: one tool call, then the PostToolUse hooks from --settings run as the real CLI runs them (Relay's
+  // turn-boundary stop, backends/claude.js stopHook). {"continue":false} from one ends the run as Claude Code 2.1.323
+  // does (success, terminal_reason "hook_stopped"); otherwise the model goes on and finishes with its report.
   if (kind === 'tool-round') {
-    if (args[args.indexOf('--max-turns') + 1] !== '1') throw new Error('expected one bounded turn');
+    if (args.includes('--max-turns')) throw new Error('no bounded turns expected');
+    // FAKE_CONTEXT_START: a first session's size at its first model call (it grows to FAKE_CONTEXT by the tool call);
+    // a session started from a handoff note starts at FAKE_CONTEXT
+    const start = Number(process.env.FAKE_CONTEXT_START || 0);
+    if (start && !/Handoff from this thread's previous session/.test(prompt)) out({ type: 'assistant', message: { content: [{ type: 'text', text: 'starting' }], usage: { input_tokens: 10, cache_creation_input_tokens: 0, cache_read_input_tokens: start - 10, output_tokens: 5 } } });
     out({ type: 'assistant', message: { content: [{ type: 'tool_use', id: 'check', name: 'Bash', input: { command: 'check-parser' } }] } });
-    await sleep(30);
+    await sleep(150); // the engine reads the usage (and may arm the stop) while the tool runs
     out({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'check', is_error: true, content: 'Exit code 7' }] } });
-    out({ type: 'result', subtype: 'error_max_turns', is_error: true, num_turns: 1 });
+    const settings = args.includes('--settings') ? JSON.parse(args[args.indexOf('--settings') + 1]) : {};
+    const hooks = (settings.hooks?.PostToolUse || []).flatMap((m) => m.hooks || []);
+    let stop = false;
+    for (const h of hooks) {
+      const o = require('child_process').execFileSync('/bin/sh', ['-c', h.command], { encoding: 'utf8' }).trim();
+      try { if (o && JSON.parse(o).continue === false) stop = true; } catch { /* not JSON */ }
+    }
+    if (stop) { out({ type: 'result', subtype: 'success', is_error: false, result: '', stop_reason: 'tool_use', terminal_reason: 'hook_stopped', duration_ms: 5, num_turns: 2 }); return; }
+    out({ type: 'assistant', message: { content: [{ type: 'text', text: 'FAKE OK after the tool round' }] } });
+    result(false, 'FAKE OK after the tool round');
     return;
   }
   if (kind === 'ok') {

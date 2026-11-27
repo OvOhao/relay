@@ -303,7 +303,9 @@ test('read-only jobs: the same permissions on the leader (taking jobs) as on any
   const onLead = await ro('lead');
   const onW1 = await ro('w1');
   assert.deepEqual([onLead.account, onW1.account], ['lead', 'w1']);
-  for (const k of ['permissionMode', 'allowedTools', 'disallowedTools', 'settings', 'extra']) assert.deepEqual(onLead[k], onW1[k], `same ${k}`);
+  // every work run's settings carry Relay's turn-boundary stop hook, with a stop file of its own (backends/claude.js)
+  const noStop = (st) => st && JSON.parse(JSON.stringify(st).replace(/relay-stop-[0-9]+-[0-9a-f]+/g, 'relay-stop'));
+  for (const k of ['permissionMode', 'allowedTools', 'disallowedTools', 'settings', 'extra']) assert.deepEqual(k === 'settings' ? noStop(onLead[k]) : onLead[k], k === 'settings' ? noStop(onW1[k]) : onW1[k], `same ${k}`);
   assert.equal(onLead.permissionMode, 'default');
   for (const c of CHECKS) assert.ok(onLead.allowedTools.includes(`Bash(${c})`), `health check allowed: ${c}`);
   assert.match(onLead.prompt, /"default" permission mode, where nobody can approve a request/);

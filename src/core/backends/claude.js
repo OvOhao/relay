@@ -31,9 +31,19 @@ function sandboxSettings(hidePaths, { isolated = false } = {}) {
   };
 }
 
-function buildArgs({ context, singleTurn, sessionId, model, effort, permissionMode, allowedTools = [], deniedTools = [], appendSystemPrompt = '', extraArgs = [], hidePaths = [], isolated = false } = {}) {
+// Relay's turn-boundary stop (engine.js): a PostToolUse hook that ends the run once `stopFile` exists. It runs after
+// each tool call has finished, so the run never stops inside a tool call; with parallel calls all of them finish first.
+// Live probe (2.1.323): `{"continue":false}` from it ends the run with a success result whose terminal_reason is
+// "hook_stopped" (stop_reason "tool_use"), the tool results are in the session, and a --resume continues from there.
+// The hook also writes `<stopFile>.fired`, so a stop by the user's own hooks is not mistaken for Relay's.
+const shq = (s) => `'${String(s).replace(/'/g, `'\\''`)}'`;
+const STOP_JSON = JSON.stringify({ continue: false, stopReason: 'Relay: the session reached its context cap; the work continues in a new session.' });
+function stopHook(stopFile) {
+  return { matcher: '*', hooks: [{ type: 'command', command: `if [ -f ${shq(stopFile)} ]; then touch ${shq(`${stopFile}.fired`)}; printf '%s' ${shq(STOP_JSON)}; fi; exit 0` }] };
+}
+
+function buildArgs({ context, stopFile, sessionId, model, effort, permissionMode, allowedTools = [], deniedTools = [], appendSystemPrompt = '', extraArgs = [], hidePaths = [], isolated = false } = {}) {
   const args = ['-p', '--output-format', 'stream-json', '--verbose'];
-  if (singleTurn) args.push('--max-turns', '1');
   if (permissionMode) args.push('--permission-mode', permissionMode);
   if (model) args.push('--model', model);
   if (effort) args.push('--effort', effort);
@@ -43,6 +53,7 @@ function buildArgs({ context, singleTurn, sessionId, model, effort, permissionMo
   if (appendSystemPrompt) args.push('--append-system-prompt', appendSystemPrompt); // a task preset's background
   const settings = { ...context?.settings };
   if (hidePaths?.length || isolated) Object.assign(settings, sandboxSettings(hidePaths || [], { isolated }));
+  if (stopFile) settings.hooks = { ...settings.hooks, PostToolUse: [...(settings.hooks?.PostToolUse || []), stopHook(stopFile)] };
   if (Object.keys(settings).length) args.push('--settings', JSON.stringify(settings));
   if (context?.mcpFile) {
     if (extraArgs.some(arg => arg === '--mcp-config' || arg.startsWith('--mcp-config='))) {
@@ -168,6 +179,6 @@ const readUsage = (acct, timeoutMs) => require('../usage').fetchUsage(acct, time
 const loginStatus = (acct, timeoutMs) => authStatus(acct, timeoutMs);
 
 module.exports = {
-  workerContext: require('../worker-context'), id, buildArgs, sandboxSettings, carrySession, ISOLATED_SETTINGS, ISOLATED_ENV, isolatedEnv, env, spawn, killTree, prepare, parseEvent, sessionIdFrom, limitFromEvent, resultFrom, outcome,
+  workerContext: require('../worker-context'), id, buildArgs, stopHook, sandboxSettings, carrySession, ISOLATED_SETTINGS, ISOLATED_ENV, isolatedEnv, env, spawn, killTree, prepare, parseEvent, sessionIdFrom, limitFromEvent, resultFrom, outcome,
   detectLimit, detectAuth, readUsage, loginStatus, toolSummary, toolInput, contextTokens, contextWindowOf, contextWindows,
 };

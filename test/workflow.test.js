@@ -169,7 +169,9 @@ test('isolated: no ledger in the prompt, Read deny rules for hide_paths and Rela
     assert.ok(inv.disallowedTools.includes(rule), `${rule} in ${inv.disallowedTools}`);
   }
   // Read deny rules do not stop shell commands: the bash sandbox denies reading the same paths (globs expanded)
-  assert.equal(normal.ok && s.invocations()[0].settings, null, 'no sandbox for a job without hidden paths');
+  assert.ok(normal.ok);
+  assert.equal(s.invocations()[0].settings.sandbox, undefined, 'no sandbox for a job without hidden paths');
+  assert.deepEqual(Object.keys(s.invocations()[0].settings), ['hooks'], 'only Relay\'s turn-boundary stop hook');
   const sb = inv.settings && inv.settings.sandbox;
   assert.ok(sb && sb.enabled && sb.failIfUnavailable && sb.allowUnsandboxedCommands === false, JSON.stringify(inv.settings));
   assert.deepEqual(sb.network, { allowedDomains: ['*'] });

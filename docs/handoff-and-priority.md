@@ -15,10 +15,20 @@ event names; the largest reported when that model is not listed; otherwise the s
 and, for background jobs, in the job record.
 
 **Proactive handoff.** The threshold is the smaller of `handoffAt × contextWindow` and
-`handoffAtTokens` (defaults 70% and 160000 tokens). Relay checks before resuming and after each
-Claude tool round. Claude work runs use the CLI's one-turn limit. When tools finish and the CLI
-reports its turn limit, Relay resumes the same session below threshold or hands off at threshold.
-A completed final report or park ends the segment normally. Settings in the panel and
+`handoffAtTokens` (defaults 70% and 160000 tokens). Relay checks before resuming and, during a Claude
+run, on every context reading the stream gives (each model call). Every Claude work run carries a `PostToolUse` hook
+(`--settings`; `backends/claude.js` `stopHook`) that does nothing until Relay writes the run's stop file. Relay
+writes it once the session is at the threshold; the hook then ends the run after the tool calls in progress have
+finished (parallel calls included) and their results are in the session, so a run is never cut inside a tool call.
+Live probe (Claude Code 2.1.323): the run ends with a success result whose `terminal_reason` is `hook_stopped`,
+and `--resume` continues from the tool results. Relay then asks that session for its handoff note and continues in
+a new one. Below the threshold nothing happens: no extra CLI restarts, and background tasks (`run_in_background`)
+behave as without Relay. (A `--max-turns 1` run per tool round was tried first and dropped: the CLI waits for
+the worker's background tasks before it exits, so a worker that starts a server in the background and tests it in
+the next turn would hang.) A stop by the user's own hooks is not taken for Relay's (the hook writes a `.fired`
+marker). A fresh session whose first reading is already at the threshold is not stopped again, so a handoff note
+that alone fills it cannot start a loop of handoffs. Until a first run's result names the model's window, the
+percentage uses `contextWindow`. A completed final report or park ends the segment normally. Settings in the panel and
 `settings.json` accept positive whole numbers for the absolute limit.
 
 1. Relay sends the old session one short prompt (`RELAY_HANDOFF`, permission mode `default` with every edit tool denied; Codex: `plan`) asking for a

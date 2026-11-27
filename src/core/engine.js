@@ -99,13 +99,13 @@ async function runOnce(acct, opts, onEvent, setChild) {
 }
 
 // sandbox: a write-capable Codex run's sandbox ({ write, readOnly, network }; see backends/codex.js); other backends ignore it.
-function spawnRun(backend, acct, { prompt, cwd, sessionId, workerConfig, recoveryPaths, checkTurn, extraArgs, allowedTools = [], deniedTools = [], appendSystemPrompt = '', permissionMode, model, effort, hidePaths = [], isolated = false, sandbox = null }, onEvent, setChild) {
+function spawnRun(backend, acct, { prompt, cwd, sessionId, workerConfig, recoveryPaths, stopFile, extraArgs, allowedTools = [], deniedTools = [], appendSystemPrompt = '', permissionMode, model, effort, hidePaths = [], isolated = false, sandbox = null }, onEvent, setChild) {
   return new Promise((resolve, reject) => {
     backend.prepare(acct);
     const context = backend.workerContext?.(acct, workerConfig, cwd);
     let child;
     try {
-      const args = backend.buildArgs({ context, recoveryPaths, singleTurn: !!checkTurn, sessionId, model, effort, permissionMode, allowedTools, deniedTools, appendSystemPrompt, extraArgs, cwd, hidePaths, isolated, sandbox });
+      const args = backend.buildArgs({ context, recoveryPaths, stopFile, sessionId, model, effort, permissionMode, allowedTools, deniedTools, appendSystemPrompt, extraArgs, cwd, hidePaths, isolated, sandbox });
       // an isolated job: the backend's own switches for it (Claude: auto memory off), if it has any
       const isoEnv = isolated && typeof backend.isolatedEnv === 'function' ? backend.isolatedEnv() : {};
       child = backend.spawn(args, { cwd: cwd || undefined, env: backend.env(acct, { RELAY_TAKEOVER: '1', ...isoEnv }), stdio: ['pipe', 'pipe', 'pipe'], group: true });
@@ -527,19 +527,6 @@ class Engine extends EventEmitter {
   }
 
   async _loop({ prompt, cwd, permissionMode, workerConfig, recoveryPaths, checkTurn, extraArgs, allowedTools, deniedTools, appendSystemPrompt, hidePaths = [], isolated = false, sandbox = null }) {
-    let remainingTurns = Infinity;
-    if (checkTurn) {
-      // The CLI stops after each tool round. Preserve a user's smaller overall turn budget across resumes.
-      const args = [];
-      for (let i = 0; i < extraArgs.length; i++) {
-        const arg = extraArgs[i];
-        if (arg !== '--max-turns' && !arg.startsWith('--max-turns=')) { args.push(arg); continue; }
-        const value = Number(arg === '--max-turns' ? extraArgs[++i] : arg.slice('--max-turns='.length));
-        if (!Number.isSafeInteger(value) || value < 1) throw new Error('--max-turns requires a positive whole number.');
-        remainingTurns = value;
-      }
-      extraArgs = args;
-    }
     let next = prompt;
     let preferred = this.account;
     let busySince = 0;
@@ -612,21 +599,40 @@ class Engine extends EventEmitter {
         be.parseEvent(ev, acct, ctx).forEach((it) => this._push(it));
       };
       onEvent.preflight = (a, pf) => this.emit('preflight', { account: a.name, ok: !!pf.ok, code: pf.code || null, text: pf.text || '' });
+      // The turn-boundary stop (checkTurn; Claude only): the run gets a PostToolUse hook that stops it once this file
+      // exists (backends/claude.js stopHook). The file is written as soon as checkTurn() says so, so the run ends after
+      // the tool round in progress has finished and its results are in the session, never inside a tool call, and with
+      // no extra CLI restarts below the cap. Background tasks the worker started are not cut: the CLI waits for them.
+      const stopFile = checkTurn && backend.id === 'claude' ? path.join(require('os').tmpdir(), `relay-stop-${process.pid}-${newToken()}`) : null;
+      let armed = false;
+      const arm = () => {
+        if (!stopFile || armed) return;
+        let due = false;
+        try { due = !!checkTurn(); } catch { due = false; }
+        if (!due) return;
+        armed = true;
+        try { fs.writeFileSync(stopFile, ''); } catch { armed = false; }
+      };
+      const runEvent = (ev, be) => { onEvent(ev, be); arm(); };
+      runEvent.preflight = onEvent.preflight;
       let out;
-      do {
+      let fired = false;
+      try {
+        arm(); // already at the cap when it starts (a resumed session): stop after its first tool round
         out = await runOnce(
           acct,
-          { prompt: next, cwd, sessionId: this.sessionId, workerConfig, recoveryPaths, checkTurn, extraArgs, allowedTools, deniedTools, appendSystemPrompt, permissionMode, model, effort: this.effort || '', hidePaths, isolated, sandbox },
-          onEvent,
-          (c) => { this.child = c; if (c && c.pid) this.emit('child', c.pid); },
+          { prompt: next, cwd, sessionId: this.sessionId, workerConfig, recoveryPaths, stopFile, extraArgs, allowedTools, deniedTools, appendSystemPrompt, permissionMode, model, effort: this.effort || '', hidePaths, isolated, sandbox },
+          runEvent,
+          (c) => { this.child = c; if (c && c.pid) this.emit('child', c.pid); }, // the model client's pid: core/localcompute.js
         );
-        this.sessionId = out.sid || this.sessionId;
-        if (this.stopped) return;
-        if (!checkTurn || out.code !== 'max_turns' || !this.sessionId) break;
-        if (--remainingTurns <= 0) break;
-        if (checkTurn()) return 'turn_limit';
-        next = 'Continue the task from the tool results in this session.';
-      } while (!this.stopped);
+      } finally {
+        fired = !!stopFile && fs.existsSync(`${stopFile}.fired`);
+        if (stopFile) for (const p of [stopFile, `${stopFile}.fired`]) { try { fs.rmSync(p, { force: true }); } catch { /* tmp */ } }
+      }
+      this.sessionId = out.sid || this.sessionId;
+      if (this.stopped) return;
+      // stopped by Relay's hook (not the worker's own end, nor a user hook): the session continues elsewhere
+      if (fired && out.kind === 'done' && this.sessionId && (out.result?.terminal_reason === 'hook_stopped' || out.result?.stop_reason === 'tool_use')) return 'turn_limit';
 
       if (out.kind === 'done') return;
       // The CLI did not find the session although it was carried (or another copy was written meanwhile): carry it

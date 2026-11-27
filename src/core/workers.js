@@ -849,7 +849,9 @@ async function runWorker({
     engine.on('item', (it) => {
       if (it.kind === 'context') {
         if (phase !== 'work') return; // the handoff note call's numbers belong to the old session
-        if (it.tokens) ctx.tokens = it.tokens;
+        // ctx.at: the session's last model call (Codex reports no separate event for it); ctx.base: its first size in
+        // this run, so a session that is already at the cap when it starts is not stopped again and again (see sendWork)
+        if (it.tokens) { ctx.tokens = it.tokens; ctx.at = Date.now(); if (ctx.base == null) ctx.base = it.tokens; }
         if (it.window) ctx.window = (it.windows && modelUsed && it.windows[modelUsed]) || it.window; // the session's model, else the largest
         return;
       }
@@ -940,10 +942,13 @@ async function runWorker({
       runItems = [];
       const perms = roPhase ? (codex ? roCodex : roTools) : { permissionMode, allowedTools, deniedTools };
       while (!signal?.aborted) {
+        const fresh = !engine.sessionId;
         const turn = await engine.send({
           prompt, cwd, ...perms, workerConfig: config, recoveryPaths,
           allowedTools: codex ? perms.allowedTools : [...perms.allowedTools, ...recoveryPaths.map(p => project.absRule('Read', p))],
-          checkTurn: codex ? null : () => atCap(ctx),
+          // Stop at the next tool-round boundary once the session is at the cap; not a fresh session that started at
+          // or above it (its handoff note and task alone fill it), which would otherwise hand off in a loop
+          checkTurn: codex ? null : () => atCap(ctx) && !(fresh && ctx.base != null && atCap({ ...ctx, tokens: ctx.base })),
           appendSystemPrompt: systemText, hidePaths: hiddenAbs, isolated: isolatedJob, sandbox: roPhase ? null : codexSandbox, hidden: true,
         });
         if (turn !== 'turn_limit' || engine.stopped || signal?.aborted) return;

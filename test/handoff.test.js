@@ -20,7 +20,7 @@ function sandbox(plan = {}, { minuteMs = 200 } = {}) {
     FAKE_PLAN: JSON.stringify(plan), RELAY_CLAUDE_CMD: JSON.stringify([process.execPath, FAKE_CLAUDE]),
     RELAY_TICK: '0.05', RELAY_SLACK: '0', RELAY_PARK_MINUTE_MS: String(minuteMs), RELAY_PARK_STEP_MS: '100',
   });
-  for (const k of ['RELAY_TAKEOVER', 'FAKE_DELAY_MS', 'FAKE_REPORT', 'FAKE_TOOLS', 'FAKE_CONTEXT', 'FAKE_CONTEXT_WINDOW', 'FAKE_SIDE_WINDOW', 'FAKE_HANDOFF_FAIL', 'FAKE_TRANSCRIPTS', 'RELAY_MAX_WAKES']) delete process.env[k];
+  for (const k of ['RELAY_TAKEOVER', 'FAKE_DELAY_MS', 'FAKE_REPORT', 'FAKE_TOOLS', 'FAKE_CONTEXT', 'FAKE_CONTEXT_WINDOW', 'FAKE_SIDE_WINDOW', 'FAKE_HANDOFF_FAIL', 'FAKE_TRANSCRIPTS', 'FAKE_CONTEXT_START', 'RELAY_MAX_WAKES']) delete process.env[k];
   fs.mkdirSync(process.env.FAKE_STATE, { recursive: true });
   fs.mkdirSync(process.env.RELAY_HUB, { recursive: true });
   const project = path.join(root, 'project');
@@ -231,13 +231,18 @@ test('the context window is the session model\'s, not a larger one another model
 test('a tool round completes before a mid-run handoff at the absolute cap', async () => {
   for (const [tokens, isolated] of [[159999, false], [160000, false], [160001, true]]) {
     const s = sandbox({ w1: ['tool-round', 'ok'] });
-    Object.assign(process.env, { FAKE_TRANSCRIPTS: '1', FAKE_CONTEXT: String(tokens), FAKE_CONTEXT_WINDOW: '1000000' });
+    // a first run learns its window only from its result event: until then the contextWindow setting counts
+    s.store.saveSettings({ contextWindow: 1000000 });
+    Object.assign(process.env, { FAKE_TRANSCRIPTS: '1', FAKE_CONTEXT: String(tokens), FAKE_CONTEXT_START: '20000', FAKE_CONTEXT_WINDOW: '1000000' });
     const out = await workers().runWorker({ task: 'check parser', cwd: s.project, thread: 'parser', isolated });
     assert.ok(out.ok, out.text);
     const inv = s.invocations();
+    // the stop is a PostToolUse hook, armed only at the cap: no --max-turns, no CLI restart below it
+    assert.ok(inv.every(i => !(i.extra || []).includes('--max-turns')));
+    assert.ok(inv[0].settings.hooks.PostToolUse.length, 'the stop hook is in the run\'s settings');
     if (tokens < 160000) {
-      assert.deepEqual(inv.map(i => i.behaviour), ['tool-round', 'ok']);
-      assert.ok(inv[1].resume);
+      assert.deepEqual(inv.map(i => i.behaviour), ['tool-round']);
+      assert.match(out.text, /FAKE OK after the tool round/);
     } else {
       assert.deepEqual(inv.map(i => i.behaviour), ['tool-round', 'handoff', 'ok']);
       const [old] = memory().getThread(s.project, 'parser').sessions;
@@ -306,4 +311,33 @@ test('a cold parked job keeps its recovery plan and wake mode in the job record'
   assert.equal(event.contextTokens, 90000);
   assert.deepEqual(s.invocations().map(i => i.behaviour), ['park:5', 'ok']);
   assert.ok(s.invocations()[1].prompt.includes(job.parkCheck));
+});
+
+test('a fresh session that starts at the cap is not stopped again (no handoff loop); a user hook stop is not Relay\'s', async () => {
+  const s = sandbox({ w1: ['tool-round', 'tool-round'] });
+  Object.assign(process.env, { FAKE_TRANSCRIPTS: '1', FAKE_CONTEXT: '170000', FAKE_CONTEXT_START: '20000', FAKE_CONTEXT_WINDOW: '1000000' });
+  const out = await workers().runWorker({ task: 'check parser', cwd: s.project, thread: 'loop' });
+  assert.ok(out.ok, out.text);
+  assert.deepEqual(s.invocations().map(i => i.behaviour), ['tool-round', 'handoff', 'tool-round']);
+  assert.match(out.text, /FAKE OK after the tool round/);
+  assert.equal(memory().getThread(s.project, 'loop').handoffs, 1);
+});
+
+test('the stop hook only fires once Relay has written its stop file', () => {
+  const { stopHook, buildArgs } = require(`${SRC}/core/backends/claude`);
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "relay stop '"));
+  const f = path.join(dir, 'stop');
+  const run = () => require('child_process').execFileSync('/bin/sh', ['-c', stopHook(f).hooks[0].command], { encoding: 'utf8' });
+  assert.equal(run(), '');
+  assert.ok(!fs.existsSync(`${f}.fired`));
+  fs.writeFileSync(f, '');
+  assert.equal(JSON.parse(run()).continue, false);
+  assert.ok(fs.existsSync(`${f}.fired`));
+  const args = buildArgs({ stopFile: f, isolated: true, hidePaths: [] });
+  const settings = JSON.parse(args[args.indexOf('--settings') + 1]);
+  assert.equal(settings.hooks.PostToolUse.length, 1);
+  assert.equal(settings.autoMemoryEnabled, false, 'other settings are kept');
+  assert.ok(!args.includes('--max-turns'));
+  assert.ok(!buildArgs({}).includes('--settings'), 'no hook without a stop file');
+  fs.rmSync(dir, { recursive: true, force: true });
 });
