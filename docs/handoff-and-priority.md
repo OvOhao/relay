@@ -161,7 +161,8 @@ health check) and under their cap, the pick (`engine._pick`, `pickOrder`) takes:
 5. the least recently used, then registry order.
 
 **Pausing a worker.** Switch off “Takes jobs” (接任务) on its account card, or run
-`node src/cli.js takes-jobs <name> off`. Running jobs finish. New jobs and wakes use another
+`node src/cli.js takes-jobs <name> off`. Running jobs finish there, including their later sends (a handoff
+note, a write phase, a retry), even when every account is paused. New jobs and wakes use another
 account of the same provider. If every account is paused, background jobs wait in the worker queue.
 Switch the account back on in the panel or with `node src/cli.js takes-jobs <name> on`.
 The panel API accepts `POST /api/accounts/takes-jobs` with `{"name":"<account>","on":false}`

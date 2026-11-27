@@ -211,6 +211,36 @@ test('a paused worker is skipped even when pinned, and the CLI validates changes
   assert.equal(s.job({ pinned: 'a' }), 'a');
 });
 
+test('a pause stops new jobs only: a run already on the account keeps it for its later sends, even with every worker paused', async () => {
+  const s = sandbox([['a'], ['b']]);
+  const { Engine } = require(`${SRC}/core/engine`);
+  const e = new Engine();
+  e.filter = (x) => s.store.isWorker(x);
+  e.maxPerAccount = s.store.jobsPerWorker();
+  await e.send({ prompt: 'work', cwd: s.root, hidden: true });
+  const first = e.account;
+  assert.ok(['a', 'b'].includes(first), 'the first send ran on a worker');
+  const other = first === 'a' ? 'b' : 'a';
+  s.store.setTakesJobs(first, false);
+  assert.equal(s.job(), other, 'a new job goes to the other worker');
+  release();
+  await e.send({ prompt: 'note', cwd: s.root, hidden: true });
+  assert.equal(e.account, first, 'the running job\'s next send stays on its paused account');
+  s.store.setTakesJobs(other, false);
+  assert.equal(s.job(), 'BUSY', 'every worker paused: a new job waits');
+  release();
+  await e.send({ prompt: 'again', cwd: s.root, hidden: true });
+  assert.equal(e.account, first, 'and the running job still continues there');
+  assert.equal(e.allPaused, false);
+  const fresh = new Engine();
+  fresh.filter = (x) => s.store.isWorker(x);
+  fresh.maxPerAccount = s.store.jobsPerWorker();
+  fresh.account = first; // a wake that would prefer it: a new engine holds nothing
+  assert.equal(typeof fresh._pick(first), 'symbol', 'BUSY: it waits as paused');
+  assert.equal(fresh.allPaused, true);
+  fresh._unreserve();
+});
+
 test('a limited worker card shows the reset alongside its accessible takes-jobs switch', () => {
   const src = fs.readFileSync(path.join(__dirname, '..', 'ui', 'app.js'), 'utf8');
   const ctx = {

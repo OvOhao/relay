@@ -179,6 +179,7 @@ class Engine extends EventEmitter {
     this.items = [];
     this.sessionId = null;
     this.account = null;
+    this.heldAccount = null; // the account this run started on: its later sends may stay there after it is paused
     this.waitingUntil = null;
     this.stopped = false;
     this.child = null;
@@ -268,7 +269,8 @@ class Engine extends EventEmitter {
       this.accepts = pinnedReady ? [this.pinned] : accounts.map((x) => x.name);
       this.pinnedWait = pinnedReady ? this.pinned : null;
       const workers = registry.filter((x) => providerOf(x) === this.provider && store.isWorker(x) && !x.needsLogin);
-      this.allPaused = max != null && workers.length > 0 && workers.every((x) => !store.acceptsJobs(x));
+      // nothing this run may use, only because every worker of its provider is paused (not a run already on one)
+      this.allPaused = max != null && !accounts.length && workers.length > 0 && workers.every((x) => !store.acceptsJobs(x));
       if (this.allPaused) {
         this.accepts = workers.map((x) => x.name);
         return this._wait(0);
@@ -434,8 +436,10 @@ class Engine extends EventEmitter {
   // carried to another account (sessionHomes, until homeDeadline): only the accounts that already see it.
   _accepts(x) {
     const homeOk = !this.sessionHomes || Date.now() >= (this.homeDeadline || 0) || this.sessionHomes.has(x.name);
-    // Takeover sessions can use the desktop login independently of its worker switch.
-    const eligible = store.acceptsJobs(x) || (x.desktop && this.maxPerAccount == null);
+    // Takeover sessions can use the desktop login independently of its worker switch. A run that already started on an
+    // account keeps it for its later sends (handoff note, write phase, retry) after the account is paused: a pause only
+    // stops new jobs, wakes and failovers going there.
+    const eligible = store.acceptsJobs(x) || (x.desktop && this.maxPerAccount == null) || x.name === this.heldAccount;
     return eligible && (!this.filter || this.filter(x)) && providerOf(x) === this.provider && homeOk;
   }
 
@@ -582,6 +586,7 @@ class Engine extends EventEmitter {
       }
       preferred = acct.name;
       this.account = acct.name; // _pick already marked it used, under the pick lock
+      this.heldAccount = acct.name;
       this.emit('state', this.snapshot());
 
       if (this.prepare) await this.prepare(acct, this.sessionId);
