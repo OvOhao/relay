@@ -20,7 +20,7 @@ function sandbox(plan = {}, { minuteMs = 200 } = {}) {
     FAKE_PLAN: JSON.stringify(plan), RELAY_CLAUDE_CMD: JSON.stringify([process.execPath, FAKE_CLAUDE]),
     RELAY_TICK: '0.05', RELAY_SLACK: '0', RELAY_PARK_MINUTE_MS: String(minuteMs), RELAY_PARK_STEP_MS: '100',
   });
-  for (const k of ['RELAY_TAKEOVER', 'FAKE_DELAY_MS', 'FAKE_REPORT', 'FAKE_TOOLS', 'FAKE_CONTEXT', 'FAKE_CONTEXT_WINDOW', 'FAKE_SIDE_WINDOW', 'FAKE_HANDOFF_TOOL', 'FAKE_HANDOFF_LONG', 'FAKE_HANDOFF_FAIL', 'FAKE_TRANSCRIPTS', 'FAKE_CONTEXT_START', 'RELAY_MAX_WAKES']) delete process.env[k];
+  for (const k of ['RELAY_TAKEOVER', 'FAKE_DELAY_MS', 'FAKE_REPORT', 'FAKE_TOOLS', 'FAKE_CONTEXT', 'FAKE_CONTEXT_WINDOW', 'FAKE_SIDE_WINDOW', 'FAKE_HANDOFF_TOOL', 'FAKE_HANDOFF_TOOL_RUNS', 'FAKE_HANDOFF_LONG', 'FAKE_HANDOFF_FAIL', 'FAKE_TRANSCRIPTS', 'FAKE_CONTEXT_START', 'RELAY_MAX_WAKES']) delete process.env[k];
   fs.mkdirSync(process.env.FAKE_STATE, { recursive: true });
   fs.mkdirSync(process.env.RELAY_HUB, { recursive: true });
   const project = path.join(root, 'project');
@@ -340,6 +340,11 @@ test('the stop hook only fires once Relay has written its stop file', () => {
   assert.equal(settings.autoMemoryEnabled, false, 'other settings are kept');
   assert.ok(!args.includes('--max-turns'));
   assert.ok(!buildArgs({}).includes('--settings'), 'no hook without a stop file');
+  // noTools: a PreToolUse hook that denies every call, before the user's own PreToolUse hooks
+  const nt = JSON.parse((a => a[a.indexOf('--settings') + 1])(buildArgs({ noTools: true, context: { settings: { hooks: { PreToolUse: [{ matcher: 'Bash', hooks: [] }] } } } })));
+  assert.equal(nt.hooks.PreToolUse.length, 2);
+  const deny = JSON.parse(require('child_process').execFileSync('/bin/sh', ['-c', nt.hooks.PreToolUse[0].hooks[0].command], { encoding: 'utf8' }));
+  assert.equal(deny.hookSpecificOutput.permissionDecision, 'deny');
   fs.rmSync(dir, { recursive: true, force: true });
 });
 
@@ -362,12 +367,29 @@ test('a continuation bounds long notes and tasks and preserves full task access'
   const note = fs.readFileSync(out.meta.sessions[0].note, 'utf8');
   assert.ok(note.length <= 8000);
   assert.match(note, /## Recovery index/);
+  // the section left out is kept in full on disk, and the continuation may read it
+  const full = note.match(/Full handoff note \(some sections are left out below\): (.+)/)[1];
+  assert.match(fs.readFileSync(full, 'utf8'), /oversized section/);
+  assert.ok(fresh.allowedTools.some((r) => r.includes(full)), 'readable by the new session');
   assert.ok(out.meta.handoffMetrics.intervals[0].calls > 0);
 });
 
-test('a handoff turn that calls a tool uses the Relay fallback', async () => {
+test('a handoff turn refuses every tool call before it runs (PreToolUse deny), with the work turn\'s tools; its note is kept', async () => {
   const s = sandbox({ w1: ['tool-round', 'ok'] });
   Object.assign(process.env, { FAKE_CONTEXT: '160000', FAKE_CONTEXT_START: '20000', FAKE_HANDOFF_TOOL: '1' });
+  const out = await workers().runWorker({ task: 'fix parser', cwd: s.project });
+  const [work, handoff, fresh] = s.invocations();
+  for (const key of ['permissionMode', 'allowedTools', 'disallowedTools']) assert.deepEqual(handoff[key], work[key], `${key}: same as the work turn (the prompt cache matches)`);
+  assert.ok(!(work.settings?.hooks?.PreToolUse), 'the work turn has no deny hook');
+  assert.equal(handoff.settings.hooks.PreToolUse[0].matcher, '*');
+  assert.ok(!fs.existsSync(path.join(process.env.FAKE_STATE, 'handoff-tool-ran')), 'the tool did not run');
+  assert.equal(out.meta.sessions[0].noteBy, 'worker');
+  assert.match(fresh.prompt, /FAKE HANDOFF NOTE/);
+});
+
+test('a handoff turn whose tool call ran anyway (not refused) uses the Relay fallback', async () => {
+  const s = sandbox({ w1: ['tool-round', 'ok'] });
+  Object.assign(process.env, { FAKE_CONTEXT: '160000', FAKE_CONTEXT_START: '20000', FAKE_HANDOFF_TOOL: '1', FAKE_HANDOFF_TOOL_RUNS: '1' });
   const out = await workers().runWorker({ task: 'fix parser', cwd: s.project });
   assert.equal(out.meta.sessions[0].noteBy, 'relay');
   assert.doesNotMatch(s.invocations()[2].prompt, /FAKE HANDOFF NOTE/);

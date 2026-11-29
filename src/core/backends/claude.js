@@ -42,7 +42,14 @@ function stopHook(stopFile) {
   return { matcher: '*', hooks: [{ type: 'command', command: `if [ -f ${shq(stopFile)} ]; then touch ${shq(`${stopFile}.fired`)}; printf '%s' ${shq(STOP_JSON)}; fi; exit 0` }] };
 }
 
-function buildArgs({ context, stopFile, sessionId, model, effort, permissionMode, allowedTools = [], deniedTools = [], appendSystemPrompt = '', extraArgs = [], hidePaths = [], isolated = false } = {}) {
+// The handoff note turn (noTools): a PreToolUse hook refuses every tool call before it runs, in any permission mode.
+// The turn keeps the work turns' tool list and flags (hooks are not part of the prompt), so the session's prompt cache
+// still matches: live probe (2.1.332, haiku), cache writes 142 tokens with the hook vs 24.5k with a narrower tool list.
+const NO_TOOLS_REASON = 'Relay handoff turn: tools are disabled. Write the handoff note only.';
+const NO_TOOLS_JSON = JSON.stringify({ hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: NO_TOOLS_REASON } });
+const noToolsHook = () => ({ matcher: '*', hooks: [{ type: 'command', command: `printf '%s' ${shq(NO_TOOLS_JSON)}; exit 0` }] });
+
+function buildArgs({ context, stopFile, noTools = false, sessionId, model, effort, permissionMode, allowedTools = [], deniedTools = [], appendSystemPrompt = '', extraArgs = [], hidePaths = [], isolated = false } = {}) {
   const args = ['-p', '--output-format', 'stream-json', '--verbose'];
   if (permissionMode) args.push('--permission-mode', permissionMode);
   if (model) args.push('--model', model);
@@ -53,6 +60,7 @@ function buildArgs({ context, stopFile, sessionId, model, effort, permissionMode
   if (appendSystemPrompt) args.push('--append-system-prompt', appendSystemPrompt); // a task preset's background
   const settings = { ...context?.settings };
   if (hidePaths?.length || isolated) Object.assign(settings, sandboxSettings(hidePaths || [], { isolated }));
+  if (noTools) settings.hooks = { ...settings.hooks, PreToolUse: [noToolsHook(), ...(settings.hooks?.PreToolUse || [])] };
   if (stopFile) settings.hooks = { ...settings.hooks, PostToolUse: [...(settings.hooks?.PostToolUse || []), stopHook(stopFile)] };
   if (Object.keys(settings).length) args.push('--settings', JSON.stringify(settings));
   if (context?.mcpFile) {
@@ -179,6 +187,6 @@ const readUsage = (acct, timeoutMs) => require('../usage').fetchUsage(acct, time
 const loginStatus = (acct, timeoutMs) => authStatus(acct, timeoutMs);
 
 module.exports = {
-  workerContext: require('../worker-context'), id, buildArgs, stopHook, sandboxSettings, carrySession, ISOLATED_SETTINGS, ISOLATED_ENV, isolatedEnv, env, spawn, killTree, prepare, parseEvent, sessionIdFrom, limitFromEvent, resultFrom, outcome,
+  workerContext: require('../worker-context'), id, buildArgs, stopHook, noToolsHook, NO_TOOLS_REASON, sandboxSettings, carrySession, ISOLATED_SETTINGS, ISOLATED_ENV, isolatedEnv, env, spawn, killTree, prepare, parseEvent, sessionIdFrom, limitFromEvent, resultFrom, outcome,
   detectLimit, detectAuth, readUsage, loginStatus, toolSummary, toolInput, contextTokens, contextWindowOf, contextWindows,
 };

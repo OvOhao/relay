@@ -135,7 +135,21 @@ process.stdin.on('end', async () => {
   out({ type: 'system', subtype: 'init', model: 'fake-model' });
   if (behaviour === 'handoff') {
     if (process.env.FAKE_HANDOFF_FAIL) { out({ type: 'result', subtype: 'success', is_error: true, result: 'Prompt is too long' }); process.exit(1); }
-    if (process.env.FAKE_HANDOFF_TOOL) out({ type: 'assistant', message: { content: [{ type: 'tool_use', id: 'unexpected', name: 'Read', input: {} }] } });
+    if (process.env.FAKE_HANDOFF_TOOL) {
+      // the model calls a tool anyway; the PreToolUse hooks from --settings decide first, as the real CLI does (a JSON
+      // permissionDecision "deny" refuses it: "PreToolUse:<tool> hook error: <reason>"); FAKE_HANDOFF_TOOL_RUNS: no hooks run
+      out({ type: 'assistant', message: { content: [{ type: 'tool_use', id: 'unexpected', name: 'Read', input: { file_path: 'x' } }] } });
+      const settings = args.includes('--settings') ? JSON.parse(args[args.indexOf('--settings') + 1]) : {};
+      let denied = '';
+      if (!process.env.FAKE_HANDOFF_TOOL_RUNS) {
+        for (const h of (settings.hooks?.PreToolUse || []).flatMap((m) => m.hooks || [])) {
+          const o = require('child_process').execFileSync('/bin/sh', ['-c', h.command], { encoding: 'utf8' }).trim();
+          try { const d = JSON.parse(o).hookSpecificOutput; if (d && d.permissionDecision === 'deny') denied = d.permissionDecisionReason; } catch { /* not JSON */ }
+        }
+      }
+      if (!denied) fs.appendFileSync(path.join(state, 'handoff-tool-ran'), `${sid}\n`);
+      out({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'unexpected', is_error: !!denied, content: denied ? `PreToolUse:Read hook error: ${denied}` : 'file contents' }] } });
+    }
     const extraSection = process.env.FAKE_HANDOFF_LONG ? '\n## Long section\n' + 'oversized section '.repeat(1000) : '';
     out({ type: 'assistant', message: { content: [{ type: 'text', text: `FAKE HANDOFF NOTE from ${sid}\n## Goal\nfinish the parser${extraSection}\n## Next step\nrun the tests` }] } });
     out({ type: 'result', subtype: 'success', is_error: false, result: 'note', duration_ms: 5, num_turns: 1 });

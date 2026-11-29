@@ -380,13 +380,16 @@ function taskBrief(task) {
     : [text.slice(0, 1990), text.slice(-1000)].join('\n…\n');
 }
 
+// The index, then the note's sections that fit in ~8 KB (whole sections, in order). dropped: some did not fit.
 function compactNote(index, body) {
   let note = index.join('\n');
+  let dropped = false;
   for (const section of body.split(/\n(?=#{1,6} )/)) {
     const next = `${note}\n\n${section.trim()}`;
     if (Buffer.byteLength(next) <= 7999) note = next;
+    else dropped = true;
   }
-  return note;
+  return { note, dropped };
 }
 const pctOf = (at, defWindow) => (at && at.tokens ? `${Math.round((100 * at.tokens) / (at.window || defWindow))}% (${Math.round(at.tokens / 1000)}k of ${Math.round((at.window || defWindow) / 1000)}k tokens)` : '?');
 const handoffDir = (cwd) => path.join(store.home(), '.relay-handoff', path.basename(memory.projectDir(cwd)));
@@ -738,6 +741,7 @@ async function runWorker({
   const toolCalls = []; // { name, id, input }: checked against hide_paths after the run
   const failedTools = new Set(); // tool call ids whose result was an error (e.g. refused by a deny rule)
   let noteItems = []; // the same for the handoff note call
+  let noteToolRan = false; // a tool call in the handoff note call was not refused
   let runItems = []; // the texts and tool calls of the latest work run (the report is picked from them)
   let snapBefore = null;
   // Why a folder file list could not be made by git (also written to the job log), for the record.
@@ -930,7 +934,13 @@ async function runWorker({
       }
       if (['text', 'tool', 'tool_result', 'usage', 'result'].includes(it.kind)) modelStarted = true;
       if (it.kind === 'usage') { tokens = require('./tokens').add(tokens, it.tokens); return; } // every run counts, the note's too
-      if (phase !== 'work') { if (it.kind === 'text' || it.kind === 'tool') { noteItems.push({ kind: it.kind, text: it.text || '' }); noteText = pickReport(noteItems).text; } return; }
+      if (phase !== 'work') {
+        if (it.kind === 'text' || it.kind === 'tool') { noteItems.push({ kind: it.kind, text: it.text || '' }); noteText = pickReport(noteItems).text; }
+        // a tool call that was not refused by Relay's no-tools hook (Claude) ran: its note is not trusted
+        if (it.kind === 'tool' && codex) noteToolRan = true;
+        if (it.kind === 'tool_result' && !(it.error && String(it.text || '').includes(require('./backends/claude').NO_TOOLS_REASON))) noteToolRan = true;
+        return;
+      }
       if (it.kind === 'init' && it.model) { modelUsed = it.model; run.model = it.model; }
       if (it.kind === 'tool_result' && it.error && it.id) failedTools.add(it.id);
       // a command's exit code and last output lines (Codex reports both): kept for a follow-up job's input
@@ -1056,6 +1066,7 @@ async function runWorker({
       phase = 'note';
       noteText = '';
       noteItems = [];
+      noteToolRan = false;
       run.lastLine = reason === 'lost' ? 'The thread\'s session cannot be resumed on any account: Relay builds a handoff note…' : reason === 'cold' || reason === 'paused' ? 'Preparing a fresh wake from the last report…' : `Context ${reason === 'proactive' ? 'nearly full' : 'full'}: asking the session for a handoff note…`;
       tick();
       onProgress(run.lastLine);
@@ -1063,8 +1074,10 @@ async function runWorker({
       // a lost session (nowhere to resume it) cannot write a note: Relay builds one from the thread's reports and ledger
       // (so does a check that moved to another provider: the old session lives on the limited one)
       if (oldSid && reason !== 'lost' && reason !== 'provider' && reason !== 'cold' && reason !== 'paused' && !(signal && signal.aborted)) {
-        await engine.send({ ...turnOptions(), prompt: HANDOFF_PROMPT, checkTurn: () => false });
-        if (engine.status !== 'error' && !engine.stopped && !noteItems.some(it => it.kind === 'tool')) note = String(noteText || '').trim();
+        // Claude: the work turns' tools and flags (the prompt cache matches), every call refused before it runs (noTools).
+        // Codex has no such hook: its note turn is read-only (plan, no writable sandbox).
+        await engine.send({ ...turnOptions(), ...(codex ? { ...roCodex, sandbox: null } : { checkTurn: () => false, noTools: true }), prompt: HANDOFF_PROMPT });
+        if (engine.status !== 'error' && !engine.stopped && !noteToolRan) note = String(noteText || '').trim();
       }
       phase = 'work';
       if (signal && signal.aborted) return false;
@@ -1109,8 +1122,15 @@ async function runWorker({
         briefIndex = [index[0], `Full recovery index and transcript paths: ${file}`,
           ...index.slice(index.indexOf('## Recovery index')).map(line => clip(line, 240))];
       }
+      // sections that do not fit are not lost: the whole note is kept next to the task file, and the index points to it
+      if (compactNote(briefIndex, note).dropped) {
+        const file = path.join(path.dirname(taskFile), `note-${handoffs + 1}.md`);
+        fs.writeFileSync(file, note, { mode: 0o600 });
+        references.push(file);
+        briefIndex = [...briefIndex.slice(0, 1), `Full handoff note (some sections are left out below): ${file}`, ...briefIndex.slice(1)];
+      }
       for (const file of references) if (!recoveryPaths.includes(file)) recoveryPaths.push(file);
-      note = compactNote(briefIndex, note);
+      note = compactNote(briefIndex, note).note;
       const oldProvider = reason === 'provider' ? wake.provider : provider;
       handoffMetrics.intervals.push({ calls: oldProvider === 'codex' ? null : handoffMetrics.calls, noteChars: note.length });
       handoffMetrics.calls = 0;

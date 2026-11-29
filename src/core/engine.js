@@ -99,13 +99,13 @@ async function runOnce(acct, opts, onEvent, setChild) {
 }
 
 // sandbox: a write-capable Codex run's sandbox ({ write, readOnly, network }; see backends/codex.js); other backends ignore it.
-function spawnRun(backend, acct, { prompt, cwd, sessionId, workerConfig, recoveryPaths, stopFile, extraArgs, allowedTools = [], deniedTools = [], appendSystemPrompt = '', permissionMode, model, effort, hidePaths = [], isolated = false, sandbox = null }, onEvent, setChild) {
+function spawnRun(backend, acct, { prompt, cwd, sessionId, workerConfig, recoveryPaths, stopFile, noTools = false, extraArgs, allowedTools = [], deniedTools = [], appendSystemPrompt = '', permissionMode, model, effort, hidePaths = [], isolated = false, sandbox = null }, onEvent, setChild) {
   return new Promise((resolve, reject) => {
     backend.prepare(acct);
     const context = backend.workerContext?.(acct, workerConfig, cwd);
     let child;
     try {
-      const args = backend.buildArgs({ context, recoveryPaths, stopFile, sessionId, model, effort, permissionMode, allowedTools, deniedTools, appendSystemPrompt, extraArgs, cwd, hidePaths, isolated, sandbox });
+      const args = backend.buildArgs({ context, recoveryPaths, stopFile, noTools, sessionId, model, effort, permissionMode, allowedTools, deniedTools, appendSystemPrompt, extraArgs, cwd, hidePaths, isolated, sandbox });
       // an isolated job: the backend's own switches for it (Claude: auto memory off), if it has any
       const isoEnv = isolated && typeof backend.isolatedEnv === 'function' ? backend.isolatedEnv() : {};
       child = backend.spawn(args, { cwd: cwd || undefined, env: backend.env(acct, { RELAY_TAKEOVER: '1', ...isoEnv }), stdio: ['pipe', 'pipe', 'pipe'], group: true });
@@ -497,7 +497,9 @@ class Engine extends EventEmitter {
   // The commands workers may run and any extra arguments come from Settings unless the caller passes its own.
   // hidePaths: absolute paths the run may not read, for backends that enforce that in their sandbox (Codex).
   // isolated: an isolated job (the backend turns off what would carry other sessions' knowledge in, e.g. auto memory).
-  async send({ prompt, cwd, permissionMode, workerConfig, recoveryPaths, checkTurn, extraArgs, allowedTools, deniedTools, appendSystemPrompt = '', hidePaths = [], isolated = false, sandbox = null, hidden = false }) {
+  // noTools: every tool call is refused before it runs (Claude: a PreToolUse hook), with the tool list unchanged so the
+  // session's prompt cache still matches (the handoff note turn).
+  async send({ prompt, cwd, permissionMode, workerConfig, recoveryPaths, checkTurn, noTools = false, extraArgs, allowedTools, deniedTools, appendSystemPrompt = '', hidePaths = [], isolated = false, sandbox = null, hidden = false }) {
     if (this.running) throw new Error('A task is already running');
     if (cwd && !fs.existsSync(cwd)) throw new Error(`Folder not found: ${cwd}`);
     if (permissionMode && !PERMISSION_MODES.includes(permissionMode)) throw new Error(`Unknown permission mode: ${permissionMode}`);
@@ -513,7 +515,7 @@ class Engine extends EventEmitter {
     try {
       const settings = store.loadSettings();
       const outcome = await this._loop({
-        prompt, cwd, permissionMode, workerConfig, recoveryPaths, checkTurn,
+        prompt, cwd, permissionMode, workerConfig, recoveryPaths, checkTurn, noTools,
         extraArgs: splitArgs(extraArgs ?? settings.extraArgs ?? ''),
         allowedTools: allowedTools ?? store.cleanAllowedTools(settings.allowedTools).rules,
         deniedTools: deniedTools ?? store.cleanAllowedTools(settings.deniedTools).rules,
@@ -545,7 +547,7 @@ class Engine extends EventEmitter {
     }
   }
 
-  async _loop({ prompt, cwd, permissionMode, workerConfig, recoveryPaths, checkTurn, extraArgs, allowedTools, deniedTools, appendSystemPrompt, hidePaths = [], isolated = false, sandbox = null }) {
+  async _loop({ prompt, cwd, permissionMode, workerConfig, recoveryPaths, checkTurn, noTools = false, extraArgs, allowedTools, deniedTools, appendSystemPrompt, hidePaths = [], isolated = false, sandbox = null }) {
     let next = prompt;
     let preferred = this.account;
     let busySince = 0;
@@ -646,7 +648,7 @@ class Engine extends EventEmitter {
         arm(); // already at the cap when it starts (a resumed session): stop after its first tool round
         out = await runOnce(
           acct,
-          { prompt: next, cwd, sessionId: this.sessionId, workerConfig, recoveryPaths, stopFile, extraArgs, allowedTools, deniedTools, appendSystemPrompt, permissionMode, model, effort: this.effort || '', hidePaths, isolated, sandbox },
+          { prompt: next, cwd, sessionId: this.sessionId, workerConfig, recoveryPaths, stopFile, noTools, extraArgs, allowedTools, deniedTools, appendSystemPrompt, permissionMode, model, effort: this.effort || '', hidePaths, isolated, sandbox },
           runEvent,
           (c) => { this.child = c; if (c && c.pid) this.emit('child', c.pid); }, // the model client's pid: core/localcompute.js
         );

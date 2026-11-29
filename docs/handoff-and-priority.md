@@ -31,8 +31,8 @@ that alone fills it cannot start a loop of handoffs. Until a first run's result 
 percentage uses `contextWindow`. A completed final report or park ends the segment normally. Settings in the panel and
 `settings.json` accept positive whole numbers for the absolute limit.
 
-1. Relay asks the old session for a Markdown note of about 2,000 tokens with the job’s normal tools and permissions. The prompt directs the worker to call no tools. If the worker calls one, Relay discards its note and builds a fallback.
-2. Relay saves the bounded note to `~/.relay/.relay-handoff/<project>/<thread>-<n>.md`. The note indexes files, commands and exit codes, run ids, decisions, open items and transcripts. Relay drops whole narrative sections to fit. An unusually large recovery index is also available in full on disk.
+1. Relay asks the old session for a Markdown note of about 2,000 tokens. A Claude session keeps the job’s normal tools, permissions and flags, so its prompt cache still matches: a live probe (CLI 2.1.332, haiku) wrote 142 cache tokens on this turn, against 24.5k with a narrower tool list. A PreToolUse hook (`--settings`) refuses every tool call before it runs, in any permission mode; the model sees the refusal and writes the note. A Codex note turn is read-only (`plan`, no writable sandbox), since Codex has no such hook. If a tool call ran anyway (not refused), Relay discards the note and builds a fallback.
+2. Relay saves the bounded note to `~/.relay/.relay-handoff/<project>/<thread>-<n>.md`. The note indexes files, commands and exit codes, run ids, decisions, open items and transcripts. Relay drops whole narrative sections to fit; the whole note is then kept next to the task file, and the index links to it. An unusually large recovery index is also available in full on disk.
 3. The fresh session receives the note, up to 3,000 characters of the original task, and a readable path to the full task and dispatcher background. A wake includes its scheduled check. The project ledger is omitted.
 
 **Reactive handoff.** A call that fails with the context-limit error (`Prompt is too long`, also
