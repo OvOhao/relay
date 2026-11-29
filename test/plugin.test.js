@@ -165,7 +165,7 @@ test('MCP server speaks the protocol and exposes its tools', async () => {
     assert.ok(JSON.stringify(list.result.tools).length < 20000);
     assert.match(require(`${ROOT_SRC}/tool-defs`).helpText(), /Long threads:/);
     assert.deepEqual(list.result.tools[0].inputSchema.required, ['cwd']);
-    assert.deepEqual(list.result.tools[0].inputSchema.anyOf, [{ required: ['task'] }, { required: ['dialogue'] }]);
+    for (const t of list.result.tools) for (const k of ['anyOf', 'oneOf', 'allOf']) assert.equal(t.inputSchema[k], undefined, `${t.name}: top-level ${k}`);
 
     const status = await m.call('tools/call', { name: 'relay_status', arguments: { cwd: s.project } });
     assert.match(status.result.content[0].text, /lead@x\.com \[LEADER/);

@@ -15,7 +15,7 @@ Pass the project’s absolute `cwd` to `relay_start`. Use the returned first job
 }
 ```
 
-Up to six follow-ups get the original goal and the previous job’s compact report, diff stat, changed paths, command results and post-checks. Failure stops the sequence unless the immediately following step specifies `"on":"always"`. The existing `then` shorthand keeps its historical default of `always`.
+Up to six follow-ups get the original goal (its first 4,000 characters) and the previous job’s compact report, diff stat, changed paths, command results and post-checks. Failure stops the sequence unless the immediately following step specifies `"on":"always"`. The existing `then` shorthand keeps its historical default of `always` and gets only its own task and the compact input, not the first job's task.
 
 ## Claude and Codex critique a plan
 

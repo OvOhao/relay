@@ -12,7 +12,7 @@ test('record transitions stop on failure, recover with always, and cancel a desc
   process.env.RELAY_HOME = cwd;
   const args = { cwd, task: 'goal', steps: [{ task: 'review', agent: 'claude' }, { task: 'fix', agent: 'codex' }] };
   const plan = compile(args);
-  const req = { ...jobs.workerRequest(plan.args), remaining: plan.remaining };
+  const req = { ...jobs.workerRequest(plan.args), remaining: plan.remaining, originalGoal: 'goal' };
   const parentId = 'test-root';
   const out = { ok: false, code: 'failed', text: 'broken' };
   const finish = () => jobs.prepareFollowUp({ parentId, req, out });
@@ -44,4 +44,24 @@ test('dialogue context and final positions are bounded across six rounds', () =>
   const one = recordTurn(state, { ok: true, report: 'SUMMARY: agreed point\nAGREE' });
   assert.equal(one.stop, false);
   assert.equal(recordTurn(one.next, { ok: true, report: 'SUMMARY: agreed point\nAGREE' }).stop, true);
+});
+
+test('a plain then keeps its own task; a step gets the goal clipped; verdicts tolerate Markdown', () => {
+  const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'relay-chain-'));
+  process.env.RELAY_HOME = cwd;
+  const out = { ok: true, report: 'built' };
+  const plain = { ...jobs.workerRequest({ cwd, task: 'long parent brief', then: { task: 'analyse' } }) };
+  const a = jobs.read(jobs.prepareFollowUp({ parentId: 'p-plain', req: plain, out }).id).request;
+  assert.doesNotMatch(a.task, /Original goal|long parent brief/);
+  const plan = compile({ cwd, task: 'g'.repeat(9000), steps: [{ task: 'review' }] });
+  const req = { ...jobs.workerRequest(plan.args), remaining: plan.remaining, originalGoal: 'g'.repeat(9000) };
+  const b = jobs.read(jobs.prepareFollowUp({ parentId: 'p-step', req, out }).id).request;
+  assert.ok(b.originalGoal.length <= 4000);
+  assert.match(b.task, /^Original goal: g+…/);
+  const d = compile({ dialogue: { participants: [{ agent: 'codex', role: 'w' }, { agent: 'claude', role: 'r' }], task: 'T', rounds: 1 } }).dialogue;
+  const t1 = recordTurn(d, { ok: true, report: '**SUMMARY:** fine\n\n**AGREE**\n' });
+  assert.equal(t1.next.positions[0].agreed, true);
+  assert.equal(t1.next.positions[0].summary, 'fine');
+  assert.equal(recordTurn(t1.next, { ok: true, report: 'SUMMARY: ok\nAGREE.' }).stop, true);
+  assert.equal(recordTurn(d, { ok: true, report: 'DISAGREE: no tests' }).next.positions[0].disagreement, 'no tests');
 });

@@ -317,7 +317,7 @@ test('relay_help lists every tool\'s current parameters from tool-defs; relay_st
   for (const p of ['isolated', 'output_file', 'hide_paths', 'write_paths', 'priority']) assert.ok(text.includes(p));
   assert.match(text, /Relay reads every parameter listed here/);
   assert.match(text, /relay_start[\s\S]*The same as relay_run/);
-  assert.match(text, /- task \(string, required\)/);
+  assert.match(text, /- task \(string, required unless dialogue is given\)/);
   assert.match(text, /- priority \(string: "high" \| "normal" \| "low"\)/);
   const help = await toolCall('relay_help', {});
   assert.equal(help.isError, undefined);

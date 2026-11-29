@@ -89,8 +89,8 @@ const participant = {
 };
 const workflowSchema = {
   ...workerSchema,
+  // task or dialogue (checked by the server): the Claude API refuses anyOf/oneOf/allOf at the top of a tool's input schema
   required: ['cwd'],
-  anyOf: [{ required: ['task'] }, { required: ['dialogue'] }],
   properties: {
     ...workerSchema.properties,
     steps: {
@@ -262,7 +262,9 @@ function paramLines(schema, descriptions = {}) {
   const req = new Set((schema && schema.required) || []);
   const names = Object.keys(props);
   if (!names.length) return ['  (no parameters)'];
-  return names.map((n) => `  - ${n} (${typeOf(props[n])}${req.has(n) ? ', required' : ''}): ${descriptions[n] || props[n].description || ''}`.trimEnd());
+  // relay_run / relay_start: task or dialogue (the schema cannot say so at its top level; the server checks it)
+  const reqText = (n) => (req.has(n) ? ', required' : n === 'task' && props.dialogue ? ', required unless dialogue is given' : '');
+  return names.map((n) => `  - ${n} (${typeOf(props[n])}${reqText(n)}): ${descriptions[n] || props[n].description || ''}`.trimEnd());
 }
 // The text relay_help returns: built from TOOLS as they are on disk now.
 function helpText() {

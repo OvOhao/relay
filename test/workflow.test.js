@@ -236,7 +236,7 @@ test('isolation breach: a Read or a shell command on a hidden path flags the job
   assert.deepEqual(rec.hidePaths, ['reviews']);
   assert.equal(rec.breach[0].tool, 'Read');
   assert.equal(rec.request.isolated, true);
-  assert.match(workers().statusText(), new RegExp(`Flagged jobs[\\s\\S]*${id} "Independent review" \\(project\\): done, ISOLATION BREACH`));
+  assert.match(workers().statusText(), new RegExp(`Flagged jobs[\\s\\S]*${id} "Independent review"(?: \\[owner [^\\]]+\\])? \\(project\\): done, ISOLATION BREACH`));
 });
 
 test('breach scan: a hidden path named only to exclude it from a search is not a breach; reading it still is', () => {

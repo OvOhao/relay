@@ -32,12 +32,14 @@ function compile(args) {
 function recordTurn(d, out) {
   const report = String(out.report || '').trim();
   const lines = report.split(/\r?\n/);
-  const verdict = lines.at(-1)?.trim();
-  const agreed = out.ok && verdict === 'AGREE';
-  const summary = lines.findLast(l => /^SUMMARY:/i.test(l))?.slice(8).trim() || '';
+  // the last non-empty line, without Markdown emphasis or a closing full stop: "**AGREE**" and "AGREE." count
+  const bare = (l) => String(l || '').trim().replace(/[*_`]/g, '').trim();
+  const verdict = bare(lines.filter(l => l.trim()).at(-1)).replace(/^(AGREE)\.$/i, '$1');
+  const agreed = !!out.ok && /^AGREE$/i.test(verdict);
+  const summary = bare(lines.findLast(l => /^SUMMARY:/i.test(bare(l)))).slice(8).trim();
   const positions = [...d.positions];
   positions[d.turn % 2] = { role: d.roles[d.turn % 2], agreed, summary: summary.slice(0, 2000),
-    disagreement: agreed ? '' : verdict?.match(/^DISAGREE:\s*(.+)/)?.[1]?.slice(0, 2000) || 'No valid decision' };
+    disagreement: agreed ? '' : verdict.match(/^DISAGREE:\s*(.+)/i)?.[1]?.slice(0, 2000) || 'No valid decision' };
   const consensus = agreed && d.positions[(d.turn + 1) % 2]?.agreed === true;
   return { next: { ...d, turn: d.turn + 1, positions, summary: [d.summary, summary].filter(Boolean).join('\n').slice(-2000) },
     input: report.length > 8000 ? report.slice(0, 5997) + '\n…\n' + report.slice(-2000) : report, stop: consensus && d.stop === 'agree',

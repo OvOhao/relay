@@ -955,8 +955,12 @@ function prepareFollowUp({ parentId = '', req, rec = {}, out, title = '', provid
   if (turn?.stop) return { skipped: 'both participants agree' };
   const input = turn ? ['Running summary:', turn.next.summary, 'Latest message:', turn.input].join('\n') : fu.buildInput({ id: parentId, title, provider, account: accountLabel(account), out, rec });
   const childReq = fu.childRequest(c.then, { cwd: req.cwd, parentTitle: title, input, priority: req.priority || '' });
-  childReq.originalGoal = req.originalGoal || req.task;
-  if (!turn) childReq.task = 'Original goal: ' + childReq.originalGoal + '\n\n' + childReq.task;
+  // steps (core/workflows.js): every step gets the pipeline's goal, clipped; a plain `then` keeps its own task only
+  if (req.originalGoal) {
+    const goal = String(req.originalGoal);
+    childReq.originalGoal = goal.length > 4000 ? `${goal.slice(0, 3999)}…` : goal;
+    if (!turn) childReq.task = 'Original goal: ' + childReq.originalGoal + '\n\n' + childReq.task;
+  }
   if (turn) childReq.dialogue = turn.next;
   if (req.remaining?.length) {
     childReq.then = req.remaining[0];
@@ -1227,7 +1231,7 @@ async function cancel({ job_ids: ids, force } = {}, { env = process.env, timeout
     if (kid && !todo.includes(kid.id)) {
       const childDenied = checkOwners([kid.id], env, force, 'relay_cancel');
       if (childDenied) return childDenied;
-      out.push(`Job ${id}: already ${job.state}; stopping its follow-up ${kid.id}.`); todo.push(kid.id); continue; }
+      out.push(`Job ${id}: already ${job.state}; stopping the rest of its chain (follow-up ${kid.id}).`); todo.push(kid.id); continue; }
     if (FINISHED.has(job.state)) { out.push(`Job ${id}: already ${job.state}; nothing to stop.`); continue; }
     try { fs.writeFileSync(cancelFile(id), String(Date.now())); } catch (e) { out.push(`Job ${id}: could not ask it to stop (${e.message}).`); continue; }
     if (job.state === 'parked' && !runnerAlive(job)) { // nothing runs and no runner sleeps: just record it
