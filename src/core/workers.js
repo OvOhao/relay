@@ -1792,7 +1792,8 @@ function statusText(cwd) {
   const flagged = jobList.filter((j) => ['done', 'failed', 'cancelled'].includes(j.state) && (j.flags || []).length && Date.now() - (j.finishedAt || 0) < 86400e3)
     .sort((x, y) => (y.finishedAt || 0) - (x.finishedAt || 0)).slice(0, 10);
   // One line at the very top with everything that needs the leader's action (finished in the last 24 h, or open).
-  const na = jobsMod.needsActionLine([...live, ...jobList.filter((j) => jobsMod.FINISHED.has(j.state) && Date.now() - (j.finishedAt || 0) < 86400e3 && jobsMod.needsAction(j).length)]);
+  const na = jobsMod.needsActionLine([...live, ...jobList.filter((j) => jobsMod.FINISHED.has(j.state) && Date.now() - (j.finishedAt || 0) < 86400e3 && jobsMod.needsAction(j).length)
+    .sort((x, y) => (y.finishedAt || 0) - (x.finishedAt || 0)).slice(0, 20)]);
   if (na) lines.unshift(na, '');
   if (flagged.length) {
     lines.push('', 'Flagged jobs (last 24 h; details with relay_poll):');

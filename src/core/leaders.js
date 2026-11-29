@@ -38,6 +38,7 @@ function change({ name, provider }, remove = false) {
     saved.push(remove ? { ...found, removed: true } : { name, provider });
     if (!lock.readJson(legacyFile(), null)) lock.writeJson(legacyFile(), legacy());
     lock.writeJson(registry(), saved);
+    known = null;
   });
 }
 function legacy() {
@@ -56,7 +57,23 @@ function resolveMcp(env = process.env) {
   if (acct && (env.CLAUDECODE === '1' || (env.CLAUDE_CODE_ENTRYPOINT && !env.CLAUDE_CODE_ENTRYPOINT.includes('${'))) && (!email || email.includes('${'))) return acct.name;
   throw Error('Set RELAY_LEADER to a registered name or connect from the current Claude leader account.');
 }
-function owner(record) { return record.ownerLeader || lock.readJson(legacyFile(), null) || legacy(); }
+// The Anthropic leader is the Claude desktop account, whose name changes when the desktop app signs in to another
+// account. A recorded owner that was never a registered leader (an earlier desktop account name, or 'claude') is the
+// Anthropic leader, so switching the desktop account does not turn the leader's own jobs into another leader's.
+// A removed external leader keeps its name: its jobs still need force.
+let known = null;
+function knownLeaders() {
+  const key = store.home();
+  if (!known || known.key !== key || Date.now() - known.at > 1000) {
+    known = { key, at: Date.now(), current: new Set(list().map(l => l.name)), ever: new Set(lock.readJson(registry(), []).filter(l => l.provider !== 'anthropic').map(l => l.name)) };
+  }
+  return known;
+}
+function owner(record) {
+  const name = record.ownerLeader || lock.readJson(legacyFile(), null) || legacy();
+  const k = knownLeaders();
+  return k.current.has(name) || k.ever.has(name) ? name : legacy();
+}
 function authorize(record, caller, force, target, audit = true) {
   const name = owner(record);
   if (name === caller) return;

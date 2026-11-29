@@ -528,7 +528,7 @@ function describe(v, { withReport = true, detail = 'full', parkedEvent = newPark
   const flags = (v.flags || []).length ? ` · ${v.flags.map((f) => (ackOf(v, f) ? `${f} (resolved)` : f)).join(' · ')}` : '';
   const lines = [`## Job ${v.id} · ${v.state.toUpperCase()}${flags}${v.title ? ` · "${v.title}"` : ''}`, bits];
   for (const { item, ack } of states) if (ack) lines.push(`${item}: resolved: ${clipText(ack.resolution, 500)} (relay_ack by ${ack.by || '?'}, ${park.localTime(ack.at)})`);
-  if (fullDetail(detail) && v.handoffMetrics) {
+  if (fullDetail(detail) && v.handoffMetrics?.intervals?.length) { // only a job that handed off
     const { intervals } = v.handoffMetrics;
     lines.push(`Job handoffs: ${intervals.length}${intervals.map((h, i) => ` · #${i + 1}: ${h.calls ?? 'unknown'} work calls, ${h.noteChars} note chars`).join('')}`);
   }
@@ -1234,7 +1234,7 @@ async function cancel({ job_ids: ids, force } = {}, { env = process.env, timeout
     const kid = FINISHED.has(job.state) && job.followUp && job.followUp.id ? read(job.followUp.id) : null;
     if (kid && !todo.includes(kid.id)) {
       const childDenied = checkOwners([kid.id], env, force, 'relay_cancel');
-      if (childDenied) return childDenied;
+      if (childDenied) { out.push(`Job ${id}: already ${job.state}; its follow-up ${kid.id} was not stopped: ${childDenied.text}`); continue; }
       out.push(`Job ${id}: already ${job.state}; stopping the rest of its chain (follow-up ${kid.id}).`); todo.push(kid.id); continue; }
     if (FINISHED.has(job.state)) { out.push(`Job ${id}: already ${job.state}; nothing to stop.`); continue; }
     try { fs.writeFileSync(cancelFile(id), String(Date.now())); } catch (e) { out.push(`Job ${id}: could not ask it to stop (${e.message}).`); continue; }
@@ -1252,8 +1252,8 @@ async function cancel({ job_ids: ids, force } = {}, { env = process.env, timeout
     }
     if (cur.followUp?.id && !todo.includes(cur.followUp.id)) {
       const childDenied = checkOwners([cur.followUp.id], env, force, 'relay_cancel');
-      if (childDenied) return childDenied;
-      todo.push(cur.followUp.id);
+      if (childDenied) out.push(`Job ${id}: its follow-up ${cur.followUp.id} was not stopped: ${childDenied.text}`);
+      else todo.push(cur.followUp.id);
     }
     out.push(FINISHED.has(cur.state)
       ? `Job ${id}: ${cur.state}.${cur.state === 'cancelled' ? '' : ' It finished before the stop reached it.'}\n${cur.report || ''}`.trim()
