@@ -135,7 +135,9 @@ process.stdin.on('end', async () => {
   out({ type: 'system', subtype: 'init', model: 'fake-model' });
   if (behaviour === 'handoff') {
     if (process.env.FAKE_HANDOFF_FAIL) { out({ type: 'result', subtype: 'success', is_error: true, result: 'Prompt is too long' }); process.exit(1); }
-    out({ type: 'assistant', message: { content: [{ type: 'text', text: `FAKE HANDOFF NOTE from ${sid}\n## Goal\nfinish the parser\n## Next step\nrun the tests` }] } });
+    if (process.env.FAKE_HANDOFF_TOOL) out({ type: 'assistant', message: { content: [{ type: 'tool_use', id: 'unexpected', name: 'Read', input: {} }] } });
+    const extraSection = process.env.FAKE_HANDOFF_LONG ? '\n## Long section\n' + 'oversized section '.repeat(1000) : '';
+    out({ type: 'assistant', message: { content: [{ type: 'text', text: `FAKE HANDOFF NOTE from ${sid}\n## Goal\nfinish the parser${extraSection}\n## Next step\nrun the tests` }] } });
     out({ type: 'result', subtype: 'success', is_error: false, result: 'note', duration_ms: 5, num_turns: 1 });
     return;
   }

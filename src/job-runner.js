@@ -535,7 +535,7 @@ async function main() {
           manual: !!manual, manualReq: manual, probeFail, sessionId: cur.sessionId, account: cur.account, provider: cur.provider,
           n, final: n >= park.maxWakes(), files: cur.files || [], jobId: id, report: cur.report || '', relaySummary: cur.relaySummary,
           parkCheck: cur.parkCheck, parkNote: cur.parkNote, watchCommand: cur.probe?.cmd, runIds: cur.probe?.runIds, commandResults: cur.commandResults,
-          context: cur.context || null, handoffs: cur.handoffs || 0, sessions: cur.sessions || [], dueAt: cur.lastWake.wakeAt,
+          handoffMetrics: cur.handoffMetrics, context: cur.context || null, handoffs: cur.handoffs || 0, sessions: cur.sessions || [], dueAt: cur.lastWake.wakeAt,
           wokeAt, lateMs: cur.lastWake.lateMs, why: cur.lastWake.why, watch: !!cur.probe, probeOut: lastOut,
           probeSwitch: cur.probeSwitch || null, allowCmds: projectCmd ? [projectCmd] : [],
         };

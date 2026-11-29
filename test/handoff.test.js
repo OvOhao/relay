@@ -20,7 +20,7 @@ function sandbox(plan = {}, { minuteMs = 200 } = {}) {
     FAKE_PLAN: JSON.stringify(plan), RELAY_CLAUDE_CMD: JSON.stringify([process.execPath, FAKE_CLAUDE]),
     RELAY_TICK: '0.05', RELAY_SLACK: '0', RELAY_PARK_MINUTE_MS: String(minuteMs), RELAY_PARK_STEP_MS: '100',
   });
-  for (const k of ['RELAY_TAKEOVER', 'FAKE_DELAY_MS', 'FAKE_REPORT', 'FAKE_TOOLS', 'FAKE_CONTEXT', 'FAKE_CONTEXT_WINDOW', 'FAKE_SIDE_WINDOW', 'FAKE_HANDOFF_FAIL', 'FAKE_TRANSCRIPTS', 'FAKE_CONTEXT_START', 'RELAY_MAX_WAKES']) delete process.env[k];
+  for (const k of ['RELAY_TAKEOVER', 'FAKE_DELAY_MS', 'FAKE_REPORT', 'FAKE_TOOLS', 'FAKE_CONTEXT', 'FAKE_CONTEXT_WINDOW', 'FAKE_SIDE_WINDOW', 'FAKE_HANDOFF_TOOL', 'FAKE_HANDOFF_LONG', 'FAKE_HANDOFF_FAIL', 'FAKE_TRANSCRIPTS', 'FAKE_CONTEXT_START', 'RELAY_MAX_WAKES']) delete process.env[k];
   fs.mkdirSync(process.env.FAKE_STATE, { recursive: true });
   fs.mkdirSync(process.env.RELAY_HUB, { recursive: true });
   const project = path.join(root, 'project');
@@ -95,8 +95,7 @@ test('proactive: a thread over 70% of its window is handed off before the next c
   const inv = s.invocations();
   assert.deepEqual(inv.map((i) => i.behaviour), ['ok', 'handoff', 'ok']);
   assert.equal(inv[1].resume, sessA, 'the note is asked from the old session');
-  assert.equal(inv[1].permissionMode, 'default', 'the note call changes nothing: default mode (not plan) ...');
-  for (const t of ['Edit', 'Write', 'NotebookEdit', 'MultiEdit']) assert.ok(inv[1].disallowedTools.includes(t), `... with ${t} denied`);
+  for (const key of ['permissionMode', 'allowedTools', 'disallowedTools', 'appendSystem', 'extra']) assert.deepEqual(inv[1][key], inv[0][key], key);
   assert.match(inv[1].prompt, /^RELAY_HANDOFF/);
   assert.equal(inv[2].resume, null, 'the work continues in a NEW session');
   assert.match(inv[2].prompt, /## Handoff from this thread's previous session \(handoff 1\)/);
@@ -209,11 +208,13 @@ test('a parked job whose session is full is handed off at its wake; poll shows "
   assert.match(inv[2].prompt, /launch the long run/, 'and the job\'s original task');
   const fin = jobs.read(id);
   assert.equal(fin.handoffs, 1);
+  assert.deepEqual(fin.handoffMetrics.intervals, [{ calls: 2, noteChars: fs.readFileSync(fin.sessions[0].note, 'utf8').trimEnd().length }]);
   assert.equal(fin.wakeLog[0].sessionMode, 'fresh');
   assert.equal(fin.wakeLog[0].contextTokens, 180000);
   assert.equal(fin.sessions[0].id, rec.sessionId);
   assert.ok(fin.sessions[0].note.endsWith(`job-${id}-1.md`));
   const poll = await toolCall('relay_poll', { detail: 'full', job_ids: [id] });
+  assert.match(poll.text, /Job handoffs: 1 · #1: 2 work calls, \d+ note chars/);
   assert.match(poll.text, /handed off \(1\)/);
 });
 
@@ -340,4 +341,34 @@ test('the stop hook only fires once Relay has written its stop file', () => {
   assert.ok(!args.includes('--max-turns'));
   assert.ok(!buildArgs({}).includes('--settings'), 'no hook without a stop file');
   fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('a continuation bounds long notes and tasks and preserves full task access', async () => {
+  const s = sandbox({ w1: ['tool-round', 'ok'] });
+  Object.assign(process.env, { FAKE_CONTEXT: '160000', FAKE_CONTEXT_START: '20000', FAKE_HANDOFF_LONG: '1' });
+  const task = 'Fix parser. ' + 'irrelevant detail '.repeat(200) + '\n## Constraints\nPreserve UTF-8.\n## Examples\n' + 'long example '.repeat(200) + 'Keep the public API.';
+  const out = await workers().runWorker({ task, context: 'unique dispatcher background', cwd: s.project, thread: 'bounded' });
+  assert.ok(out.ok, out.text);
+  const [work, handoff, fresh] = s.invocations();
+  for (const key of ['permissionMode', 'allowedTools', 'disallowedTools', 'appendSystem', 'extra']) assert.deepEqual(handoff[key], work[key], key);
+  assert.doesNotMatch(fresh.prompt, /## Project ledger|unique dispatcher background|oversized section/);
+  assert.match(fresh.prompt, /Fix parser/);
+  assert.match(fresh.prompt, /Keep the public API/);
+  assert.match(fresh.prompt, /Preserve UTF-8/);
+  assert.match(fresh.prompt, /## Next step/);
+  assert.ok(fresh.prompt.length < 16000);
+  const file = fresh.prompt.match(/Full task and dispatcher background: (.+)/)[1];
+  assert.equal(fs.readFileSync(file, 'utf8'), task + '\n\nunique dispatcher background');
+  const note = fs.readFileSync(out.meta.sessions[0].note, 'utf8');
+  assert.ok(note.length <= 8000);
+  assert.match(note, /## Recovery index/);
+  assert.ok(out.meta.handoffMetrics.intervals[0].calls > 0);
+});
+
+test('a handoff turn that calls a tool uses the Relay fallback', async () => {
+  const s = sandbox({ w1: ['tool-round', 'ok'] });
+  Object.assign(process.env, { FAKE_CONTEXT: '160000', FAKE_CONTEXT_START: '20000', FAKE_HANDOFF_TOOL: '1' });
+  const out = await workers().runWorker({ task: 'fix parser', cwd: s.project });
+  assert.equal(out.meta.sessions[0].noteBy, 'relay');
+  assert.doesNotMatch(s.invocations()[2].prompt, /FAKE HANDOFF NOTE/);
 });

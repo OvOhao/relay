@@ -528,6 +528,10 @@ function describe(v, { withReport = true, detail = 'full', parkedEvent = newPark
   const flags = (v.flags || []).length ? ` · ${v.flags.map((f) => (ackOf(v, f) ? `${f} (resolved)` : f)).join(' · ')}` : '';
   const lines = [`## Job ${v.id} · ${v.state.toUpperCase()}${flags}${v.title ? ` · "${v.title}"` : ''}`, bits];
   for (const { item, ack } of states) if (ack) lines.push(`${item}: resolved: ${clipText(ack.resolution, 500)} (relay_ack by ${ack.by || '?'}, ${park.localTime(ack.at)})`);
+  if (fullDetail(detail) && v.handoffMetrics) {
+    const { intervals } = v.handoffMetrics;
+    lines.push(`Job handoffs: ${intervals.length}${intervals.map((h, i) => ` · #${i + 1}: ${h.calls ?? 'unknown'} work calls, ${h.noteChars} note chars`).join('')}`);
+  }
   if (v.healthWarning) lines.push(v.healthWarning);
   lines.push(...require('./localcompute').describeLines(v));
   // The worker's structured summary, compact, before anything else (the full report follows unchanged).

@@ -611,11 +611,16 @@ class Engine extends EventEmitter {
       // else's session and should not silently switch its model. The effort is only ever the one asked for.
       const model = this.model || (this.useAccountModel ? acct.model : '') || '';
       const ctx = { model }; // per-run parsing state (the stream may not name the model)
+      const messageIds = new Set();
       const onEvent = (ev, be) => {
         // known from the first event on, so a run stopped halfway (cancel, window closed) can still be resumed
         const id = be.sessionIdFrom(ev);
         if (id) this.sessionId = id;
-        if (be.id === 'claude' && ev.type === 'assistant' && !ev.parent_tool_use_id) this.emit('modelCall');
+        if (be.id === 'claude' && ev.type === 'assistant' && !ev.parent_tool_use_id) {
+          const messageId = ev.message?.id;
+          if (!messageIds.has(messageId)) this.emit('modelCall');
+          if (messageId) messageIds.add(messageId);
+        }
         be.parseEvent(ev, acct, ctx).forEach((it) => this._push(it));
       };
       onEvent.preflight = (a, pf) => this.emit('preflight', { account: a.name, ok: !!pf.ok, code: pf.code || null, text: pf.text || '' });

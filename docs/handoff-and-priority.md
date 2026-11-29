@@ -31,13 +31,9 @@ that alone fills it cannot start a loop of handoffs. Until a first run's result 
 percentage uses `contextWindow`. A completed final report or park ends the segment normally. Settings in the panel and
 `settings.json` accept positive whole numbers for the absolute limit.
 
-1. Relay sends the old session one short prompt (`RELAY_HANDOFF`, permission mode `default` with every edit tool denied; Codex: `plan`) asking for a
-   handoff note with the sections Goal, Decisions made, State of files and runs, Open issues, Next step.
-2. Relay saves the note to `~/.relay/.relay-handoff/<project>/<thread>-<n>.md` (a one-off parked job:
-   `job-<id>-<n>.md`), never in the project folder. The note indexes touched files, commands and known exit codes, run ids, decisions and open items. The new prompt names the old transcript paths for searching. Relay retains the transcripts.
-3. The thread continues in a **new session**: its first prompt is a full worker prompt with the note
-   (*Handoff from this thread's previous session (handoff n)*) followed by the new task (a wake: the scheduled-check
-   prompt and the job's original task).
+1. Relay asks the old session for a Markdown note of about 2,000 tokens with the job’s normal tools and permissions. The prompt directs the worker to call no tools. If the worker calls one, Relay discards its note and builds a fallback.
+2. Relay saves the bounded note to `~/.relay/.relay-handoff/<project>/<thread>-<n>.md`. The note indexes files, commands and exit codes, run ids, decisions, open items and transcripts. Relay drops whole narrative sections to fit. An unusually large recovery index is also available in full on disk.
+3. The fresh session receives the note, up to 3,000 characters of the original task, and a readable path to the full task and dispatcher background. A wake includes its scheduled check. The project ledger is omitted.
 
 **Reactive handoff.** A call that fails with the context-limit error (`Prompt is too long`, also
 `prompt is too long: N tokens > M maximum` and `input is too long for requested model`, the wordings the 2.1.32x CLI
@@ -50,7 +46,7 @@ messages.
 **What is kept and shown.** The thread record (and the job record) keeps `handoffs` (how many) and `sessions`: the
 chain of earlier session ids with the account, time, reason (`proactive` / `reactive`), the context size, the note
 file and who wrote it (`worker` / `relay`). The report header says `handed off (n)` with a line per handoff;
-`relay_poll` shows `handed off (n)` and `context NN%`; `relay_status` shows both per thread.
+`relay_poll` shows `handed off (n)` and `context NN%`; `relay_status` shows both per thread. Full poll detail also shows the job’s handoff count, top-level Claude work calls before each handoff, and note sizes in characters. Codex does not report individual model calls.
 
 **Settings** (`~/.relay/settings.json`): `handoffAt` (a share of the window, 0 < x ≤ 1, default 0.7) and
 `contextWindow` (tokens assumed when the stream does not report the window, default 200000).
