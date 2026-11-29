@@ -371,6 +371,7 @@ function finishChain(out, extra = {}) {
       extra = { ...extra, followUp: { skipped: `Relay error: ${(e && e.message) || e}` } };
     }
   }
+  if (cur?.request?.dialogue && !child) extra.dialogueResult = require('./core/workflows').recordTurn(cur.request.dialogue, out).result;
   const f = finish(out, extra);
   if (child) {
     const l = jobs.launchFollowUp(child);

@@ -419,6 +419,7 @@ function needsActionLine(views, now = Date.now(), caller = process.env.RELAY_LEA
 // The follow-up of a job (then): its id and state, or why it was not started, or that it will start.
 function followUpLines(v) {
   const r = v.request || {};
+  if (v.dialogueResult) return [JSON.stringify(v.dialogueResult, null, 2)];
   if (v.followUp && v.followUp.id) {
     const c = read(v.followUp.id);
     const cv = c ? view(c) : null;
@@ -875,12 +876,29 @@ function wake({ job_ids: ids, account, force } = {}, { env = process.env } = {})
   return { text: lines.join('\n'), woken: ok.map((r) => r.id), isError: !ok.length && hasIds };
 }
 
+async function workflowRequest(args, ownerLeader) {
+  const plan = require('./workflows').compile(args);
+  const req = { ...workerRequest(plan.args), ownerLeader };
+  if (plan.remaining) {
+    req.remaining = plan.remaining;
+    req.originalGoal = args.dialogue?.task || args.task;
+    req.dialogue = plan.dialogue;
+    for (const step of plan.remaining) {
+      const checked = await require('./followup').checkThen(step, req);
+      if (checked.error) throw Error(checked.error);
+    }
+  }
+  return req;
+}
+
 // ---- relay_start ----
 // Validates exactly like relay_run (runWorker with validateOnly), then records the job and starts its runner, detached:
 // it has its own log file and no stdin from the caller, so it outlives this process, the MCP server and the window.
 async function start(args, { env = process.env, via = '', ownerLeader = leaders.resolve(env) } = {}) {
   const { runWorker } = require('./workers');
-  const req = { ...workerRequest(args), ownerLeader };
+  let req;
+  try { req = await workflowRequest(args, ownerLeader); }
+  catch (e) { return { text: e.message, isError: true }; }
   const check = await runWorker({ ...req, validateOnly: true });
   if (!check.ok) return { text: check.text, isError: isErrorResult(check) };
   if (req.thread) {
@@ -928,12 +946,22 @@ async function start(args, { env = process.env, via = '', ownerLeader = leaders.
 // `rec`: the job's record with this segment merged (withMeta); `out`: what runWorker returned.
 function prepareFollowUp({ parentId = '', req, rec = {}, out, title = '', provider = '', account = '' }) {
   const fu = require('./followup');
+  if (parentId && fs.existsSync(cancelFile(parentId))) return { skipped: 'cancellation requested' };
   const c = fu.cleanThen(req.then);
   if (c.error) return { skipped: c.error };
   const go = fu.shouldRun(c.then, out);
   if (!go.run) return { skipped: go.why };
-  const input = fu.buildInput({ id: parentId, title, provider, account: accountLabel(account), out, rec });
+  const turn = req.dialogue && require('./workflows').recordTurn(req.dialogue, out);
+  if (turn?.stop) return { skipped: 'both participants agree' };
+  const input = turn ? ['Running summary:', turn.next.summary, 'Latest message:', turn.input].join('\n') : fu.buildInput({ id: parentId, title, provider, account: accountLabel(account), out, rec });
   const childReq = fu.childRequest(c.then, { cwd: req.cwd, parentTitle: title, input, priority: req.priority || '' });
+  childReq.originalGoal = req.originalGoal || req.task;
+  if (!turn) childReq.task = 'Original goal: ' + childReq.originalGoal + '\n\n' + childReq.task;
+  if (turn) childReq.dialogue = turn.next;
+  if (req.remaining?.length) {
+    childReq.then = req.remaining[0];
+    childReq.remaining = req.remaining.slice(1);
+  }
   childReq.ownerLeader = req.ownerLeader || leaders.legacy();
   childReq.force = req.force === true;
   const id = newId();
@@ -1032,6 +1060,7 @@ async function wait({ job_ids: ids, timeout_sec: timeoutSec, mode, detail = 'bri
   // A finished job with a follow-up (then) counts as finished once its follow-up has (the follow-up's own id may be
   // waited on as well: then each counts by itself).
   let kids = new Map();
+  const intermediate = new Map();
   const ended = (v) => FINISHED.has(v.state) || v.state === 'unknown';
   const eligiblePark = (v) => includeParked !== false && newPark(v) && (includeParked !== 'first' || !v.wakes);
   const doneOf = (v) => ended(v) && (!kids.has(v.id) || ended(kids.get(v.id)));
@@ -1039,8 +1068,16 @@ async function wait({ job_ids: ids, timeout_sec: timeoutSec, mode, detail = 'bri
     views = ids.map((id) => { const j = read(id); return j ? view(j) : { id, state: 'unknown' }; });
     kids = new Map();
     for (const v of views) {
-      const c = FINISHED.has(v.state) && v.followUp && v.followUp.id && !ids.includes(v.followUp.id) ? v.followUp.id : null;
-      if (c) { const j = read(c); kids.set(v.id, j ? view(j) : { id: c, state: 'unknown' }); }
+      let current = v;
+      const middle = [];
+      while (FINISHED.has(current.state) && current.followUp?.id && middle.length < 12) {
+        if (current !== v) middle.push(current);
+        const id = current.followUp.id;
+        const j = read(id);
+        current = j ? view(j) : { id, state: 'unknown' };
+        kids.set(v.id, current);
+      }
+      intermediate.set(v.id, middle);
     }
     const finished = views.filter(doneOf);
     const parkEvent = views.some(eligiblePark) || [...kids.values()].some(eligiblePark);
@@ -1071,7 +1108,15 @@ async function wait({ job_ids: ids, timeout_sec: timeoutSec, mode, detail = 'bri
         : `Timed out after ${sec} s: ${done.length} of ${n} finished. The jobs keep running; call relay_wait again.`;
   markParksSeen([...parkedNew, ...[...kids.values()].filter(eligiblePark)]);
   // A job with a finished follow-up: the job in short (its summary line and the follow-up's id), the follow-up in full.
-  const withKid = (v) => (kids.has(v.id) && kids.get(v.id).state !== 'unknown' ? [describe(v, { detail, withReport: false }), describe(kids.get(v.id), { detail, withReport: ended(kids.get(v.id)) || newPark(kids.get(v.id)) })].join('\n\n') : describe(v, { detail }));
+  const withKid = (v) => {
+    const last = kids.get(v.id);
+    if (!last || last.state === 'unknown') return describe(v, { detail });
+    return [
+      describe(v, { detail, withReport: false }),
+      ...intermediate.get(v.id).map(j => `Job ${j.id} · ${j.provider} · ${j.state} · ${j.title}`),
+      describe(last, { detail, withReport: ended(last) || newPark(last) }),
+    ].join('\n\n');
+  };
   const blocks = [
     ...done.map(withKid),
     ...parkedNew.map(withKid),
@@ -1179,7 +1224,7 @@ async function cancel({ job_ids: ids, force } = {}, { env = process.env, timeout
     if (!job) { out.push(`Job ${id}: no such job.`); continue; }
     // a finished job whose follow-up (then) still runs: the follow-up is stopped instead
     const kid = FINISHED.has(job.state) && job.followUp && job.followUp.id ? read(job.followUp.id) : null;
-    if (kid && !FINISHED.has(kid.state) && !todo.includes(kid.id)) {
+    if (kid && !todo.includes(kid.id)) {
       const childDenied = checkOwners([kid.id], env, force, 'relay_cancel');
       if (childDenied) return childDenied;
       out.push(`Job ${id}: already ${job.state}; stopping its follow-up ${kid.id}.`); todo.push(kid.id); continue; }
@@ -1196,6 +1241,11 @@ async function cancel({ job_ids: ids, force } = {}, { env = process.env, timeout
       cur = settleIfOrphaned(read(id)) || cur;
       if (FINISHED.has(cur.state)) break;
       await sleep(pollMs);
+    }
+    if (cur.followUp?.id && !todo.includes(cur.followUp.id)) {
+      const childDenied = checkOwners([cur.followUp.id], env, force, 'relay_cancel');
+      if (childDenied) return childDenied;
+      todo.push(cur.followUp.id);
     }
     out.push(FINISHED.has(cur.state)
       ? `Job ${id}: ${cur.state}.${cur.state === 'cancelled' ? '' : ' It finished before the stop reached it.'}\n${cur.report || ''}`.trim()
@@ -1248,7 +1298,7 @@ function notifyFinished(job, { timeoutMs = 3000, check = null, alert = null } = 
 
 module.exports = {
   wakeNow, wake, parkedOn, shortReport, lastManual, manualLine,
-  workerRequest, booleanOption, cleanDeadline, deadlinePassed, DEADLINE_ITEM, DEADLINE_MAX_MIN, fullDetail, finishedRun, withMeta, prepareFollowUp, launchFollowUp, followUpAfterRun, followUpLines, needsAction, needsActionLine, flagItems, flagStates, flagsLabel, ackOf, ack, ackStamp, callerIdentity, isErrorResult, start, poll, wait, cancel, notifyFinished, prune, read, update, list, view, describe,
+  workflowRequest, workerRequest, booleanOption, cleanDeadline, deadlinePassed, DEADLINE_ITEM, DEADLINE_MAX_MIN, fullDetail, finishedRun, withMeta, prepareFollowUp, launchFollowUp, followUpAfterRun, followUpLines, needsAction, needsActionLine, flagItems, flagStates, flagsLabel, ackOf, ack, ackStamp, callerIdentity, isErrorResult, start, poll, wait, cancel, notifyFinished, prune, read, update, list, view, describe,
   jobFile, cancelFile, logFile, dir, FINISHED, KEEP_MS, priorityOf,
   listLight, listParked, listRecent, peekState,
   spawnRunner, runnerAlive, reviveOne, reviveParked, overdueMs, isOverdue, overdueGraceMs, logLine, codeHash, handOver, parkedRecord, planPark, adoptParked, cancelParked, newPark, watchLines,

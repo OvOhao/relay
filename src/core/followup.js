@@ -10,7 +10,7 @@
 // then = { task (required), agent ("claude" default | "codex"), thread, effort, model, title, priority, account,
 //          read_only (default true unless scope or write_paths is given), scope, write_paths, context,
 //          on ("always" default: also after a failure, so the follow-up can diagnose it | "success") }
-// One level only: a follow-up has no `then` of its own.
+// Callers supply additional follow-ups through steps. Relay carries the remaining steps in the child job record.
 
 const ON = ['always', 'success'];
 const KEYS = ['task', 'agent', 'thread', 'effort', 'model', 'title', 'priority', 'account', 'read_only', 'scope', 'write_paths', 'context', 'on'];

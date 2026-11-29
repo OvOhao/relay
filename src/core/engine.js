@@ -282,6 +282,10 @@ class Engine extends EventEmitter {
         this.accepts = taking.map((x) => x.name);
         return this._wait(0);
       }
+      // All leaders reserve from the same four Codex slots under this pick lock.
+      const codexFull = (counts) => this.provider === 'codex' && max != null &&
+        registry.reduce((total, account) => total + (providerOf(account) === 'codex' ? counts.get(account.name) || 0 : 0), 0) >= 4;
+      if (codexFull(load)) return this._wait(0);
       let open = openIn(ready, load);
       if (pinnedReady ? !pinnedRoom(load) : ready.length && !open.length) return this._wait(0);
       // The fair queue: the waiting jobs that rank before this one take the free slots first, each one the slot the
@@ -302,6 +306,7 @@ class Engine extends EventEmitter {
             }
             if (n) seen.set(n, (seen.get(n) || 0) + 1);
           }
+          if (codexFull(seen)) return this._wait(ahead.length);
           open = openIn(ready, seen);
           if (pinnedReady ? !pinnedRoom(seen) : !open.length) return this._wait(ahead.length);
         }

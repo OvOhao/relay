@@ -73,11 +73,49 @@ const workerSchema = {
   required: ['task', 'cwd'],
 };
 
+const participant = {
+  type: 'object',
+  additionalProperties: false,
+  required: ['agent', 'role'],
+  properties: {
+    agent: workerSchema.properties.agent,
+    role: { type: 'string' },
+    model: workerSchema.properties.model,
+    effort: workerSchema.properties.effort,
+    read_only: { type: 'boolean' },
+    scope: workerSchema.properties.scope,
+    write_paths: workerSchema.properties.write_paths,
+  },
+};
+const workflowSchema = {
+  ...workerSchema,
+  required: ['cwd'],
+  anyOf: [{ required: ['task'] }, { required: ['dialogue'] }],
+  properties: {
+    ...workerSchema.properties,
+    steps: {
+      type: 'array', minItems: 1, maxItems: 6, items: workerSchema.properties.then,
+      description: 'Ordered follow-ups. Each receives the goal and preceding results. Default on: success.',
+    },
+    dialogue: {
+      type: 'object', required: ['participants', 'task', 'rounds'],
+      description: 'Alternate two roles, read-only by default. Wait or cancel using the first job id.',
+      properties: {
+        participants: { type: 'array', minItems: 2, maxItems: 2, items: participant },
+        rounds: { type: 'integer', minimum: 1, maximum: 6 },
+        task: { type: 'string' },
+        stop_when: { type: 'string', enum: ['agree', 'rounds'] },
+        read_only: { type: 'boolean' },
+      },
+    },
+  },
+};
+
 const TOOLS = [
   {
     name: 'relay_run',
     description: 'Run one short worker job and return its result. Supply a self-contained task and context. For longer jobs use relay_start and relay_wait.',
-    inputSchema: { ...workerSchema, properties: { ...workerSchema.properties, detail: DETAIL } },
+    inputSchema: { ...workflowSchema, properties: { ...workflowSchema.properties, detail: DETAIL } },
   },
   {
     name: 'relay_status',
@@ -108,12 +146,12 @@ const JOB_IDS = { type: 'array', items: { type: 'string' }, description: 'Job id
 TOOLS.push(
   {
     name: 'relay_start',
-    description: 'Start a background worker and return its job id. Collect with relay_wait or relay_poll.',
-    inputSchema: workerSchema,
+    description: 'Start a background worker, pipeline or dialogue and return its first job id. Collect with relay_wait or relay_poll.',
+    inputSchema: workflowSchema,
   },
   {
     name: 'relay_wait',
-    description: 'Wait for jobs or their follow-ups to finish or park. A timeout leaves jobs running.',
+    description: 'Wait on the first id for all pipeline steps or dialogue turns to finish, or for a worker to park. A timeout leaves jobs running.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -140,7 +178,7 @@ TOOLS.push(
   },
   {
     name: 'relay_cancel',
-    description: 'Stop background jobs started with relay_start (or parked from relay_run): the worker is stopped, its folder freed, and the ledger notes it was cancelled. A parked job is cancelled without waking. A job on a thread can be continued later with the same thread name.',
+    description: 'Stop background jobs started with relay_start (or parked from relay_run): the worker is stopped, its folder freed, and the ledger notes it was cancelled. Cancel the first job id to stop a whole pipeline or dialogue. A parked job is cancelled without waking. A job on a thread can be continued later with the same thread name.',
     inputSchema: { type: 'object', properties: { job_ids: JOB_IDS }, required: ['job_ids'] },
   },
 );

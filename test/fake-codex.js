@@ -167,6 +167,6 @@ process.stdin.on('end', async () => {
   if (behaviour === 'filechange') out({ type: 'item.completed', item: { id: 'item_fc', type: 'file_change', changes: [{ path: path.join(process.cwd(), 'codex-wrote.txt'), kind: 'add' }], status: 'completed' } });
   out({ type: 'item.started', item: { id: 'item_0', type: 'command_execution', command: "/bin/zsh -lc 'rg --files'", aggregated_output: '', exit_code: null, status: 'in_progress' } });
   out({ type: 'item.completed', item: { id: 'item_0', type: 'command_execution', command: "/bin/zsh -lc 'rg --files'", aggregated_output: 'a.txt\n', exit_code: 0, status: 'completed' } });
-  out({ type: 'item.completed', item: { id: 'item_1', type: 'agent_message', text: `Review by ${account}: no problems found.${resume ? ' (resumed)' : ''}` } });
+  out({ type: 'item.completed', item: { id: 'item_1', type: 'agent_message', text: behaviour === 'agree' ? 'SUMMARY: Adopt the plan.\nAGREE' : `Review by ${account}: no problems found.${resume ? ' (resumed)' : ''}` } });
   out({ type: 'turn.completed', usage: { input_tokens: 10, cached_input_tokens: 0, output_tokens: 5 } });
 });

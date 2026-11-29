@@ -33,7 +33,9 @@ async function callTool(name, args, { onProgress = () => {}, signal = null } = {
   }
   if (name === 'relay_run') {
     const createdAt = Date.now();
-    const req = { ...jobs.workerRequest(args), ownerLeader: caller };
+    let req;
+    try { req = await jobs.workflowRequest(args, caller); }
+    catch (e) { return { text: e.message, isError: true }; }
     // deadline_min: at the deadline the call is cancelled (on_deadline "cancel") or only flagged ("flag")
     const dl = jobs.cleanDeadline(req.deadlineMin, req.onDeadline);
     let runSignal = signal;

@@ -232,7 +232,7 @@ const ISOLATED_NOTE = 'This is an ISOLATED job (an independent review or audit):
 // claudeDefault: a Claude job in Claude Code's "default" permission mode (read-only jobs): told what that mode refuses.
 // codexInfo: a Codex job ({ write: [folders it may write, relative], network }; write empty for a read-only job): told
 // what its sandbox allows, and how to end its report (a follow-up job, `then`, reads it).
-function buildPrompt({ task, context, ledger, resumed, scopes = null, isolated = false, readOnly = false, hidePaths = null, writePaths = null, protectedPaths = null, outputFile = '', handoff = null, claudeDefault = false, watchProject = false, codexInfo = null }) {
+function buildPrompt({ dialogue = null, task, context, ledger, resumed, scopes = null, isolated = false, readOnly = false, hidePaths = null, writePaths = null, protectedPaths = null, outputFile = '', handoff = null, claudeDefault = false, watchProject = false, codexInfo = null }) {
   const limit = readOnly
     ? `This job is READ-ONLY: do not create, change or delete any file in the project, neither with edit tools (they are disabled) nor with shell commands (no redirects, no python or other scripts that write)${outputFile ? '; Relay writes the report file itself' : ''}. ${claudeDefault
       ? 'It runs in Claude Code\'s "default" permission mode, where nobody can approve a request: reading files outside the current folder, writing anywhere (also /tmp), and shell commands that are neither read-only nor in the allowed list (Relay\'s Settings, the project\'s health_checks) are refused. Keep commands simple (one command per call; `cmd; echo $?` counts as two), and when a call you need is refused, say exactly which in your report instead of trying variants.'
@@ -248,7 +248,7 @@ function buildPrompt({ task, context, ledger, resumed, scopes = null, isolated =
     protectedPaths && protectedPaths.length ? `Protected by the project's rules, never change, move or delete: ${protectedPaths.join(', ')}. A change there makes Relay fail the job.` : '',
     outputFile ? `Relay saves your final report to ${outputFile} itself when you finish: do not write that file yourself; put the complete content (Markdown) in your final reply.` : '',
     codexInfo && codexInfo.write && codexInfo.write.length ? codexSandboxNote(codexInfo) : '',
-    codexInfo ? CODEX_REPORT : '',
+    codexInfo && !dialogue ? CODEX_REPORT : '',
   ].filter(Boolean);
   if (resumed) {
     return [
@@ -288,8 +288,8 @@ function buildPrompt({ task, context, ledger, resumed, scopes = null, isolated =
     '- Do the whole task. Do not stop to ask questions unless you are truly blocked; state your assumptions instead.',
     '- Do not delegate further. If a command or edit is refused by permissions, say exactly what was refused.',
     '- Finish with a short report the dispatcher will read: what you did, files changed, how you verified, open issues or follow-ups.',
-    project.SUMMARY_INSTRUCTIONS,
-    park.INSTRUCTIONS,
+    dialogue ? 'Include a SUMMARY: line. Finish with AGREE or DISAGREE: <one line>.' : project.SUMMARY_INSTRUCTIONS,
+    dialogue ? '' : park.INSTRUCTIONS,
     ...(watchProject ? [park.PROJECT_WATCH] : []),
   ].join('\n');
 }
@@ -508,7 +508,7 @@ function checkFlags(checks, capSec) {
 
 async function runWorker({
   task, context = '', cwd, thread = '', readOnly = false, model = '', effort = '', title = '', account = '', scope = null, preset = '', agent = '',
-  isolated = false, hidePaths = null, writePaths = null, outputFile = '', overwrite = false, priority = '', network = null, then = null,
+  isolated = false, hidePaths = null, writePaths = null, outputFile = '', overwrite = false, priority = '', network = null, then = null, dialogue = null,
   onProgress = () => {}, signal = null, validateOnly = false, wake = null, jobId = '', background = false, limitReport = false,
   deadlineMin = null, onDeadline = '', ownerLeader, force = false,
 }) {
@@ -809,6 +809,7 @@ async function runWorker({
       codexSandbox = codexSandboxFor({ cwd, writeOnly, config, network: net === true ? true : net === 'off' ? 'off' : 'local', isolated: isolatedJob, tmp: fs.existsSync(tmp) ? tmp : '' });
     }
     const promptBase = {
+      dialogue,
       codexInfo: codex ? { write: codexSandbox ? codexSandbox.write.map((w) => path.relative(cwd, w).split(path.sep).join('/') || '.') : [], network: codexSandbox ? netModeOf(codexSandbox) : 'off', git: !!(codexSandbox && codexSandbox.gitDirs.length) } : null,
       context: String(context || ''), scopes: run.scopes,
       isolated: isolatedJob, readOnly: !!readOnly, claudeDefault: !!readOnly && !codex, hidePaths: hide, writePaths: writeOnly, outputFile: out ? out.rel : '',
@@ -822,7 +823,7 @@ async function runWorker({
     const prompt = wake ? park.wakePrompt(wake.n || 1, wakeOpts) : buildPrompt({
       ...promptBase, task: String(task), resumed: !!existing?.sessionId,
       // an isolated job gets no ledger at all: not even what other threads did meanwhile
-      ledger: isolatedJob ? '' : memory.ledgerText(cwd, existing ? { sinceMs: existing.updatedAt, excludeThread: thread } : {}),
+      ledger: isolatedJob || dialogue ? '' : memory.ledgerText(cwd, existing ? { sinceMs: existing.updatedAt, excludeThread: thread } : {}),
     });
     // The first prompt of a new session that takes over from a full one: the handoff note, then the task (a wake: the
     // scheduled check, with the job's original task for reference).
@@ -837,7 +838,7 @@ async function runWorker({
         `Previous relay-summary: ${JSON.stringify(wake.relaySummary || project.parseSummary(wake.report).summary)}`,
         `The job's original task, for reference:\n${task}`,
       ].join('\n\n') : String(task),
-      ledger: isolatedJob ? '' : memory.ledgerText(cwd, {}),
+      ledger: isolatedJob || dialogue ? '' : memory.ledgerText(cwd, {}),
     });
     // Context handoff: how full the session it continues was at the end of its last run.
     const src = wake || existing || {};

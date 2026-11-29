@@ -42,8 +42,9 @@ function sandbox(accounts, usage = {}, { jobsPerWorker = 3 } = {}) {
   const { Engine } = require(`${SRC}/core/engine`);
   const engines = [];
   // a job's pick that keeps its reservation (as a running job would), so picks add up
-  const job = ({ pinned = null } = {}) => {
+  const job = ({ pinned = null, provider = 'claude' } = {}) => {
     const e = new Engine();
+    e.provider = provider;
     e.filter = (x) => store.isWorker(x);
     e.maxPerAccount = store.jobsPerWorker();
     if (pinned) e.pinned = pinned;
@@ -255,4 +256,11 @@ test('a limited worker card shows the reset alongside its accessible takes-jobs 
   assert.equal(String(toggle.attrs['aria-checked']), 'false');
   assert.equal(toggle.attrs['data-name'], 'worker');
   assert.ok(card.kids.some(k => k?.kids?.includes('12345')));
+});
+
+test('Codex workers share four reservations across accounts', () => {
+  const s = sandbox([['cx1', { provider: 'codex', maxJobs: 3 }], ['cx2', { provider: 'codex', maxJobs: 3 }]]);
+  const picks = Array.from({ length: 5 }, () => s.job({ provider: 'codex' }));
+  assert.deepEqual(picks.slice(0, 4).sort(), ['cx1', 'cx1', 'cx2', 'cx2']);
+  assert.equal(picks[4], 'BUSY');
 });

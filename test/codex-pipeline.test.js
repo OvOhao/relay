@@ -385,3 +385,108 @@ test('a Codex wake uses a fresh session and the parked report on another account
   assert.deepEqual(s.execs().map(x => x.account), ['cx2']);
   assert.match(s.execs()[0].prompt, /Parked build output/);
 });
+
+test('two follow-ups keep the original goal and root wait reaches the final worker', async () => {
+  const s = sandbox({ w1: ['ok', 'ok'], cx1: ['ok'] });
+  const st = await toolCall('relay_start', { cwd: s.project, task: 'Original request', read_only: true,
+    steps: [{ agent: 'codex', task: 'Review' }, { agent: 'claude', task: 'Conclude' }] });
+  assert.equal(st.isError, false, st.text);
+  const id = jobId(st.text);
+  const w = await toolCall('relay_wait', { job_ids: [id], timeout_sec: WAIT_SEC });
+  const jobs = require('../src/core/jobs');
+  const second = jobs.read(jobs.read(id).followUp.id);
+  const last = jobs.read(second.followUp.id);
+  assert.equal(last.state, 'done', w.text);
+  assert.match(last.request.task, /Original goal: Original request/);
+  assert.ok(w.text.includes(second.id) && w.text.includes(last.id));
+});
+
+test('dialogue alternates roles, bounds context, and recognizes consecutive agreement', () => {
+  const { compile, recordTurn } = require('../src/core/workflows');
+  const dialogue = { participants: [{ agent: 'claude', role: 'proposer' }, { agent: 'codex', role: 'critic' }], rounds: 6, task: 'Review plan' };
+  const plan = compile({ dialogue });
+  assert.equal(plan.remaining.length, 10);
+  assert.deepEqual([plan.args.agent, plan.args.then.agent, plan.remaining[0].agent], ['claude', 'codex', 'claude']);
+  const one = recordTurn(plan.dialogue, { ok: true, report: 'SUMMARY: ' + 'a'.repeat(10000) + '\nAGREE' });
+  assert.equal(one.stop, false);
+  assert.equal(one.input.length, 8000);
+  assert.equal(one.next.summary.length, 2000);
+  const two = recordTurn(one.next, { ok: true, report: 'SUMMARY: ship\nAGREE' });
+  assert.equal(two.stop, true);
+  assert.equal(two.result.rounds, 1);
+  assert.throws(() => compile({ dialogue: { ...dialogue, rounds: 7 } }));
+});
+
+test('dialogue with two fake providers ends after consecutive agreements', async () => {
+  const s = sandbox({ w1: ['ok'], cx1: ['agree'] });
+  process.env.FAKE_REPORT = 'SUMMARY: Adopt the plan.\nAGREE';
+  try {
+    const st = await toolCall('relay_start', { cwd: s.project, dialogue: { task: 'Evaluate the plan', rounds: 6,
+      participants: [{ agent: 'claude', role: 'proposer' }, { agent: 'codex', role: 'critic' }] } });
+    assert.equal(st.isError, false, st.text);
+    const id = jobId(st.text);
+    const wait = await toolCall('relay_wait', { job_ids: [id], timeout_sec: WAIT_SEC });
+    assert.match(wait.text, /"rounds": 1/, wait.text);
+    assert.equal(s.execs().length, 1);
+    assert.equal(s.claudeRuns().length, 1);
+  } finally { delete process.env.FAKE_REPORT; }
+});
+
+test('root cancellation reaches a queued third job and prevents a fourth', async () => {
+  const s = sandbox({ w1: ['ok', 'ok'] }, [['lead', { desktop: true }], ['w1'], ['cx1', { provider: 'codex', acceptsJobs: false }]]);
+  const jobs = require('../src/core/jobs');
+  const start = await toolCall('relay_start', { cwd: s.project, task: 'Draft', read_only: true,
+    steps: [{ task: 'Review' }, { agent: 'codex', task: 'Fix', scope: ['src'] }, { task: 'Verify' }] });
+  const id = jobId(start.text);
+  let queued;
+  try {
+    const deadline = Date.now() + WAIT_SEC * 1000;
+    while (!queued && Date.now() < deadline) {
+      const second = jobs.read(id)?.followUp?.id;
+      queued = second && jobs.read(second)?.followUp?.id;
+      if (!queued) await new Promise(resolve => setTimeout(resolve, 200));
+    }
+    assert.ok(queued, 'third job queued');
+  } finally {
+    await toolCall('relay_cancel', { job_ids: [id] });
+  }
+  await toolCall('relay_wait', { job_ids: [id], timeout_sec: WAIT_SEC });
+  assert.equal(jobs.read(queued).state, 'cancelled');
+  assert.ok(!jobs.read(queued).followUp?.id);
+  assert.equal(s.execs().length, 0);
+});
+
+test('a failed pipeline step only starts the next worker on always', async () => {
+  for (const on of ['success', 'always']) {
+    const s = sandbox({ cx1: ['buildfail'], w1: ['ok', 'ok'] });
+    const start = await toolCall('relay_start', { cwd: s.project, task: 'Prepare a parser change.', read_only: true,
+      steps: [{ agent: 'codex', task: 'Implement', scope: ['src'] }, { agent: 'claude', task: 'Diagnose', on }] });
+    const id = jobId(start.text);
+    await toolCall('relay_wait', { job_ids: [id], timeout_sec: WAIT_SEC });
+    const jobs = require('../src/core/jobs');
+    const failed = jobs.read(jobs.read(id).followUp.id);
+    assert.equal(failed.state, 'failed');
+    if (on === 'success') {
+      assert.ok(!failed.followUp.id);
+    } else {
+      const last = jobs.read(failed.followUp.id);
+      assert.equal(last.state, 'done');
+      assert.match(last.request.task, /exit 1/);
+      assert.match(last.request.task, /Original goal: Prepare a parser change/);
+    }
+  }
+});
+
+test('rounds mode completes its budget even when both fake participants agree', async () => {
+  const s = sandbox({ w1: ['ok', 'ok'], cx1: ['agree', 'agree'] });
+  process.env.FAKE_REPORT = 'SUMMARY: Adopt the plan.\nAGREE';
+  try {
+    const st = await toolCall('relay_start', { cwd: s.project, dialogue: { task: 'Evaluate the plan', rounds: 2, stop_when: 'rounds',
+      participants: [{ agent: 'claude', role: 'proposer' }, { agent: 'codex', role: 'critic' }] } });
+    const id = jobId(st.text);
+    const wait = await toolCall('relay_wait', { job_ids: [id], timeout_sec: WAIT_SEC });
+    assert.match(wait.text, /"rounds": 2/, wait.text);
+    assert.equal(s.execs().length, 2);
+    assert.equal(s.claudeRuns().length, 2);
+  } finally { delete process.env.FAKE_REPORT; }
+});
