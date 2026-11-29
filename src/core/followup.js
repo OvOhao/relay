@@ -44,12 +44,12 @@ function childRequest(then, { cwd, parentTitle = '', input = '', priority = '' }
 }
 
 // Checked when the first job is started, exactly as if the follow-up were started on its own: { then } or { error }.
-async function checkThen(raw, { cwd, parentTitle = '' } = {}) {
+async function checkThen(raw, { cwd, parentTitle = '', ownerLeader, force } = {}) {
   const c = cleanThen(raw);
   if (c.error) return c;
   const { runWorker } = require('./workers');
   const req = childRequest(c.then, { cwd, parentTitle, input: '(the first job\'s results)' });
-  const check = await runWorker({ ...req, validateOnly: true });
+  const check = await runWorker({ ...req, ownerLeader, force, validateOnly: true });
   if (!check.ok) return { error: `then (the follow-up job) was refused: ${check.text}` };
   return { then: c.then };
 }

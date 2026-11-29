@@ -30,11 +30,26 @@ const writeJson = (f, data) => fslock.writeJson(f, data);
 // ---- threads ----
 const listThreads = (cwd) => readJson(file(cwd, 'threads.json'), {});
 const getThread = (cwd, name) => listThreads(cwd)[name] || null;
+function claimThread(cwd, name, caller, force, save) {
+  const leaders = require('./leaders');
+  const f = file(cwd, 'thread-owners.json');
+  fslock.withFileLock(f, () => {
+    const owners = new Map(Object.entries(fslock.readJson(f, {})));
+    const prior = getThread(cwd, name);
+    const ownerLeader = owners.get(name) || (prior ? leaders.owner(prior) : caller);
+    leaders.authorize({ ownerLeader }, caller, force, 'Thread ' + name + ' in ' + cwd, save);
+    if (save && !owners.has(name)) {
+      owners.set(name, ownerLeader);
+      writeJson(f, Object.fromEntries(owners));
+    }
+  });
+}
 function putThread(cwd, name, data) {
   const f = file(cwd, 'threads.json');
   fslock.withFileLock(f, () => { // two windows finishing threads of the same project at once must not drop one
     const all = readJson(f, {});
-    all[name] = { ...(all[name] || { createdAt: Date.now() }), ...data, updatedAt: Date.now() };
+    const ownerLeader = readJson(file(cwd, 'thread-owners.json'), {})[name] || require('./leaders').legacy();
+    all[name] = { ownerLeader, ...(all[name] || { createdAt: Date.now() }), ...data, updatedAt: Date.now() };
     writeJson(f, all);
   });
 }
@@ -390,7 +405,7 @@ function acquireScopes(cwd, scopes, info = {}, { legacy = true } = {}) {
 
 module.exports = {
   recentProjects,
-  projectDir, listThreads, getThread, putThread, appendLedger, readLedger, recentRuns, ledgerText,
+  projectDir, claimThread, listThreads, getThread, putThread, appendLedger, readLedger, recentRuns, ledgerText,
   acquireLock, lockHolder, joinQueue, queue, releaseAll, writeRun, removeRun, listRuns, STALE_MS,
   acquireScopes, liveScopeLocks, overlaps, clash,
 };

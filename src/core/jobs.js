@@ -1,4 +1,6 @@
 'use strict';
+const leaders = require('./leaders');
+
 // Background jobs (relay_start / relay_poll / relay_wait / relay_cancel): the same worker run as relay_run, but in a
 // detached process of its own (src/job-runner.js), so the leader gets a job id at once and keeps talking to the user.
 // Each job is one record, ~/.relay/jobs/<id>.json, written atomically: the request (no secrets: only what the leader
@@ -82,7 +84,7 @@ function workerRequest(args = {}) {
     } catch { /* cleanThen reports the invalid value */ }
   }
   return {
-    task: args.task, cwd: args.cwd, context: args.context, thread: args.thread ? String(args.thread).trim() : '', readOnly: booleanOption(args.read_only), model: args.model ? String(args.model).trim() : '',
+    force: args.force === true, task: args.task, cwd: args.cwd, context: args.context, thread: args.thread ? String(args.thread).trim() : '', readOnly: booleanOption(args.read_only), model: args.model ? String(args.model).trim() : '',
     effort: args.effort ? String(args.effort).trim() : '',
     title: args.title ? String(args.title) : '', account: args.account ? String(args.account).trim() : '', scope: args.scope ?? null,
     preset: args.preset ? String(args.preset).trim() : '',
@@ -139,6 +141,7 @@ function read(id) {
 }
 function write(job) {
   fs.mkdirSync(dir(), { recursive: true });
+  job.ownerLeader ||= job.request?.ownerLeader || leaders.owner(job);
   fslock.writeJson(jobFile(job.id), job);
 }
 // Read-modify-write under a file lock: the runner and a cancel (or a poll noticing a dead runner) may both write.
@@ -167,7 +170,7 @@ function list() {
 // size, and in the folder's mtime. A reader keeps what it parsed per file and re-reads a file only when it changed.
 
 // The fields the tray app uses; the heavy ones (report, checks, commands, history, violations, the request) are left out.
-const LIGHT_KEYS = ['id', 'state', 'account', 'title', 'project', 'cwd', 'createdAt', 'finishedAt', 'parkedAt', 'wakeAt', 'wakes', 'pid',
+const LIGHT_KEYS = ['id', 'ownerLeader', 'state', 'account', 'title', 'project', 'cwd', 'createdAt', 'finishedAt', 'parkedAt', 'wakeAt', 'wakes', 'pid',
   'manualChecks', 'acks', 'flags', 'flagAt', 'code', 'concurrentProtected', 'noProgress', 'noRunIds', 'probeBlind', 'localCompute'];
 const lightOf = (rec) => { const o = {}; for (const k of LIGHT_KEYS) if (rec[k] !== undefined) o[k] = rec[k]; return o; };
 const LIGHT_RESCAN_MS = 60 * 1000; // stat every file at least this often, whatever the folder's mtime says
@@ -402,11 +405,14 @@ const clipText = (s, n) => { const t = String(s || '').replace(/\s+/g, ' ').trim
 // One line listing them for every job in `views` that has any ('' when none): put at the top of poll/wait/status.
 // A parked job whose wake is overdue (see isOverdue) is listed too: "wake overdue by N min" (no relay_ack: it leaves
 // the line once it wakes).
-function needsActionLine(views, now = Date.now()) {
+function needsActionLine(views, now = Date.now(), caller = process.env.RELAY_LEADER || leaders.legacy()) {
+  let others = 0;
   const seen = new Set();
   const parts = (views || []).filter(Boolean).filter((v) => !seen.has(v.id) && seen.add(v.id))
     .map((v) => ({ v, what: [...needsAction(v), ...(isOverdue(v, now) ? [`wake overdue by ${Math.round(overdueMs(v, now) / 60000)} min`] : [])] })).filter((x) => x.what.length)
+    .filter(({ v, what }) => { if (leaders.owner(v) === caller) return true; others += what.length; return false; })
     .map(({ v, what }) => `${v.id}${v.title ? ` "${String(v.title).slice(0, 40)}"` : ''}: ${what.join(', ')}`);
+  if (others) parts.push(others + ' item(s) belonging to other leaders');
   return parts.length ? `Needs action: ${parts.join('; ')}. (Resolved one? relay_ack records it.)` : '';
 }
 
@@ -459,7 +465,7 @@ const flagReasons = {
 function briefResult(v, elapsed, parkedEvent) {
   const project = require('./project');
   const summary = v.relaySummary || (!v.summaryNote && project.parseSummary(v.report).summary);
-  const header = [`## Job ${v.id}`, `${v.state.toUpperCase()}${v.state !== 'done' && v.code && v.code !== v.state && v.code !== 'parked' ? ` (${v.code})` : ''}`, flagsLabel(v), v.title && `"${v.title}"`,
+  const header = [`## Job ${v.id}`, `${v.state.toUpperCase()}${v.state !== 'done' && v.code && v.code !== v.state && v.code !== 'parked' ? ` (${v.code})` : ''}`, flagsLabel(v), 'owner ' + leaders.owner(v), v.title && `"${v.title}"`,
     v.account && `account ${accountLabel(v.account)}`, (v.model || v.request?.model) && `model ${v.model || v.request.model}`,
     `${parkedEvent ? 'elapsed' : 'took'} ${elapsed}`].filter(Boolean).join(' · ');
   const lines = [header];
@@ -496,6 +502,7 @@ function describe(v, { withReport = true, detail = 'full', parkedEvent = newPark
   const elapsed = dur((v.finishedAt || Date.now()) - (v.createdAt || Date.now()));
   if (!fullDetail(detail) && (FINISHED.has(v.state) || parkedEvent)) return briefResult(v, elapsed, parkedEvent);
   const bits = [
+    'owner ' + leaders.owner(v),
     v.account ? `account ${accountLabel(v.account)}` : v.lastAccount ? `no worker yet (last ran on ${accountLabel(v.lastAccount)})` : '',
     r.isolated ? 'isolated' : '',
     Array.isArray(v.writePaths) && v.writePaths.length ? `write only ${v.writePaths.join(', ')}` : '',
@@ -842,7 +849,7 @@ function parkedOn(account) {
 // ---- relay_wake ----
 // The leader window wakes parked jobs now for a progress check (by job ids, or every parked job of one worker).
 // Worker sessions (Relay's own runs, RELAY_TAKEOVER set) are refused.
-function wake({ job_ids: ids, account } = {}, { env = process.env } = {}) {
+function wake({ job_ids: ids, account, force } = {}, { env = process.env } = {}) {
   if (env.RELAY_TAKEOVER) return { text: 'relay_wake refused: this is a Relay worker session. Only the leader window can wake parked jobs.', isError: true };
   const hasIds = Array.isArray(ids) && ids.length;
   if (!hasIds && !account) return { text: 'relay_wake needs job_ids (parked jobs) or account (a worker\'s e-mail or name: wakes every job parked on it).', isError: true };
@@ -852,9 +859,12 @@ function wake({ job_ids: ids, account } = {}, { env = process.env } = {}) {
     const { acct, jobs: parked } = parkedOn(account);
     if (!acct) return { text: `No Relay account "${account}" (relay_status lists them).`, isError: true };
     if (!parked.length) return { text: `${acct.email || acct.name} has no parked jobs: nothing to wake.`, woken: [] };
-    target = parked.map((j) => j.id);
+    target = parked.filter(j => force === true || leaders.owner(j) === leaders.resolve(env)).map((j) => j.id);
     head = `${acct.email || acct.name}: ${parked.length} parked job${parked.length > 1 ? 's' : ''}.`;
   }
+  const denied = checkOwners(target, env, force, 'relay_wake');
+  if (denied) return denied;
+  if (!target.length) return { text: 'No parked jobs owned by ' + leaders.resolve(env), woken: [] };
   const res = wakeNow(target, { by: callerIdentity(env), env });
   const ok = res.filter((r) => r.ok);
   const lines = [
@@ -868,11 +878,15 @@ function wake({ job_ids: ids, account } = {}, { env = process.env } = {}) {
 // ---- relay_start ----
 // Validates exactly like relay_run (runWorker with validateOnly), then records the job and starts its runner, detached:
 // it has its own log file and no stdin from the caller, so it outlives this process, the MCP server and the window.
-async function start(args, { env = process.env, via = '' } = {}) {
+async function start(args, { env = process.env, via = '', ownerLeader = leaders.resolve(env) } = {}) {
   const { runWorker } = require('./workers');
-  const req = workerRequest(args);
+  const req = { ...workerRequest(args), ownerLeader };
   const check = await runWorker({ ...req, validateOnly: true });
   if (!check.ok) return { text: check.text, isError: isErrorResult(check) };
+  if (req.thread) {
+    try { memory.claimThread(req.cwd, req.thread, ownerLeader, req.force, true); }
+    catch (e) { return { text: e.message, isError: true }; }
+  }
   try { prune(); } catch { /* never blocks a start */ }
 
   const id = newId();
@@ -920,6 +934,8 @@ function prepareFollowUp({ parentId = '', req, rec = {}, out, title = '', provid
   if (!go.run) return { skipped: go.why };
   const input = fu.buildInput({ id: parentId, title, provider, account: accountLabel(account), out, rec });
   const childReq = fu.childRequest(c.then, { cwd: req.cwd, parentTitle: title, input, priority: req.priority || '' });
+  childReq.ownerLeader = req.ownerLeader || leaders.legacy();
+  childReq.force = req.force === true;
   const id = newId();
   const cwd = path.resolve(req.cwd);
   write({
@@ -954,7 +970,7 @@ function followUpAfterRun(req, out, { env = process.env, parentId = '' } = {}) {
 
 // Synchronous runs have no runner record. Keep the report before returning a brief view
 // so its poll hint works in a later tool-call process.
-function finishedRun(req, out, createdAt, startFollowUp) {
+function finishedRun(req, out, createdAt, startFollowUp, detail = 'brief') {
   const job = {
     id: newId(),
     state: out.ok ? 'done' : out.code === 'cancelled' ? 'cancelled' : 'failed',
@@ -967,6 +983,7 @@ function finishedRun(req, out, createdAt, startFollowUp) {
     return [`[relay] Could not save the job record: ${error.message}`, out.text, followUp].filter(Boolean).join('\n');
   }
   const followUp = startFollowUp ? followUpAfterRun(req, out, { parentId: job.id }) : '';
+  if (fullDetail(detail)) return [out.text, followUp].filter(Boolean).join('\n\n');
   return [needsActionLine([job]), describe(job, { detail: 'brief' }), followUp].filter(Boolean).join('\n');
 }
 
@@ -1000,7 +1017,7 @@ const sleep = (ms, signal) => new Promise((resolve) => {
 const newPark = (v) => v.state === 'parked' && (v.parkedAt || 0) > (v.parkSeenAt || 0);
 function markParksSeen(views) {
   for (const v of views) {
-    if (!newPark(v)) continue;
+    if (process.env.RELAY_TAKEOVER || !newPark(v) || leaders.owner(v) !== (process.env.RELAY_LEADER || leaders.legacy())) continue;
     try { update(v.id, (cur) => (cur.state === 'parked' && cur.parkedAt === v.parkedAt ? { ...cur, parkSeenAt: Date.now() } : null)); } catch { /* reported again next time */ }
   }
 }
@@ -1084,18 +1101,30 @@ function matchItems(items, want) {
 }
 function callerIdentity(env = process.env) {
   const real = (v) => (v && !String(v).includes('${') ? String(v).trim() : '');
+  if (env.RELAY_LEADER) return leaders.resolve(env);
   const email = real(env.CLAUDE_CODE_USER_EMAIL);
   if (email) return email;
   try { const seen = store.getLeaderSeen(); if (seen && seen.email) return `${seen.email} (last window seen by Relay)`; } catch { /* none */ }
   return 'the leader window (account unknown)';
 }
-function ack({ job_ids: ids, resolution, flags } = {}, { env = process.env, now = Date.now() } = {}) {
+function checkOwners(ids, env, force, action) {
+  try {
+    const caller = leaders.resolve(env);
+    for (const id of ids) {
+      const job = read(id);
+      if (job) leaders.authorize(job, caller, force, action + ' ' + id);
+    }
+  } catch (e) { return { text: e.message, isError: true }; }
+}
+function ack({ job_ids: ids, resolution, flags, force } = {}, { env = process.env, now = Date.now() } = {}) {
   if (env.RELAY_TAKEOVER) return { text: 'relay_ack refused: this is a Relay worker session. Only the leader window can acknowledge flags; report what you found instead.', isError: true };
   if (!Array.isArray(ids) || !ids.length) return { text: 'relay_ack needs job_ids (the flagged jobs).', isError: true };
   const reason = String(resolution == null ? '' : resolution).replace(/\s+/g, ' ').trim();
   if (!reason) return { text: 'relay_ack needs a resolution: what you found and why no action is needed, e.g. "false positive: concurrent changes by other jobs, see job k3x9p2q1-4f7a".', isError: true };
   if (flags != null && !Array.isArray(flags)) return { text: 'flags must be a list of flag names, e.g. ["CHECKS_FAILED"].', isError: true };
   const want = (flags || []).map((f) => String(f).trim()).filter(Boolean);
+  const denied = checkOwners(ids, env, force, 'relay_ack');
+  if (denied) return denied;
   const by = callerIdentity(env);
   const entry = { at: now, by, resolution: reason.slice(0, ACK_REASON_MAX) };
   const out = [];
@@ -1137,9 +1166,12 @@ function ack({ job_ids: ids, resolution, flags } = {}, { env = process.env, now 
 }
 
 // ---- relay_cancel ----
-async function cancel({ job_ids: ids } = {}, { timeoutMs = 20000, pollMs = 250 } = {}) {
+async function cancel({ job_ids: ids, force } = {}, { env = process.env, timeoutMs = 20000, pollMs = 250 } = {}) {
   if (!Array.isArray(ids) || !ids.length) return { text: 'relay_cancel needs job_ids.', isError: true };
   const out = [];
+  if (env.RELAY_TAKEOVER) return { text: 'Only leaders can cancel jobs.', isError: true };
+  const denied = checkOwners(ids, env, force, 'relay_cancel');
+  if (denied) return denied;
   const todo = [...new Set(ids.map(String))];
   for (let k = 0; k < todo.length; k++) {
     const id = todo[k];
@@ -1147,7 +1179,10 @@ async function cancel({ job_ids: ids } = {}, { timeoutMs = 20000, pollMs = 250 }
     if (!job) { out.push(`Job ${id}: no such job.`); continue; }
     // a finished job whose follow-up (then) still runs: the follow-up is stopped instead
     const kid = FINISHED.has(job.state) && job.followUp && job.followUp.id ? read(job.followUp.id) : null;
-    if (kid && !FINISHED.has(kid.state) && !todo.includes(kid.id)) { out.push(`Job ${id}: already ${job.state}; stopping its follow-up ${kid.id}.`); todo.push(kid.id); continue; }
+    if (kid && !FINISHED.has(kid.state) && !todo.includes(kid.id)) {
+      const childDenied = checkOwners([kid.id], env, force, 'relay_cancel');
+      if (childDenied) return childDenied;
+      out.push(`Job ${id}: already ${job.state}; stopping its follow-up ${kid.id}.`); todo.push(kid.id); continue; }
     if (FINISHED.has(job.state)) { out.push(`Job ${id}: already ${job.state}; nothing to stop.`); continue; }
     try { fs.writeFileSync(cancelFile(id), String(Date.now())); } catch (e) { out.push(`Job ${id}: could not ask it to stop (${e.message}).`); continue; }
     if (job.state === 'parked' && !runnerAlive(job)) { // nothing runs and no runner sleeps: just record it

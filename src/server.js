@@ -279,10 +279,13 @@ function createServer({ shell = {}, takeovers = new Takeovers() } = {}) {
     } catch { return []; }
   }
 
+  const leaders = require('./core/leaders');
   const fullState = () => {
     syncLeaderFromDesktop();
     probeCli();
     return {
+      leaders: leaders.summary(),
+      leaderJobs: jobs.listLight().map(j => ({ id: j.id, title: j.title, state: j.state, ownerLeader: leaders.owner(j) })),
       accounts: publicAccounts(),
       jobs: takeovers.snapshot(),
       connect: connect.status(),
@@ -390,6 +393,12 @@ function createServer({ shell = {}, takeovers = new Takeovers() } = {}) {
     // The recheck asks Codex's server (a few seconds): the state answers at once, the panel hears of a change later.
     'GET /api/state': () => { codexAccounts.recheck().then((c) => c && pushAccounts(), () => {}); return fullState(); },
 
+    'POST /api/leaders/add': body => { leaders.change(body); return leaders.summary(); },
+    'POST /api/leaders/remove': body => { leaders.change(body, true); return leaders.summary(); },
+    'POST /api/leaders/inbox': ({ name }) => {
+      if (!leaders.list().some(l => l.name === name)) throw Error('Unknown leader.');
+      return leaders.inbox(name);
+    },
     'POST /api/settings': (body) => {
       const before = store.loadSettings().language;
       const patch = pick(body, ['permissionMode', 'extraArgs', 'allowedTools', 'deniedTools', 'folderLock', 'jobsPerWorker', 'handoffAtTokens', 'wakeFreshAfterMin', 'presets', 'startAtLogin', 'language', 'panelPinned', 'backgroundMaxWaitMin', 'preventSleepForWakes', 'preventSleepMinutes']);

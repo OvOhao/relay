@@ -510,7 +510,7 @@ async function runWorker({
   task, context = '', cwd, thread = '', readOnly = false, model = '', effort = '', title = '', account = '', scope = null, preset = '', agent = '',
   isolated = false, hidePaths = null, writePaths = null, outputFile = '', overwrite = false, priority = '', network = null, then = null,
   onProgress = () => {}, signal = null, validateOnly = false, wake = null, jobId = '', background = false, limitReport = false,
-  deadlineMin = null, onDeadline = '',
+  deadlineMin = null, onDeadline = '', ownerLeader, force = false,
 }) {
   if (!task || !String(task).trim()) return { ok: false, code: 'bad_request', text: 'relay_run needs a task.' };
   const wantAgent = String(agent || '').trim().toLowerCase();
@@ -549,7 +549,7 @@ async function runWorker({
   if ((net === true || net === 'local') && readOnly) return { ok: false, code: 'bad_request', text: 'network is for write-capable Codex jobs (with scope or write_paths); a read-only Codex job keeps its sandbox as it is. Nothing was started.' };
   // A follow-up job (then) is checked now, exactly as if it were started on its own (core/followup.js).
   if (then != null && !wake) {
-    const ft = await require('./followup').checkThen(then, { cwd, parentTitle: title || deriveTitle(task) });
+    const ft = await require('./followup').checkThen(then, { cwd, ownerLeader, force, parentTitle: title || deriveTitle(task) });
     if (ft.error) return { ok: false, code: 'bad_request', text: ft.error };
   }
   if (codex && model && require('./backends').getBackend('codex').isClaudeModel(model)) {
@@ -646,12 +646,16 @@ async function runWorker({
     }
   }
   // relay_start: the request is checked exactly as relay_run checks it, then runs later in a background process.
+  if (thread) {
+    try { memory.claimThread(cwd, thread, ownerLeader || require('./leaders').legacy(), force, !validateOnly); }
+    catch (e) { return bad(e.message); }
+  }
   if (validateOnly) return { ok: true, code: 'valid', provider, priority: prio, healthWarning: hc.warning || '', queuedReason: codex && !readOnly ? codeQueueReason(workers) : '', thread: thread || '', title: clip(String(title || '').replace(/\s+/g, ' ').trim(), 60) || deriveTitle(task), ...(then ? { then: true } : {}) };
 
   const runId = `${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
   const givenTitle = clip(String(title || '').replace(/\s+/g, ' ').trim(), 60);
   const ledgerTitle = givenTitle || clip(task, 120);
-  const run = { provider, priority: prio, preset: usedPresets.length ? usedPresets.map((p) => p.name).join(', ') : null, project: path.basename(cwd) || cwd, cwd, scopes: scopes ? scopes.map((s) => path.relative(cwd, s)) : null, thread: thread || '', title: givenTitle || deriveTitle(task), kind: 'worker', status: 'running', account: null, lastLine: '', startedAt: Date.now(), writes: !readOnly || !!out, jobId: jobId || (wake && wake.jobId) || null, workerPid: null };
+  const run = { ownerLeader: ownerLeader || require('./leaders').legacy(), provider, priority: prio, preset: usedPresets.length ? usedPresets.map((p) => p.name).join(', ') : null, project: path.basename(cwd) || cwd, cwd, scopes: scopes ? scopes.map((s) => path.relative(cwd, s)) : null, thread: thread || '', title: givenTitle || deriveTitle(task), kind: 'worker', status: 'running', account: null, lastLine: '', startedAt: Date.now(), writes: !readOnly || !!out, jobId: jobId || (wake && wake.jobId) || null, workerPid: null };
   const tick = () => memory.writeRun(runId, { ...run, updatedAt: Date.now() });
 
   // Several jobs share one project folder: a job only waits for another when both named the files they change
@@ -1308,7 +1312,7 @@ async function runWorker({
     runMeta.wakeTiming = wakeInfo;
     unfinished.meta.wakeTiming = wakeInfo;
   }
-  const ledger = (entry) => memory.appendLedger(cwd, { ...entry, ...rulesMeta, ...(jobId || (wake && wake.jobId) ? { jobId: jobId || wake.jobId } : {}), ...(wakeInfo ? { wake: wakeInfo } : {}) });
+  const ledger = (entry) => memory.appendLedger(cwd, { ...entry, ownerLeader: run.ownerLeader, ...rulesMeta, ...(jobId || (wake && wake.jobId) ? { jobId: jobId || wake.jobId } : {}), ...(wakeInfo ? { wake: wakeInfo } : {}) });
   const resumeHint = thread && engine.sessionId ? ` Call again with thread "${thread}" to continue where it stopped.` : '';
 
   if (cancelled) {
@@ -1731,7 +1735,7 @@ function statusText(cwd) {
       const st = j.state === 'parked' ? `PARKED${who}, wakes ${when(j.wakeAt / 1000)}${j.probe && j.probe.status === 'active' ? ' at the latest' : ''}${jobsMod.isOverdue(j) ? ` (WAKE OVERDUE by ${Math.round(jobsMod.overdueMs(j) / 60000)} min)` : ''}, checks so far ${j.wakes || 0}${watching}${j.noProgress ? `, ${j.noProgress} wake${j.noProgress === 1 ? '' : 's'} in a row without progress` : ''}`
         : `${j.state}${j.state === 'waiting for worker' && j.queuePos ? ` (#${j.queuePos} in line)` : ''}${who}${j.waitReason ? ` · ${j.waitReason}` : ''}`;
       const chain = j.parentId ? ` · follow-up of ${j.parentId}` : j.request && j.request.then ? ` · then a ${(j.request.then.agent || 'claude')} job` : '';
-      lines.push(`  - ${j.id} "${j.title || ''}" (${j.project || ''}): ${st} · priority ${pr}${j.handoffs ? ` · handed off (${j.handoffs})` : ''}${chain}${fl}`);
+      lines.push(`  - ${j.id} "${j.title || ''}" (${j.project || ''}): ${st} · priority ${pr}${j.handoffs ? ` · handed off (${j.handoffs})` : ''}${chain}${fl} · owner ${require('./leaders').owner(j)}`);
     }
   }
   // Finished jobs Relay flagged (isolation breach, failed checks, protected path changed...) in the last 24 hours.
@@ -1739,12 +1743,11 @@ function statusText(cwd) {
   const flagged = jobList.filter((j) => ['done', 'failed', 'cancelled'].includes(j.state) && (j.flags || []).length && Date.now() - (j.finishedAt || 0) < 86400e3)
     .sort((x, y) => (y.finishedAt || 0) - (x.finishedAt || 0)).slice(0, 10);
   // One line at the very top with everything that needs the leader's action (finished in the last 24 h, or open).
-  const na = jobsMod.needsActionLine([...live, ...jobList.filter((j) => jobsMod.FINISHED.has(j.state) && Date.now() - (j.finishedAt || 0) < 86400e3 && jobsMod.needsAction(j).length)
-    .sort((x, y) => (y.finishedAt || 0) - (x.finishedAt || 0)).slice(0, 20)]);
+  const na = jobsMod.needsActionLine([...live, ...jobList.filter((j) => jobsMod.FINISHED.has(j.state) && Date.now() - (j.finishedAt || 0) < 86400e3 && jobsMod.needsAction(j).length)]);
   if (na) lines.unshift(na, '');
   if (flagged.length) {
     lines.push('', 'Flagged jobs (last 24 h; details with relay_poll):');
-    for (const j of flagged) lines.push(`  - ${j.id} "${j.title || ''}" (${j.project || ''}): ${j.state}, ${jobsMod.flagsLabel(j)}${jobsMod.needsAction(j).length ? '' : ' [resolved]'}`);
+    for (const j of flagged) lines.push(`  - ${j.id} "${j.title || ''}" [owner ${require('./leaders').owner(j)}] (${j.project || ''}): ${j.state}, ${jobsMod.flagsLabel(j)}${jobsMod.needsAction(j).length ? '' : ' [resolved]'}`);
   }
   // Queue waits that watch probes saw (queued -> running, last 7 days): this project's, and those of projects with a
   // watched parked job. The queue-aware park length uses their q75.

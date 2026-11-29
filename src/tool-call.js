@@ -7,12 +7,19 @@
 // folder and run file freed, and the result says "Cancelled". (A line on stdin works on Windows, where a signal
 // would just end the process before it could clean up.)
 
+const leaders = require('./core/leaders');
 const memory = require('./core/memory');
 const jobs = require('./core/jobs');
 const { runWorker, statusText } = require('./core/workers');
 
 async function callTool(name, args, { onProgress = () => {}, signal = null } = {}) {
-  if (name === 'relay_status') return { text: `${statusText(args.cwd)}\n\nTip: call relay_help for the current parameters of every Relay tool (a session opened before a Relay update may show old ones; the new ones work anyway).` };
+  const caller = leaders.resolveMcp();
+  if (process.env.RELAY_TAKEOVER && ['relay_run', 'relay_start', 'relay_cancel', 'relay_send_message', 'relay_inbox', 'relay_wait_message'].includes(name)) throw Error('Only leaders can use ' + name);
+  leaders.seen(caller);
+  if (name === 'relay_send_message') return { text: 'Sent ' + leaders.send(caller, args) };
+  if (name === 'relay_inbox') return { text: JSON.stringify(leaders.inbox(caller, args)) };
+  if (name === 'relay_wait_message') return { text: JSON.stringify(await leaders.wait(caller, args, { onProgress, signal })) };
+  if (name === 'relay_status') return { text: `${statusText(args.cwd)}\nLeader ${caller}: ${leaders.inbox(caller, { unread_only: true }).length} unread messages.\n\nTip: call relay_help for the current parameters of every Relay tool (a session opened before a Relay update may show old ones; the new ones work anyway).` };
   if (name === 'relay_help') return { text: require('./tool-defs').helpText() };
   if (name === 'relay_ledger') {
     if (!args.cwd) return { text: 'cwd is required.', isError: true };
@@ -26,7 +33,7 @@ async function callTool(name, args, { onProgress = () => {}, signal = null } = {
   }
   if (name === 'relay_run') {
     const createdAt = Date.now();
-    const req = jobs.workerRequest(args);
+    const req = { ...jobs.workerRequest(args), ownerLeader: caller };
     // deadline_min: at the deadline the call is cancelled (on_deadline "cancel") or only flagged ("flag")
     const dl = jobs.cleanDeadline(req.deadlineMin, req.onDeadline);
     let runSignal = signal;
@@ -52,8 +59,8 @@ async function callTool(name, args, { onProgress = () => {}, signal = null } = {
     // then: the follow-up job starts now in the background, with this job's results (not after a refusal or a cancel)
     const startFollowUp = req.then != null && out.code !== 'bad_request' && !signal?.aborted;
     const finished = out.ok || (out.meta && !['busy', 'workers_limited', 'no_workers'].includes(out.code));
-    if (finished && !jobs.fullDetail(args.detail)) {
-      return { text: jobs.finishedRun(req, out, createdAt, startFollowUp), isError: jobs.isErrorResult(out) };
+    if (finished) {
+      return { text: jobs.finishedRun(req, out, createdAt, startFollowUp, args.detail), isError: jobs.isErrorResult(out) };
     }
     const fu = startFollowUp ? jobs.followUpAfterRun(req, out) : '';
     return { text: fu ? `${out.text}\n\n${fu}` : out.text, isError: jobs.isErrorResult(out) };
@@ -78,7 +85,7 @@ async function run(line) {
   let result;
   // Parked jobs must wake even if their runner died (a restart, a crash): any Relay call starts a missing one.
   // parked jobs whose runner is gone, or stuck past the wake time (jobs.reviveOne)
-  try { jobs.reviveParked(process.env, { by: 'tool call' }); } catch { /* never blocks a tool call */ }
+  try { leaders.resolveMcp(); jobs.reviveParked(process.env, { by: 'tool call' }); } catch { /* never blocks a tool call */ }
   try {
     const { name, args } = JSON.parse(line);
     result = await callTool(name, args || {}, { onProgress: (l) => out({ progress: l }), signal: controller.signal });

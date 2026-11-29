@@ -11,7 +11,7 @@ const store = require('./store');
 // Relay starts from inside a Claude session (the MCP tool does) would otherwise inherit the HOST's
 // variables: API keys / tokens that would bill the wrong thing, "host handles auth", "simple mode",
 // the host's session, e-mail and socket. Strip all of them; keep only what Claude Code genuinely needs.
-const HOST_VARS = /^(ANTHROPIC_|CLAUDE_CODE_|CLAUDE_AGENT_SDK|CLAUDE_PREVIEW_|USE_(LOCAL|STAGING)_OAUTH$|CLAUDECODE$|CLAUDE_PID$|CLAUDE_EFFORT$|CLAUDE_CONFIG_DIR$)/;
+const HOST_VARS = /^(RELAY_LEADER$|ANTHROPIC_|CLAUDE_CODE_|CLAUDE_AGENT_SDK|CLAUDE_PREVIEW_|USE_(LOCAL|STAGING)_OAUTH$|CLAUDECODE$|CLAUDE_PID$|CLAUDE_EFFORT$|CLAUDE_CONFIG_DIR$)/;
 const KEEP = new Set(['CLAUDE_CODE_GIT_BASH_PATH']); // Windows: where Git Bash lives
 
 function cleanEnv(base = process.env) {

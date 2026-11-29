@@ -912,6 +912,19 @@ function settingsView() {
       h('button', { class: 'icon-btn', type: 'button', 'data-act': 'back', 'aria-label': t('back'), title: t('back') }, icon('back')),
       h('h1', { id: 'set-h' }, t('settings'))),
     h('div', { class: 'scroll', id: 'settings-scroll' }, h('div', { class: 'panel' },
+      group('leaders', 'Leaders', (S.leaders || []).map(l => h('div', { class: 'card row' },
+        h('div', { class: 'row-text' }, h('b', {}, l.name + ' · ' + l.provider),
+          h('small', {}, l.lastSeen && Date.now() - l.lastSeen < 65000 ? 'Connected' : l.lastSeen ? 'Last seen ' + new Date(l.lastSeen).toLocaleString() : 'Never connected')),
+        h('button', { 'data-act': 'leader-inbox', 'data-name': l.name }, 'Inbox (' + l.unread + ')'),
+        h('button', { 'data-act': 'leader-jobs', 'data-name': l.name }, 'Jobs'),
+        l.automatic ? null : h('button', { 'data-act': 'leader-remove', 'data-name': l.name }, 'Remove'))),
+        S.inboxName ? h('div', { class: 'card' }, h('b', {}, S.inboxName + ' inbox'), S.inboxMessages.length ?
+          S.inboxMessages.map(m => h('p', {}, m.from + ' · ' + m.subject, h('pre', {}, m.body))) : ' · Empty') : null,
+        S.jobsName ? h('div', { class: 'card' }, h('b', {}, S.jobsName + ' jobs'), (S.leaderJobs || []).filter(j => j.ownerLeader === S.jobsName)
+          .map(j => h('p', {}, [j.id, j.state, j.title].join(' · ')))) : null,
+        h('div', { class: 'card row' }, h('input', { id: 'leader-name', placeholder: 'Leader name', 'aria-label': 'Leader name' }),
+          h('select', { id: 'leader-provider', 'aria-label': 'Provider' }, ['google', 'openai', 'anthropic'].map(p => h('option', { value: p }, p))),
+          h('button', { 'data-act': 'leader-add' }, 'Add leader'))),
       group('lang', t('set_lang'), h('div', { class: 'card row' },
         h('div', { class: 'seg wide', role: 'radiogroup', 'aria-labelledby': 'g-lang' }, langBtn('en', 'English'), langBtn('zh', '中文')))),
       group('perm', t('set_perm'), h('div', { class: 'card list', role: 'radiogroup', 'aria-labelledby': 'g-perm' }, PERMS.map((m) =>
@@ -1430,6 +1443,19 @@ const ACT = {
   }),
   'preset-edit': (el) => presetSheet(Number(el.dataset.i)),
   'folder-lock': guard(async () => { S.settings = await api('/api/settings', { folderLock: S.settings.folderLock !== true }); render(); }),
+  'leader-add': guard(async () => {
+    S.leaders = await api('/api/leaders/add', { name: $('#leader-name').value, provider: $('#leader-provider').value });
+    render();
+  }),
+  'leader-remove': guard(async el => {
+    S.leaders = await api('/api/leaders/remove', { name: el.dataset.name });
+    S.inboxName = S.jobsName = ''; render();
+  }),
+  'leader-inbox': guard(async el => {
+    S.inboxMessages = await api('/api/leaders/inbox', { name: el.dataset.name });
+    S.inboxName = el.dataset.name; render();
+  }),
+  'leader-jobs': el => { S.jobsName = el.dataset.name; render(); },
   'session-setting': guard(async (el) => {
     const key = el.dataset.key;
     const field = document.getElementById(key);
@@ -1512,7 +1538,7 @@ document.addEventListener('keydown', (e) => {
 /* ---------- boot ---------- */
 function applyState(s) {
   Object.assign(S, {
-    accounts: s.accounts, jobs: s.jobs, runs: s.runs || [], recent: s.recent || [], connect: s.connect, leader: s.leader, desktop: s.desktop || S.desktop,
+    leaders: s.leaders || [], leaderJobs: s.leaderJobs || [], accounts: s.accounts, jobs: s.jobs, runs: s.runs || [], recent: s.recent || [], connect: s.connect, leader: s.leader, desktop: s.desktop || S.desktop,
     cli: s.cli || S.cli, settings: s.settings || {}, login: s.login, claudeProblem: s.claudeProblem, canAutoStart: s.canAutoStart, conflicts: s.conflicts || [],
     platform: s.platform || S.platform, canPickFolder: !!s.canPickFolder,
   });
@@ -1523,7 +1549,7 @@ const NOTICES = ['done', 'failed', 'needs-login', 'leader'];
 // What the panel draws from the server's data. An event or a poll that brings the same data draws nothing.
 let dataSig = '';
 function dataChanged() {
-  const sig = JSON.stringify([S.accounts, S.jobs, S.runs, S.recent, S.connect, S.leader, S.desktop, S.cli, S.settings, S.claudeProblem, S.conflicts, S.canAutoStart, S.platform, S.canPickFolder]);
+  const sig = JSON.stringify([S.leaders, S.leaderJobs, S.accounts, S.jobs, S.runs, S.recent, S.connect, S.leader, S.desktop, S.cli, S.settings, S.claudeProblem, S.conflicts, S.canAutoStart, S.platform, S.canPickFolder]);
   if (sig === dataSig) return false;
   dataSig = sig;
   return true;

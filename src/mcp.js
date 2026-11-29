@@ -24,6 +24,7 @@ function tools() {
   delete require.cache[require.resolve(DEFS)];
   return require(DEFS).TOOLS;
 }
+let heartbeat;
 let listed = false;
 function toolsChanged() {
   try { return listed && fs.statSync(DEFS).mtimeMs !== defsSeen; } catch { return false; }
@@ -37,6 +38,9 @@ const send = (msg) => process.stdout.write(`${JSON.stringify(msg)}\n`);
 function reportIdentity() {
   // An unexpanded "${VAR}" placeholder (the variable is not set outside the desktop app) is not an identity.
   const real = (v) => (v && !String(v).includes('${') ? String(v) : '');
+  if (process.env.RELAY_TAKEOVER) return;
+  try { const leaders = require('./core/leaders'); leaders.seen(leaders.resolveMcp()); } catch { /* tool calls report identity errors */ }
+  if (process.env.RELAY_LEADER) return;
   const email = real(process.env.CLAUDE_CODE_USER_EMAIL);
   if (!email || process.env.RELAY_TAKEOVER) return;
   try {
@@ -90,6 +94,9 @@ async function handle(msg) {
 
   switch (method) {
     case 'initialize':
+      if (!heartbeat && !process.env.RELAY_TAKEOVER) heartbeat = setInterval(() => {
+        try { const leaders = require('./core/leaders'); leaders.seen(leaders.resolveMcp()); } catch { /* registration removed */ }
+      }, 30000).unref();
       reportIdentity();
       return reply({ protocolVersion: params.protocolVersion || '2025-06-18', capabilities: { tools: { listChanged: true } }, serverInfo: { name: 'relay', version: VERSION } });
     case 'ping':
