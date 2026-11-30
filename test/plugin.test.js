@@ -158,7 +158,7 @@ test('MCP server speaks the protocol and exposes its tools', async () => {
     assert.equal(init.result.serverInfo.name, 'relay');
     assert.equal(init.result.protocolVersion, '2025-06-18');
     const list = await m.call('tools/list', {});
-    assert.deepEqual(list.result.tools.map((t) => t.name), ['relay_run', 'relay_status', 'relay_health', 'relay_ledger', 'relay_start', 'relay_wait', 'relay_poll', 'relay_cancel', 'relay_ack', 'relay_wake', 'relay_help', 'relay_send_message', 'relay_inbox', 'relay_wait_message']);
+    assert.deepEqual(list.result.tools.map((t) => t.name), ['relay_run', 'relay_status', 'relay_health', 'relay_ledger', 'relay_start', 'relay_wait', 'relay_poll', 'relay_cancel', 'relay_ack', 'relay_wake', 'relay_task_doc', 'relay_task_note', 'relay_overview', 'relay_help', 'relay_send_message', 'relay_inbox', 'relay_wait_message']);
     const { detail, ...workerParams } = list.result.tools[0].inputSchema.properties;
     assert.deepEqual(detail.enum, ['brief', 'full']);
     assert.deepEqual(list.result.tools[4].inputSchema.properties, workerParams);

@@ -975,7 +975,7 @@ function prepareFollowUp({ parentId = '', req, rec = {}, out, title = '', provid
     childReq.remaining = req.remaining.slice(1);
   }
   childReq.ownerLeader = req.ownerLeader || leaders.legacy();
-  childReq.docThread = childReq.thread || req.thread || req.docThread || parentId;
+  childReq.docThread = childReq.thread || req.thread || req.docThread || parentId || req.jobId || '';
   childReq.force = req.force === true;
   if (childReq.thread) memory.claimThread(req.cwd, childReq.thread, childReq.ownerLeader, childReq.force, true);
   const id = newId();

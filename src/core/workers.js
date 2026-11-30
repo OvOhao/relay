@@ -234,7 +234,7 @@ const ISOLATED_NOTE = 'This is an ISOLATED job (an independent review or audit):
 // what its sandbox allows, and how to end its report (a follow-up job, `then`, reads it).
 const taskDocs = require('./task-doc');
 function buildPrompt({ wakeTask = '', taskDoc = '', dialogue = null, task, context, ledger, resumed, scopes = null, isolated = false, readOnly = false, hidePaths = null, writePaths = null, protectedPaths = null, outputFile = '', handoff = null, claudeDefault = false, watchProject = false, codexInfo = null }) {
-  if (wakeTask) return [wakeTask, taskDoc, taskDocs.instructions].join('\n\n');
+  if (wakeTask) return [wakeTask, taskDoc, taskDocs.instructions].filter(Boolean).join('\n\n');
   const limit = readOnly
     ? `This job is READ-ONLY: do not create, change or delete any file in the project, neither with edit tools (they are disabled) nor with shell commands (no redirects, no python or other scripts that write)${outputFile ? '; Relay writes the report file itself' : ''}. ${claudeDefault
       ? 'It runs in Claude Code\'s "default" permission mode, where nobody can approve a request: reading files outside the current folder, writing anywhere (also /tmp), and shell commands that are neither read-only nor in the allowed list (Relay\'s Settings, the project\'s health_checks) are refused. Keep commands simple (one command per call; `cmd; echo $?` counts as two), and when a call you need is refused, say exactly which in your report instead of trying variants.'
@@ -681,8 +681,7 @@ async function runWorker({
   const givenTitle = clip(String(title || '').replace(/\s+/g, ' ').trim(), 60);
   const ledgerTitle = givenTitle || clip(task, 120);
   const run = { ownerLeader: ownerLeader || require('./leaders').legacy(), provider, priority: prio, preset: usedPresets.length ? usedPresets.map((p) => p.name).join(', ') : null, project: path.basename(cwd) || cwd, cwd, scopes: scopes ? scopes.map((s) => path.relative(cwd, s)) : null, thread: thread || '', title: givenTitle || deriveTitle(task), kind: 'worker', status: 'running', account: null, lastLine: '', startedAt: Date.now(), writes: !readOnly || !!out, jobId: jobId || (wake && wake.jobId) || null, workerPid: null };
-  const docJob = { id: jobId || wake?.jobId || runId, cwd, request: { thread, docThread, task, originalGoal }, ownerLeader: run.ownerLeader };
-  const docFile = taskDocs.location(docJob);
+  const docJob = { id: jobId || wake?.jobId || runId, cwd, request: { thread, docThread, task, originalGoal, isolated: isolatedJob }, ownerLeader: run.ownerLeader };
   const tick = () => memory.writeRun(runId, { ...run, updatedAt: Date.now() });
 
   // Several jobs share one project folder: a job only waits for another when both named the files they change
@@ -838,7 +837,8 @@ async function runWorker({
       try { fs.mkdirSync(tmp, { recursive: true, mode: 0o700 }); } catch { /* the run still works, without its own TMPDIR */ }
       codexSandbox = codexSandboxFor({ cwd, writeOnly, config, network: net === true ? true : net === 'off' ? 'off' : 'local', isolated: isolatedJob, tmp: fs.existsSync(tmp) ? tmp : '' });
     }
-    const taskDoc = taskDocs.event(docJob, 'running');
+    taskDocs.event(docJob, 'running');
+    const taskDoc = taskDocs.forPrompt(docJob);
     const promptBase = {
       taskDoc,
       dialogue,
@@ -861,7 +861,7 @@ async function runWorker({
     // The first prompt of a new session that takes over from a full one: the handoff note, then the task (a wake: the
     // scheduled check, with the job's original task for reference).
     freshPrompt = (h) => buildPrompt({
-      ...promptBase, taskDoc: taskDocs.read(docFile), resumed: false, handoff: h,
+      ...promptBase, taskDoc: taskDocs.forPrompt(docJob), resumed: false, handoff: h,
       task: [wake && clip(park.wakePrompt(wake.n || 1, wakeOpts), 3000),
         wake?.parkCheck && clip(wake.parkCheck, 500), taskBrief(task),
         `Full task and dispatcher background: ${h.taskFile}`].filter(Boolean).join('\n\n'),
@@ -1091,6 +1091,7 @@ async function runWorker({
       const built = !note;
       if (built) note = fallbackNote({ cwd, thread, task, existing, wake, items: runItems, files, commands, sid: oldSid, why: reason === 'cold' ? 'the parked session exceeded the cache idle interval' : reason === 'lost' ? 'the previous session could not be found on any account, so it could not be resumed' : reason === 'provider' ? `every worker of the job's provider (${wake && wake.provider}) was at its limit, so this read-only check continues on ${provider}` : '' });
       taskDocs.event(docJob, 'handoff', note, project.parseSummary(note).summary, reason);
+      note = taskDocs.stripUpdate(note) || note;
       const paths = recoveryTranscripts({ cwd, sessionId: oldSid, account: store.get(oldAccount),
         provider: reason === 'provider' ? wake.provider : provider, isolatedClaude: isolatedJob && !codex });
       recoveryPaths.push(...paths);

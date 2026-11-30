@@ -25,9 +25,12 @@ function component(s) {
   if (/^[a-z0-9_-]{1,100}$/.test(s)) return s;
   return '~' + crypto.createHash('sha256').update(s).digest('hex');
 }
+// An isolated job never reads a document that a non-isolated job wrote: it ignores the chain's document (docThread)
+// and keeps its thread's document under a separate name.
 function location(job) {
-  const thread = job.request.thread || job.request.docThread || job.id;
-  return path.join(memory.projectDir(job.cwd), 'tasks', component(thread) + '.md');
+  const r = job.request || {};
+  const thread = r.isolated ? r.thread || job.id : r.thread || r.docThread || job.id;
+  return path.join(memory.projectDir(job.cwd), 'tasks', component(r.isolated && r.thread ? 'isolated:' + thread : thread) + '.md');
 }
 const historyFile = file => file.slice(0, -3) + '.history.md';
 const metadata = file => file.slice(0, -3) + '.json';
@@ -112,10 +115,10 @@ function persist(file, d, oldOwner) {
   overview(d.owner, { file, cwd: d.cwd, thread: d.thread, state: d.state, next: d.next, at: d.at, questions, jobs: d.jobs });
   return text;
 }
-function event(job, state, report = '', summary = {}, source = '') {
+function record(job, state, report = '', summary = {}, source = '') {
   const file = location(job);
   return lock.withFileLock(file, () => {
-    const d = lock.readJson(metadata(file), null) || { cwd: job.cwd, thread: job.request.thread || job.request.docThread || job.id,
+    const d = lock.readJson(metadata(file), null) || { cwd: job.cwd, thread: job.request.isolated ? job.request.thread || job.id : job.request.thread || job.request.docThread || job.id,
       goal: initialGoal(String(job.request.originalGoal || job.request.task)), decisions: [], open: [], index: [], log: [], done: '', doing: '', next: '' };
     const oldOwner = d.owner;
     d.jobs ||= [];
@@ -150,6 +153,23 @@ function event(job, state, report = '', summary = {}, source = '') {
     return persist(file, d, oldOwner);
   });
 }
+// The document is bookkeeping: a failure to write it never fails or loses the job itself.
+function event(...args) {
+  try { return record(...args); } catch { return ''; }
+}
+// The document as a prompt section, or '' while it only repeats the task of the job that is starting
+// (a new thread or one-off: no earlier job, no log entry yet).
+function forPrompt(job) {
+  try {
+    const file = location(job);
+    const d = lock.readJson(metadata(file), null);
+    if (!d || (!(d.log || []).length && (d.jobs || []).every(id => id === job.id))) return '';
+    return '## Task document (kept by Relay for this line of work; read-only, change it only with your relay-task-update block)\n' +
+      fs.readFileSync(file, 'utf8').replace(/^# .*\n\n?/, '');
+  } catch { return ''; }
+}
+// A handoff note without its relay-task-update block (Relay has merged it into the document already).
+const stripUpdate = note => String(note || '').replace(/^```relay-task-update[ \t]*\r?\n[\s\S]*?^```[ \t]*\r?$/gm, '').replace(/\n{3,}/g, '\n\n').trim();
 function resolve(owner, args) {
   let file;
   if (args.job_id) {
@@ -171,7 +191,7 @@ function note(owner, args) {
   const file = resolve(owner, args);
   return lock.withFileLock(file, () => {
     const d = lock.readJson(metadata(file), null);
-    if (d.owner !== owner) throw Error('Task owner changed.');
+    if (!d || d.owner !== owner) throw Error('Task owner changed.');
     if (typeof args.text !== 'string' || !args.text.trim()) throw Error('Provide note text.');
     d.at = new Date().toISOString();
     if (args.section === 'goal') d.goal = small(args.text, 1536);
@@ -181,4 +201,4 @@ function note(owner, args) {
     return persist(file, d);
   });
 }
-module.exports = { location, instructions, event, overview, read, note, resolve };
+module.exports = { location, instructions, event, forPrompt, stripUpdate, overview, read, note, resolve };
