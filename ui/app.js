@@ -6,6 +6,7 @@
 /* ---------- i18n ---------- */
 const T = {
   en: {
+    task_doc: 'Document', open_task: 'Open file', task_overview: 'Task overview',
     app: 'Relay', tabs: 'Sections', tab_overview: 'Overview', tab_accounts: 'Accounts',
     watching: 'Watching', working_n: (n) => `Working · ${n}`, waiting_n: (n) => `${n} waiting`, only_waiting_n: (n) => `Waiting · ${n}`, needs_setup: 'Setup needed',
     settings: 'Settings', open_settings: 'Open settings', back: 'Back',
@@ -128,6 +129,7 @@ const T = {
     wake_before: 'Start this long before the wake', min_n: (n) => `${n} min`,
   },
   zh: {
+    task_doc: '文档', open_task: '打开文件', task_overview: '任务概览',
     app: 'Relay', tabs: '分区', tab_overview: '概览', tab_accounts: '账号',
     watching: '守候中', working_n: (n) => `工作中 · ${n}`, waiting_n: (n) => `排队 ${n}`, only_waiting_n: (n) => `排队中 · ${n}`, needs_setup: '需要设置',
     settings: '设置', open_settings: '打开设置', back: '返回',
@@ -830,9 +832,32 @@ function tabsBar() {
   }, t(`tab_${id}`));
   return h('div', { class: 'tabs-bar' }, h('div', { class: 'seg', role: 'tablist', 'aria-label': t('tabs') }, tab('overview'), tab('accounts')));
 }
+function taskMarkdown(text) {
+  return text.split('\n').filter(Boolean).map(line => {
+    if (line.startsWith('## ')) return h('h3', {}, line.slice(3));
+    if (line.startsWith('# ')) return h('h2', {}, line.slice(2));
+    return h('p', { class: 'selectable' }, line.replace(/^- /, '• '));
+  });
+}
+async function taskSheet(selector) {
+  try {
+    const doc = await api('/api/tasks/document', selector);
+    sheet(d => d.append(...taskMarkdown(doc.text), actions(
+      ...(doc.canOpen ? [btn(t('open_task'), () => api('/api/tasks/document', { ...selector, open: true }).catch(e => toast(e.message)))] : []),
+      btn(t('close'), () => d.close()))));
+  } catch (e) { toast(e.message); }
+}
 function overviewPanel() {
   const st = setupStatus();
   const out = [];
+  for (const overview of S.taskOverviews || []) {
+    if (overview.threads.length) out.push(h('section', { class: 'card', 'data-key': 'tasks-' + overview.owner },
+      h('h2', {}, t('task_overview') + ' · ' + overview.owner), ...taskMarkdown(overview.text).slice(1),
+      ...overview.threads.map(row => h('button', {
+        class: 'btn sm', type: 'button', 'data-act': 'task-doc', 'data-owner': overview.owner,
+        'data-thread': row.thread, 'data-cwd': row.cwd, title: row.cwd,
+      }, t('task_doc') + ' · ' + row.thread))));
+  }
   if (S.claudeProblem) {
     out.push(h('div', { class: 'notice warn', role: 'alert', 'data-key': 'noclaude' }, icon('alert', 'ic sm'), h('span', {}, t('no_claude')),
       h('a', { href: 'https://claude.com/claude-code', target: '_blank', rel: 'noopener' }, t('get_claude'), icon('external', 'ic xs'))));
@@ -1402,6 +1427,7 @@ function renderLogin() {
 /* ---------- actions (delegated) ---------- */
 const nameOf = (el) => acctOf(el.dataset.name);
 const ACT = {
+  'task-doc': el => taskSheet({ owner: el.dataset.owner, thread: el.dataset.thread, cwd: el.dataset.cwd }),
   tab: (el) => setTab(el.dataset.tab),
   settings: () => (S.view === 'settings' ? closeSettings() : openSettings()),
   back: () => closeSettings(),
@@ -1538,7 +1564,7 @@ document.addEventListener('keydown', (e) => {
 /* ---------- boot ---------- */
 function applyState(s) {
   Object.assign(S, {
-    leaders: s.leaders || [], leaderJobs: s.leaderJobs || [], accounts: s.accounts, jobs: s.jobs, runs: s.runs || [], recent: s.recent || [], connect: s.connect, leader: s.leader, desktop: s.desktop || S.desktop,
+    taskOverviews: s.taskOverviews || [], leaders: s.leaders || [], leaderJobs: s.leaderJobs || [], accounts: s.accounts, jobs: s.jobs, runs: s.runs || [], recent: s.recent || [], connect: s.connect, leader: s.leader, desktop: s.desktop || S.desktop,
     cli: s.cli || S.cli, settings: s.settings || {}, login: s.login, claudeProblem: s.claudeProblem, canAutoStart: s.canAutoStart, conflicts: s.conflicts || [],
     platform: s.platform || S.platform, canPickFolder: !!s.canPickFolder,
   });
@@ -1549,7 +1575,7 @@ const NOTICES = ['done', 'failed', 'needs-login', 'leader'];
 // What the panel draws from the server's data. An event or a poll that brings the same data draws nothing.
 let dataSig = '';
 function dataChanged() {
-  const sig = JSON.stringify([S.leaders, S.leaderJobs, S.accounts, S.jobs, S.runs, S.recent, S.connect, S.leader, S.desktop, S.cli, S.settings, S.claudeProblem, S.conflicts, S.canAutoStart, S.platform, S.canPickFolder]);
+  const sig = JSON.stringify([S.taskOverviews, S.leaders, S.leaderJobs, S.accounts, S.jobs, S.runs, S.recent, S.connect, S.leader, S.desktop, S.cli, S.settings, S.claudeProblem, S.conflicts, S.canAutoStart, S.platform, S.canPickFolder]);
   if (sig === dataSig) return false;
   dataSig = sig;
   return true;

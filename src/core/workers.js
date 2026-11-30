@@ -232,7 +232,9 @@ const ISOLATED_NOTE = 'This is an ISOLATED job (an independent review or audit):
 // claudeDefault: a Claude job in Claude Code's "default" permission mode (read-only jobs): told what that mode refuses.
 // codexInfo: a Codex job ({ write: [folders it may write, relative], network }; write empty for a read-only job): told
 // what its sandbox allows, and how to end its report (a follow-up job, `then`, reads it).
-function buildPrompt({ dialogue = null, task, context, ledger, resumed, scopes = null, isolated = false, readOnly = false, hidePaths = null, writePaths = null, protectedPaths = null, outputFile = '', handoff = null, claudeDefault = false, watchProject = false, codexInfo = null }) {
+const taskDocs = require('./task-doc');
+function buildPrompt({ wakeTask = '', taskDoc = '', dialogue = null, task, context, ledger, resumed, scopes = null, isolated = false, readOnly = false, hidePaths = null, writePaths = null, protectedPaths = null, outputFile = '', handoff = null, claudeDefault = false, watchProject = false, codexInfo = null }) {
+  if (wakeTask) return [wakeTask, taskDoc, taskDocs.instructions].join('\n\n');
   const limit = readOnly
     ? `This job is READ-ONLY: do not create, change or delete any file in the project, neither with edit tools (they are disabled) nor with shell commands (no redirects, no python or other scripts that write)${outputFile ? '; Relay writes the report file itself' : ''}. ${claudeDefault
       ? 'It runs in Claude Code\'s "default" permission mode, where nobody can approve a request: reading files outside the current folder, writing anywhere (also /tmp), and shell commands that are neither read-only nor in the allowed list (Relay\'s Settings, the project\'s health_checks) are refused. Keep commands simple (one command per call; `cmd; echo $?` counts as two), and when a call you need is refused, say exactly which in your report instead of trying variants.'
@@ -243,6 +245,7 @@ function buildPrompt({ dialogue = null, task, context, ledger, resumed, scopes =
       ? `Only create or change files inside: ${scopes.join(', ')} (relative to the current folder). Other workers may be changing other parts of this project at the same time.`
       : '';
   const rules = [
+    taskDocs.instructions,
     limit,
     hidePaths && hidePaths.length ? `These paths are OFF-LIMITS for this job: ${hidePaths.join(', ')} (relative to the current folder). Do not read, open, search, list or quote them in any way, also not with shell commands. Relay checks the job's tool calls afterwards and reports any access as an isolation breach. Shell commands run in a sandbox that cannot read them; in it, HTTP(S) works but ssh and other direct network connections do not, and files can only be written inside the current folder.` : '',
     protectedPaths && protectedPaths.length ? `Protected by the project's rules, never change, move or delete: ${protectedPaths.join(', ')}. A change there makes Relay fail the job.` : '',
@@ -254,7 +257,7 @@ function buildPrompt({ dialogue = null, task, context, ledger, resumed, scopes =
     return [
       'Follow-up from the dispatcher on this same thread (you keep all your earlier context):',
       '',
-      task,
+      task, taskDoc,
       ...rules.map((r) => `\n${r}`),
       context ? `\nExtra background:\n${context}` : '',
       isolated ? `\n${ISOLATED_NOTE}` : ledger ? `\nWhile you were away, other workers did this in the same project:\n${ledger}` : '',
@@ -276,7 +279,7 @@ function buildPrompt({ dialogue = null, task, context, ledger, resumed, scopes =
       '',
     ] : []),
     '## Task',
-    task,
+    task, taskDoc,
     '',
     ...(!handoff ? ['## Background from the dispatcher',
       context || (codexInfo ? '(none given: read the project\'s AGENTS.md or CLAUDE.md and the files the task names)' : 'CLAUDE.md is already in your context; read only the files the task names.')] : []),
@@ -366,8 +369,8 @@ const HANDOFF_PROMPT = [
   'RELAY_HANDOFF: this session\'s context is (nearly) full. Relay will continue this line of work in a NEW session that cannot see this one.',
   'Do no more work and call no tools. Use at most 2,000 tokens. Write a handoff note for the worker who takes over, in Markdown, with exactly these sections:',
   '## Goal', '## Decisions made', '## State of files and runs (what changed, what is committed, what is running and where its logs and results are)',
-  '## Open issues', '## Next step',
-  'Include a short index of files touched, commands with exit codes, run ids, decisions made and open items. Mark unknowns explicitly. Reply with the note only.',
+  '## Open issues', '## Next step', taskDocs.instructions,
+  'Include a short index of files touched, commands with exit codes, run ids, decisions made and open items. Mark unknowns explicitly. Finish the note with the task update block.',
 ].join('\n');
 // Prefer explicit constraint sections when the goal and requirements are far apart.
 function taskBrief(task) {
@@ -531,7 +534,7 @@ function checkFlags(checks, capSec) {
 async function runWorker({
   task, context = '', cwd, thread = '', readOnly = false, model = '', effort = '', title = '', account = '', scope = null, preset = '', agent = '',
   isolated = false, hidePaths = null, writePaths = null, outputFile = '', overwrite = false, priority = '', network = null, then = null, dialogue = null,
-  onProgress = () => {}, signal = null, validateOnly = false, wake = null, jobId = '', background = false, limitReport = false,
+  onProgress = () => {}, signal = null, validateOnly = false, wake = null, jobId = '', docThread = '', originalGoal, background = false, limitReport = false,
   deadlineMin = null, onDeadline = '', ownerLeader, force = false,
 }) {
   if (!task || !String(task).trim()) return { ok: false, code: 'bad_request', text: 'relay_run needs a task.' };
@@ -678,6 +681,8 @@ async function runWorker({
   const givenTitle = clip(String(title || '').replace(/\s+/g, ' ').trim(), 60);
   const ledgerTitle = givenTitle || clip(task, 120);
   const run = { ownerLeader: ownerLeader || require('./leaders').legacy(), provider, priority: prio, preset: usedPresets.length ? usedPresets.map((p) => p.name).join(', ') : null, project: path.basename(cwd) || cwd, cwd, scopes: scopes ? scopes.map((s) => path.relative(cwd, s)) : null, thread: thread || '', title: givenTitle || deriveTitle(task), kind: 'worker', status: 'running', account: null, lastLine: '', startedAt: Date.now(), writes: !readOnly || !!out, jobId: jobId || (wake && wake.jobId) || null, workerPid: null };
+  const docJob = { id: jobId || wake?.jobId || runId, cwd, request: { thread, docThread, task, originalGoal }, ownerLeader: run.ownerLeader };
+  const docFile = taskDocs.location(docJob);
   const tick = () => memory.writeRun(runId, { ...run, updatedAt: Date.now() });
 
   // Several jobs share one project folder: a job only waits for another when both named the files they change
@@ -833,7 +838,9 @@ async function runWorker({
       try { fs.mkdirSync(tmp, { recursive: true, mode: 0o700 }); } catch { /* the run still works, without its own TMPDIR */ }
       codexSandbox = codexSandboxFor({ cwd, writeOnly, config, network: net === true ? true : net === 'off' ? 'off' : 'local', isolated: isolatedJob, tmp: fs.existsSync(tmp) ? tmp : '' });
     }
+    const taskDoc = taskDocs.event(docJob, 'running');
     const promptBase = {
+      taskDoc,
       dialogue,
       codexInfo: codex ? { write: codexSandbox ? codexSandbox.write.map((w) => path.relative(cwd, w).split(path.sep).join('/') || '.') : [], network: codexSandbox ? netModeOf(codexSandbox) : 'off', git: !!(codexSandbox && codexSandbox.gitDirs.length) } : null,
       context: String(context || ''), scopes: run.scopes,
@@ -845,15 +852,16 @@ async function runWorker({
     // for this job's run ids, exactly as Relay runs it (the health_checks are allowed as well)
     const wakeCmds = wake && Array.isArray(wake.allowCmds) ? wake.allowCmds.filter((c) => typeof c === 'string' && c.trim()) : [];
     const wakeOpts = wake ? { manual: !!wake.manual, why: wake.why || '', probeOut: wake.probeOut || '', lockFree, watchProject: !!config.watchProbe, probeSwitch: wake.probeSwitch || null, probeFail: wake.probeFail || '', allowCmds: (readOnly && !codex) || lockFree ? wakeCmds : [] } : null;
-    const prompt = wake ? park.wakePrompt(wake.n || 1, wakeOpts) : buildPrompt({
+    const prompt = buildPrompt({
+      wakeTask: wake && park.wakePrompt(wake.n || 1, wakeOpts),
       ...promptBase, task: String(task), resumed: !!existing?.sessionId,
       // an isolated job gets no ledger at all: not even what other threads did meanwhile
-      ledger: isolatedJob || dialogue ? '' : memory.ledgerText(cwd, existing ? { sinceMs: existing.updatedAt, excludeThread: thread } : {}),
+      ledger: wake || isolatedJob || dialogue ? '' : memory.ledgerText(cwd, existing ? { sinceMs: existing.updatedAt, excludeThread: thread } : {}),
     });
     // The first prompt of a new session that takes over from a full one: the handoff note, then the task (a wake: the
     // scheduled check, with the job's original task for reference).
     freshPrompt = (h) => buildPrompt({
-      ...promptBase, resumed: false, handoff: h,
+      ...promptBase, taskDoc: taskDocs.read(docFile), resumed: false, handoff: h,
       task: [wake && clip(park.wakePrompt(wake.n || 1, wakeOpts), 3000),
         wake?.parkCheck && clip(wake.parkCheck, 500), taskBrief(task),
         `Full task and dispatcher background: ${h.taskFile}`].filter(Boolean).join('\n\n'),
@@ -975,6 +983,8 @@ async function runWorker({
     // for Claude the bash sandbox's filesystem.denyRead. Read deny rules alone do not stop shell commands: a live probe
     // (Claude Code 2.1.32x, auto mode) showed `grep -r TOKEN .` printing hidden files while Read was refused.
     let hiddenAbs = hide.flatMap((h) => project.hiddenPaths(cwd, h));
+    const privateDirs = isolatedJob ? ['projects', 'jobs', 'leaders', '.relay-handoff'].map(d => path.join(store.home(), d)) : [];
+    hiddenAbs.push(...privateDirs);
     const denyKeep = [cwd];
     // isolated_hide_paths outside cwd: denied the same way, relative to the project root
     for (const h of isoHide.outside) {
@@ -985,10 +995,7 @@ async function runWorker({
       for (const w of writeOnly) allowedTools.push(...project.pathRules('Edit', cwd, w), ...project.pathRules('Write', cwd, w));
       for (const h of hide) deniedTools.push(...project.pathRules('Read', cwd, h));
       if (isolatedJob) {
-        for (const d of ['projects', 'jobs', '.relay-handoff']) {
-          deniedTools.push(project.absRule('Read', path.join(store.home(), d, '**')));
-          hiddenAbs.push(path.join(store.home(), d));
-        }
+        for (const dir of privateDirs) deniedTools.push(project.absRule('Read', path.join(dir, '**')));
         // the repository's git data and every account's auto memory folders (core/project.js isolationDenies)
         const configDirs = [...store.load().map((a) => a.configDir), path.join(os.homedir(), '.claude')];
         // the session it continues (a thread, a wake) keeps its own folder readable (saved tool outputs)
@@ -1083,6 +1090,7 @@ async function runWorker({
       if (signal && signal.aborted) return false;
       const built = !note;
       if (built) note = fallbackNote({ cwd, thread, task, existing, wake, items: runItems, files, commands, sid: oldSid, why: reason === 'cold' ? 'the parked session exceeded the cache idle interval' : reason === 'lost' ? 'the previous session could not be found on any account, so it could not be resumed' : reason === 'provider' ? `every worker of the job's provider (${wake && wake.provider}) was at its limit, so this read-only check continues on ${provider}` : '' });
+      taskDocs.event(docJob, 'handoff', note, project.parseSummary(note).summary, reason);
       const paths = recoveryTranscripts({ cwd, sessionId: oldSid, account: store.get(oldAccount),
         provider: reason === 'provider' ? wake.provider : provider, isolatedClaude: isolatedJob && !codex });
       recoveryPaths.push(...paths);

@@ -22,13 +22,21 @@ async function callTool(name, args, { onProgress = () => {}, signal = null } = {
   // A Relay worker session (RELAY_TAKEOVER) is no leader: it keeps its read-only tools (status, poll, wait, ledger,
   // help, health) whatever leaders are registered, and is refused the ones that act as a leader.
   const worker = !!process.env.RELAY_TAKEOVER;
-  if (worker && ['relay_run', 'relay_start', 'relay_cancel', 'relay_send_message', 'relay_inbox', 'relay_wait_message'].includes(name)) return { text: `${name} refused: this is a Relay worker session. Only a leader window can use it; report what you need instead.`, isError: true };
+  if (worker && ['relay_task_doc', 'relay_task_note', 'relay_overview', 'relay_run', 'relay_start', 'relay_cancel', 'relay_send_message', 'relay_inbox', 'relay_wait_message'].includes(name)) return { text: `${name} refused: this is a Relay worker session. Only a leader window can use it; report what you need instead.`, isError: true };
   const caller = worker ? '' : leaders.resolveMcp();
   if (caller) leaders.seen(caller);
   if (name === 'relay_send_message') return { text: 'Sent ' + leaders.send(caller, args) };
   if (name === 'relay_inbox') return { text: messagesText(leaders.inbox(caller, args)) };
   if (name === 'relay_wait_message') return { text: messagesText(await leaders.wait(caller, args, { onProgress, signal })) };
   if (name === 'relay_status') return { text: `${statusText(args.cwd)}${caller ? `\nLeader ${caller}: ${leaders.inbox(caller, { unread_only: true }).length} unread messages.` : ''}\n\nTip: call relay_help for the current parameters of every Relay tool (a session opened before a Relay update may show old ones; the new ones work anyway).` };
+  if (['relay_task_doc', 'relay_task_note', 'relay_overview'].includes(name)) {
+    const docs = require('./core/task-doc');
+    try {
+      if (name === 'relay_overview') return { text: docs.overview(caller).text };
+      if (name === 'relay_task_note') return { text: docs.note(caller, args) };
+      return { text: docs.read(docs.resolve(caller, args), args.history === true) };
+    } catch (e) { return { text: e.message, isError: true }; }
+  }
   if (name === 'relay_help') return { text: require('./tool-defs').helpText() };
   if (name === 'relay_ledger') {
     if (!args.cwd) return { text: 'cwd is required.', isError: true };
@@ -43,7 +51,7 @@ async function callTool(name, args, { onProgress = () => {}, signal = null } = {
   if (name === 'relay_run') {
     const createdAt = Date.now();
     let req;
-    try { req = await jobs.workflowRequest(args, caller); }
+    try { req = await jobs.workflowRequest(args, caller); req.jobId = jobs.newId(); }
     catch (e) { return { text: e.message, isError: true }; }
     // deadline_min: at the deadline the call is cancelled (on_deadline "cancel") or only flagged ("flag")
     const dl = jobs.cleanDeadline(req.deadlineMin, req.onDeadline);
@@ -58,7 +66,15 @@ async function callTool(name, args, { onProgress = () => {}, signal = null } = {
       runSignal = ctl.signal;
     }
     let out;
-    try { out = await runWorker({ ...req, signal: runSignal, onProgress }); } finally { if (timer) clearTimeout(timer); }
+    try {
+      out = await runWorker({ ...req, signal: runSignal, onProgress });
+    } catch (error) {
+      // A synchronous worker can fail after its document is visible to the leader.
+      // Save that failure against the same job id, just as the background runner does.
+      const docs = require('./core/task-doc');
+      try { docs.resolve(caller, { job_id: req.jobId }); } catch { throw error; }
+      out = { ok: false, code: 'failed', text: 'Relay error: ' + error.message, meta: {} };
+    } finally { if (timer) clearTimeout(timer); }
     if (deadlineAt && out.code !== 'bad_request') {
       const cancelled = !!hit && dl.onDeadline === 'cancel';
       out = { ...out, meta: { ...(out.meta || {}), deadlineAt, onDeadline: dl.onDeadline, ...(cancelled ? { deadlineCancelled: hit } : hit ? { deadlinePassedAt: hit } : {}) } };

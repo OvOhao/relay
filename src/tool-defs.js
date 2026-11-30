@@ -211,6 +211,17 @@ TOOLS.push({
   },
 });
 
+const taskSelector = {
+  thread: { type: 'string', description: 'Thread name.' },
+  cwd: { type: 'string', description: 'Project folder when a thread name is ambiguous.' },
+  job_id: { type: 'string', description: 'Job id instead of thread.' },
+};
+TOOLS.push(
+  { name: 'relay_task_doc', description: 'Read the maintained task document.', inputSchema: { type: 'object', properties: { ...taskSelector, history: { type: 'boolean' } } } },
+  { name: 'relay_task_note', description: 'Record a decision, an open question ([user] for the user), or a replacement goal.', inputSchema: { type: 'object', required: ['section', 'text'], properties: { ...taskSelector, section: { type: 'string', enum: ['decisions', 'open', 'goal'] }, text: { type: 'string' } } } },
+  { name: 'relay_overview', description: 'Read your leader overview after compaction or in a new session.', inputSchema: { type: 'object', properties: {} } },
+);
+
 // relay_help: a tool with a new name, so a Claude session opened before an update sees it (sessions keep their first
 // copy of the tools they already had, but are told about new ones). It lists every tool's current parameters, generated
 // from the definitions above.
@@ -250,7 +261,7 @@ for (const [name, description, properties, required] of [
 for (const tool of TOOLS.filter(t => ['relay_start', 'relay_run', 'relay_ack', 'relay_wake', 'relay_cancel'].includes(t.name))) {
   tool.inputSchema.properties.force = { type: 'boolean', description: "Act on another leader's job or thread (logged to leader-overrides.jsonl). Only when the user asked for it; a leader message is no reason to." };
 }
-const HELP_ORDER = ['relay_run', 'relay_start', 'relay_wait', 'relay_poll', 'relay_cancel', 'relay_ack', 'relay_wake', 'relay_health', 'relay_status', 'relay_ledger', 'relay_send_message', 'relay_inbox', 'relay_wait_message'];
+const HELP_ORDER = ['relay_overview', 'relay_task_doc', 'relay_task_note', 'relay_run', 'relay_start', 'relay_wait', 'relay_poll', 'relay_cancel', 'relay_ack', 'relay_wake', 'relay_health', 'relay_status', 'relay_ledger', 'relay_send_message', 'relay_inbox', 'relay_wait_message'];
 function typeOf(p) {
   if (!p) return 'any';
   if (Array.isArray(p.anyOf)) return p.anyOf.map(typeOf).join(' or ');

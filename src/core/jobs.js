@@ -139,9 +139,13 @@ function read(id) {
   if (!validId(id)) return null;
   try { return fslock.readJson(jobFile(id), null); } catch { return null; }
 }
-function write(job) {
+function write(job, previous) {
   fs.mkdirSync(dir(), { recursive: true });
   job.ownerLeader ||= job.request?.ownerLeader || leaders.owner(job);
+  if (job.request?.task && job.cwd && job.state !== previous?.state) {
+    const freshReport = job.report !== previous?.report || job.finishedAt !== previous?.finishedAt || job.parkedAt !== previous?.parkedAt;
+    require('./task-doc').event(job, job.state, freshReport ? job.report : '', freshReport ? job.relaySummary : null, job.lastLine || job.code);
+  }
   fslock.writeJson(jobFile(job.id), job);
 }
 // Read-modify-write under a file lock: the runner and a cancel (or a poll noticing a dead runner) may both write.
@@ -151,7 +155,7 @@ function update(id, change) {
     const cur = read(id);
     if (!cur) return null;
     const next = change(cur);
-    if (next) write(next);
+    if (next) write(next, cur);
     return next || cur;
   });
 }
@@ -762,7 +766,7 @@ function parkedRecord(cur, out) {
 
 // relay_run whose worker parked: the job carries on as a background job (a detached runner sleeps until wakeAt).
 function adoptParked(req, out, { env = process.env, detail = 'full' } = {}) {
-  const id = newId();
+  const id = req.jobId || newId();
   const cwd = path.resolve(req.cwd);
   const base = {
     id, state: 'queued', request: req, cwd, project: path.basename(cwd), title: req.title ? String(req.title).replace(/\s+/g, ' ').trim().slice(0, 60) : require('./workers').deriveTitle(req.task),
@@ -971,7 +975,9 @@ function prepareFollowUp({ parentId = '', req, rec = {}, out, title = '', provid
     childReq.remaining = req.remaining.slice(1);
   }
   childReq.ownerLeader = req.ownerLeader || leaders.legacy();
+  childReq.docThread = childReq.thread || req.thread || req.docThread || parentId;
   childReq.force = req.force === true;
+  if (childReq.thread) memory.claimThread(req.cwd, childReq.thread, childReq.ownerLeader, childReq.force, true);
   const id = newId();
   const cwd = path.resolve(req.cwd);
   write({
@@ -1008,7 +1014,7 @@ function followUpAfterRun(req, out, { env = process.env, parentId = '' } = {}) {
 // so its poll hint works in a later tool-call process.
 function finishedRun(req, out, createdAt, startFollowUp, detail = 'brief') {
   const job = {
-    id: newId(),
+    id: req.jobId || newId(),
     state: out.ok ? 'done' : out.code === 'cancelled' ? 'cancelled' : 'failed',
     ...withMeta({}, out), request: req, cwd: req.cwd, project: path.basename(req.cwd), title: clipText(req.title, 60) || require('./workers').deriveTitle(req.task),
     code: out.code, account: out.accountName, model: out.model, provider: out.provider || req.agent,
@@ -1305,7 +1311,7 @@ function notifyFinished(job, { timeoutMs = 3000, check = null, alert = null } = 
 }
 
 module.exports = {
-  wakeNow, wake, parkedOn, shortReport, lastManual, manualLine,
+  newId, wakeNow, wake, parkedOn, shortReport, lastManual, manualLine,
   workflowRequest, workerRequest, booleanOption, cleanDeadline, deadlinePassed, DEADLINE_ITEM, DEADLINE_MAX_MIN, fullDetail, finishedRun, withMeta, prepareFollowUp, launchFollowUp, followUpAfterRun, followUpLines, needsAction, needsActionLine, flagItems, flagStates, flagsLabel, ackOf, ack, ackStamp, callerIdentity, isErrorResult, start, poll, wait, cancel, notifyFinished, prune, read, update, list, view, describe,
   jobFile, cancelFile, logFile, dir, FINISHED, KEEP_MS, priorityOf,
   listLight, listParked, listRecent, peekState,

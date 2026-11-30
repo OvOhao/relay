@@ -58,7 +58,7 @@ This window's account is the **leader**. Relay has other Claude accounts (**work
 
 ## Memory
 - Workers share the user's CLAUDE.md files and project memory with you.
-- Relay keeps a project **ledger** of everything workers did. After your context is compacted, or in a new conversation, call \`relay_ledger\` (with \`cwd\`) to recover what happened before you decide what to do next.
+- Relay keeps a project **ledger** of everything workers did. After your context is compacted, or in a new conversation, read \`relay_overview\` and then \`relay_task_doc\` for the thread you are continuing. Use \`relay_ledger\` (with \`cwd\`) for the project history.
 
 ## When a worker is not available
 - \`NO_WORKER_AVAILABLE\`: every worker is at its limit (the reply says when the first is back). Tell the user in one sentence, then do the work yourself if it is reasonable, or offer to wait.

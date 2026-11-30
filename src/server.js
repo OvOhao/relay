@@ -280,10 +280,16 @@ function createServer({ shell = {}, takeovers = new Takeovers() } = {}) {
   }
 
   const leaders = require('./core/leaders');
+  const taskDocs = require('./core/task-doc');
+  const panelDocs = () => [...new Set([leaders.legacy(), ...leaders.list().map(l => l.name)])].map(owner => {
+    const { text, rows } = taskDocs.overview(owner);
+    return { owner, text, threads: rows.map(({ cwd, thread }) => ({ cwd, thread })) };
+  });
   const fullState = () => {
     syncLeaderFromDesktop();
     probeCli();
     return {
+      taskOverviews: panelDocs(),
       leaders: leaders.summary(),
       leaderJobs: jobs.listLight().map(j => ({ id: j.id, title: j.title, state: j.state, ownerLeader: leaders.owner(j) })),
       accounts: publicAccounts(),
@@ -571,6 +577,16 @@ function createServer({ shell = {}, takeovers = new Takeovers() } = {}) {
       return { cwd: (await shell.pickFolder()) || '' };
     },
     // One job's latest report and manual checks (a check's full report, opened from a worker card).
+    'POST /api/tasks/document': async body => {
+      const owner = String(body.owner);
+      if (![leaders.legacy(), ...leaders.list().map(l => l.name)].includes(owner)) throw Error('Unknown leader.');
+      const file = taskDocs.resolve(owner, { cwd: body.cwd, thread: body.thread });
+      if (body.open && shell.openTask) {
+        const error = await shell.openTask(file);
+        if (error) throw Error(error);
+      }
+      return { text: taskDocs.read(file), canOpen: !!shell.openTask };
+    },
     'POST /api/jobs/report': (body) => {
       const j = jobs.read(String(body.id || ''));
       if (!j) throw new Error('No such job (finished jobs are kept for 7 days).');

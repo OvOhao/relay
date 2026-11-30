@@ -282,6 +282,7 @@ if (process.argv.includes('--disconnect')) {
         quit: () => { quitting = true; app.quit(); },
         onLanguage: () => { buildMenu(); setTooltip(); },
         // the dispatch dialog's folder picker: a native folder chooser attached to the panel
+        openTask: file => shell.openPath(file),
         pickFolder: async () => {
           picking = true;
           try {
