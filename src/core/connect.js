@@ -87,15 +87,19 @@ function runClaude(args) {
   });
 }
 
-function mcpEntry() {
-  const env = {
+function mcpEntry(leader) {
+  const env = leader ? { RELAY_LEADER: leader } : {
     // the desktop app puts the signed-in e-mail (not a secret) in the session; pass it through to the tool
     CLAUDE_CODE_USER_EMAIL: '${CLAUDE_CODE_USER_EMAIL}',
     CLAUDE_CODE_ACCOUNT_UUID: '${CLAUDE_CODE_ACCOUNT_UUID}',
     CLAUDE_CODE_ENTRYPOINT: '${CLAUDE_CODE_ENTRYPOINT}',
   };
   if (process.versions.electron) env.ELECTRON_RUN_AS_NODE = '1'; // the Relay app doubles as the Node runtime
-  for (const [k, v] of Object.entries(process.env)) if (k.startsWith('RELAY_')) env[k] = v; // dev/test overrides only
+  if (leader) {
+    if (process.env.RELAY_HOME) env.RELAY_HOME = path.resolve(store.home());
+  } else {
+    for (const [k, v] of Object.entries(process.env)) if (k.startsWith('RELAY_')) env[k] = v;
+  }
   return { command: process.execPath, args: [path.join(__dirname, '..', 'mcp.js')], env };
 }
 
@@ -184,4 +188,4 @@ function refreshSkill() {
   try { if (skillInstalled() && fs.readFileSync(skillFile(), 'utf8') !== SKILL) fs.writeFileSync(skillFile(), SKILL); } catch { /* next start */ }
 }
 
-module.exports = { install, uninstall, removeAll, status, refreshSkill, SKILL };
+module.exports = { mcpEntry, install, uninstall, removeAll, status, refreshSkill, SKILL };

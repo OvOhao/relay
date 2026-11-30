@@ -82,12 +82,12 @@ async function panel() {
 test('the leader takes jobs only with its switch on: named while off is refused; with no other worker the reply says so', async () => {
   const s = sandbox({ lead: ['ok'] }, [['lead', { desktop: true }]]);
   let r = await toolCall('relay_run', { task: 'x', cwd: s.project });
-  assert.match(r.text, /NO_WORKER_AVAILABLE: .*leader account \(this window\) does not take jobs .*"Leader takes jobs too"/);
+  assert.match(r.text, /NO_WORKER_AVAILABLE: .*desktop leader account does not take jobs .*"Leader takes jobs too"/);
   s.store.saveSettings({});
   s.store.save([...s.store.load(), { ...s.store.newAccount('w1', path.join(s.root, 'home', 'accounts', 'w1'), 'w1@x.com') }]);
   r = await toolCall('relay_run', { task: 'x', cwd: s.project, account: 'lead@x.com' });
   assert.equal(r.isError, true);
-  assert.match(r.text, /lead@x\.com is the leader account \(this window\) and does not take jobs.*Nothing was started/);
+  assert.match(r.text, /lead@x\.com is the desktop leader account and does not take jobs.*Nothing was started/);
   assert.equal(s.invocations().length, 0);
   s.store.update('lead', { takesJobs: true });
   r = await toolCall('relay_run', { detail: 'full', task: 'x', cwd: s.project, account: 'lead@x.com' });

@@ -50,8 +50,10 @@ function resolve(env = process.env) {
   return env.RELAY_LEADER;
 }
 function resolveMcp(env = process.env) {
-  if (env.RELAY_LEADER || !list().some(l => l.provider !== 'anthropic')) return resolve(env);
-  const acct = desktop();
+  if (env.RELAY_LEADER) return resolve(env);
+  const registered = list();
+  if (registered.every(l => l.automatic)) return legacy();
+  const acct = registered.some(l => l.automatic) && desktop();
   const email = env.CLAUDE_CODE_USER_EMAIL;
   if (acct && email && acct.email?.toLowerCase() === email.toLowerCase()) return acct.name;
   if (acct && (env.CLAUDECODE === '1' || (env.CLAUDE_CODE_ENTRYPOINT && !env.CLAUDE_CODE_ENTRYPOINT.includes('${'))) && (!email || email.includes('${'))) return acct.name;
@@ -65,7 +67,7 @@ let known = null;
 function knownLeaders() {
   const key = store.home();
   if (!known || known.key !== key || Date.now() - known.at > 1000) {
-    known = { key, at: Date.now(), current: new Set(list().map(l => l.name)), ever: new Set(lock.readJson(registry(), []).filter(l => l.provider !== 'anthropic').map(l => l.name)) };
+    known = { key, at: Date.now(), current: new Set(list().map(l => l.name)), ever: new Set(lock.readJson(registry(), []).map(l => l.name)) };
   }
   return known;
 }

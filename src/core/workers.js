@@ -581,8 +581,8 @@ async function runWorker({
   const workers = store.load().filter((a) => isWorker(a) && !a.needsLogin && providerOf(a) === provider);
   if (!workers.length) {
     if (codex) return { ok: false, code: 'no_workers', neverRan: true, text: 'NO_WORKER_AVAILABLE: Relay has no Codex account signed in (add one with `relay add-codex <name> <codexHome> --model <id>`). Nothing was started.' };
-    if (store.load().some((a) => a.desktop && !a.needsLogin && providerOf(a) === provider)) return { ok: false, code: 'no_workers', neverRan: true, text: 'NO_WORKER_AVAILABLE: Relay has no worker accounts signed in, and the leader account (this window) does not take jobs (its switch "Leader takes jobs too" in Relay\'s panel is off). Do the work yourself, or ask the user to add another account or turn that switch on.' };
-    return { ok: false, code: 'no_workers', neverRan: true, text: 'NO_WORKER_AVAILABLE: Relay has no worker accounts signed in (the leader account is this window). Do the work yourself, or ask the user to add another account in Relay.' };
+    if (store.load().some((a) => a.desktop && !a.needsLogin && providerOf(a) === provider)) return { ok: false, code: 'no_workers', neverRan: true, text: 'NO_WORKER_AVAILABLE: Relay has no worker accounts signed in, and the desktop leader account does not take jobs (its switch "Leader takes jobs too" in Relay\'s panel is off). Do the work yourself, or ask the user to add another account or turn that switch on.' };
+    return { ok: false, code: 'no_workers', neverRan: true, text: 'NO_WORKER_AVAILABLE: Relay has no worker accounts signed in. Do the work yourself, or ask the user to add another account in Relay.' };
   }
 
   const sc = cleanScopes(cwd, scope);
@@ -657,7 +657,7 @@ async function runWorker({
     // the leader is named but does not take jobs: refused (it never runs a job while its switch is off)
     if (!pinned && !wake) {
       const lead = store.load().find((w) => w.desktop && same(w));
-      if (lead) return bad(`${label(lead)} is the leader account (this window) and does not take jobs: its switch "Leader takes jobs too" in Relay's panel is off. Omit account to let Relay pick a worker, or name a worker. Nothing was started.`);
+      if (lead) return bad(`${label(lead)} is the desktop leader account and does not take jobs: its switch "Leader takes jobs too" in Relay's panel is off. Omit account to let Relay pick a worker, or name a worker. Nothing was started.`);
     }
   }
   let hc = { avoid: new Set(), warning: '', note: '' };
@@ -1754,7 +1754,7 @@ function statusText(cwd) {
     const state = a.needsLogin ? 'SIGN-IN NEEDED' : a.blockedUntil > now ? `limited until ${when(a.blockedUntil)}` : 'ready';
     const fable = (u?.others || []).find((r) => /fable/i.test(r.label));
     const bits = [u?.session ? `${providerOf(a) === 'codex' ? 'session' : '5h'} window ${u.session.pct}% used` : '', u?.week ? `week ${u.week.pct}% used` : '', fable ? `Fable week ${fable.pct}% used` : ''].filter(Boolean).join(', ');
-    const kind = a.desktop ? (isWorker(a) ? 'LEADER: this window; also takes jobs (switch "Leader takes jobs too" on)' : 'LEADER: this window, does not take jobs (switch "Leader takes jobs too" off)')
+    const kind = a.desktop ? (isWorker(a) ? 'LEADER: desktop account; also takes jobs (switch "Leader takes jobs too" on)' : 'LEADER: desktop account, does not take jobs (switch "Leader takes jobs too" off)')
       : providerOf(a) === 'codex' ? `codex worker (agent: "codex": reviews with read_only, or code writing with scope / write_paths)${a.model ? `, model ${a.model}` : ''}` : 'worker';
     let extra = '';
     if (isWorker(a)) {
@@ -1842,7 +1842,7 @@ function statusText(cwd) {
   // The providers' own token counts of every worker run in the last 24 hours (core/tokens.js).
   lines.push('', require('./tokens').statusLine());
   const seen = store.getLeaderSeen();
-  if (seen && !seen.registered) lines.push(`  Note: this window is signed in as ${seen.email}, which is not in Relay's pool.`);
+  if (seen && !seen.registered) lines.push(`  Note: the desktop app was last seen signed in as ${seen.email}, which is not in Relay's pool.`);
   if (cwd && path.isAbsolute(cwd)) {
     const threads = memory.listThreads(cwd);
     const names = Object.keys(threads);

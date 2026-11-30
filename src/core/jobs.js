@@ -405,7 +405,7 @@ const clipText = (s, n) => { const t = String(s || '').replace(/\s+/g, ' ').trim
 // One line listing them for every job in `views` that has any ('' when none): put at the top of poll/wait/status.
 // A parked job whose wake is overdue (see isOverdue) is listed too: "wake overdue by N min" (no relay_ack: it leaves
 // the line once it wakes).
-function needsActionLine(views, now = Date.now(), caller = process.env.RELAY_LEADER || leaders.legacy()) {
+function needsActionLine(views, now = Date.now(), caller = leaders.resolve()) {
   let others = 0;
   const seen = new Set();
   const parts = (views || []).filter(Boolean).filter((v) => !seen.has(v.id) && seen.add(v.id))
@@ -1053,7 +1053,7 @@ const sleep = (ms, signal) => new Promise((resolve) => {
 const newPark = (v) => v.state === 'parked' && (v.parkedAt || 0) > (v.parkSeenAt || 0);
 function markParksSeen(views) {
   for (const v of views) {
-    if (process.env.RELAY_TAKEOVER || !newPark(v) || leaders.owner(v) !== (process.env.RELAY_LEADER || leaders.legacy())) continue;
+    if (process.env.RELAY_TAKEOVER || !newPark(v) || leaders.owner(v) !== leaders.resolve()) continue;
     try { update(v.id, (cur) => (cur.state === 'parked' && cur.parkedAt === v.parkedAt ? { ...cur, parkSeenAt: Date.now() } : null)); } catch { /* reported again next time */ }
   }
 }

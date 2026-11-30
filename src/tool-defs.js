@@ -1,5 +1,5 @@
 'use strict';
-// The tools Relay gives each Claude window. Kept apart, with no dependencies, so the MCP server can read the current
+// The tools Relay gives the calling leader. Kept apart, with no dependencies, so the MCP server can read the current
 // definitions again after Relay is updated (and tell the window they changed) without being restarted.
 
 const DETAIL = { type: 'string', enum: ['brief', 'full'], default: 'brief', description: 'Applies when collecting results (run, wait, poll). Brief returns the summary, actionable checks and report location. Full returns the detailed report.' };
@@ -229,7 +229,7 @@ const WORKER_RULE = 'Which worker gets a job: each worker has its own cap of job
   'worker gets one before any gets a second; at the same load the lower tier first (each worker has a tier ' +
   '1, 2 or 3 in Relay\'s panel, 1 = most preferred and the default: with a and b at tier 1 and c at tier 2 jobs go a, b, c, a, b, c), ' +
   'then within a tier a 5-hour window at 95% or more goes after the others, then the earliest weekly reset, the least recently used. ' +
-  'The leader account (this window) takes jobs like a worker only while its switch "Leader takes jobs too" is on. ' +
+  'The desktop leader account takes jobs like a worker only while its switch "Leader takes jobs too" is on. ' +
   'Background jobs (relay_start, parked wakes, jobs started from the panel) wait for a free worker or their folder as long as it takes ' +
   '(Settings: backgroundMaxWaitMin), showing their place in line; only relay_run gives up with BUSY after 30 minutes. A thread continues on its own worker only while that ' +
   'worker is under its cap; a parked job wakes on its own worker only while that worker is under its cap and not 2 or more jobs ' +

@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 'use strict';
-// Relay's MCP server (stdio). Claude Code starts one per session; it gives the window's Claude three tools so it can
+// Relay's MCP server (stdio). The calling leader starts one per session to
 // hand big jobs to worker accounts. Newline-delimited JSON-RPC 2.0, no dependencies. stdout carries protocol messages
 // only: all logging goes to stderr.
 // This process only speaks the protocol: every tool call runs in a new process of its own (tool-call.js), so it always
@@ -71,14 +71,21 @@ function callTool(name, args, progressToken, id) {
     let result = null;
     let n = 0;
     let last = 0;
+    function progress(message) {
+      if (progressToken == null || Date.now() - last < 1500) return;
+      last = Date.now();
+      send({ jsonrpc: '2.0', method: 'notifications/progress', params: { progressToken, progress: ++n, message } });
+    }
+    // Keep token-aware clients alive even if the tool process is slow to poll its next record.
+    if (progressToken != null && (name === 'relay_wait' || name === 'relay_wait_message')) {
+      const timer = setInterval(() => progress('Waiting for ' + (name === 'relay_wait' ? 'jobs' : 'a leader message')), 20000);
+      child.once('close', () => clearInterval(timer));
+    }
     readline.createInterface({ input: child.stdout }).on('line', (line) => {
       let m;
       try { m = JSON.parse(line); } catch { return; }
       if (m.result) result = m.result;
-      else if (m.progress && progressToken != null && Date.now() - last >= 1500) {
-        last = Date.now();
-        send({ jsonrpc: '2.0', method: 'notifications/progress', params: { progressToken, progress: ++n, message: m.progress } });
-      }
+      else if (m.progress) progress(m.progress);
     });
     child.on('error', (e) => resolve({ text: `Relay error: ${e.message}`, isError: true }));
     child.on('close', (code) => resolve(result || { text: `Relay error: the tool process ended (code ${code}) without an answer.`, isError: true }));

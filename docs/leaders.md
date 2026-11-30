@@ -2,19 +2,14 @@
 
 Open **Settings → Leaders** in Relay. The current Claude desktop account appears automatically as the Anthropic leader. Enter a name such as `ide`, choose **google**, and click **Add leader**. Relay accepts one leader per provider (Anthropic, Google or OpenAI). Adding an Antigravity leader gives it access to the existing worker pool. It creates no worker account.
 
-Configure a local stdio MCP server in the second app, replacing the script path with the absolute path to your Relay installation.
+From the Relay repository, register a leader and print its stdio MCP configuration:
 
-```json
-{
-  "mcpServers": {
-    "relay": {
-      "command": "node",
-      "args": ["/absolute/path/to/relay/src/mcp.js"],
-      "env": { "RELAY_LEADER": "ide" }
-    }
-  }
-}
+```sh
+node src/cli.js leader add ide --provider google
+node src/cli.js leader mcp-config ide --app antigravity
 ```
+
+Merge the printed `mcpServers.relay` entry into Antigravity’s `~/.gemini/config/mcp_config.json`. The command only prints JSON. Omit `--app antigravity` for a generic stdio entry. Use `node src/cli.js leader list` to see names and providers, and `node src/cli.js leader remove ide` to remove the registration.
 
 Both apps must use the same Relay home. If you set `RELAY_HOME` in Claude, set it to the same directory in the second app. Restart its MCP connection and call `relay_status` to see the caller name and unread count. Claude desktop can keep its existing MCP configuration.
 

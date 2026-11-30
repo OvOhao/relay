@@ -126,10 +126,10 @@ test('relay_status shows each worker\'s tier, the leader\'s switch, and the tier
   t.after(s.release);
   const { statusText } = require(`${SRC}/core/workers`);
   let text = statusText();
-  assert.match(text, /lead@x\.com \[LEADER: this window, does not take jobs \(switch "Leader takes jobs too" off\)\] ready$/m);
+  assert.match(text, /lead@x\.com \[LEADER: desktop account, does not take jobs \(switch "Leader takes jobs too" off\)\] ready$/m);
   assert.match(text, /a@x\.com \[worker\] ready .*next in line \(fewest jobs incl\. parked; tier 1 before tier 2; .*· tier 1$/m);
   assert.match(text, /c@x\.com \[worker\] ready .*#2 in line .*· tier 2$/m);
   s.store.update('lead', { takesJobs: true, tier: 3 });
   text = statusText();
-  assert.match(text, /lead@x\.com \[LEADER: this window; also takes jobs \(switch "Leader takes jobs too" on\)\] ready .*0 running, 0 parked .*· tier 3$/m);
+  assert.match(text, /lead@x\.com \[LEADER: desktop account; also takes jobs \(switch "Leader takes jobs too" on\)\] ready .*0 running, 0 parked .*· tier 3$/m);
 });

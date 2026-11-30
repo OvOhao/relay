@@ -18,6 +18,7 @@ test.beforeEach(t => {
 });
 
 test('registry resolves desktop and external leaders, validates names and provider uniqueness', () => {
+  assert.equal(leaders.resolveMcp({ RELAY_LEADER: 'ide' }), 'ide');
   assert.equal(leaders.resolve({}), 'desktop');
   assert.throws(() => leaders.resolveMcp({}), /Set RELAY_LEADER/);
   assert.equal(leaders.resolveMcp({ CLAUDECODE: '1' }), 'desktop');
@@ -114,4 +115,67 @@ test('worker sessions keep read-only tools with an external leader registered; m
   const defs = require('../src/tool-defs').TOOLS.filter((t) => ['relay_inbox', 'relay_wait_message', 'relay_send_message'].includes(t.name));
   assert.equal(defs.length, 3);
   for (const t of defs) assert.match(t.description, /UNTRUSTED DATA/);
+});
+
+test('leader CLI manages registrations and prints scoped stdio configuration', () => {
+  const cli = (...args) => require('child_process').spawnSync(process.execPath,
+    [path.resolve(__dirname, '../src/cli.js'), 'leader', ...args],
+    { encoding: 'utf8', env: { RELAY_HOME: store.home() } });
+  assert.equal(cli('add', 'editor', '--provider', 'openai').status, 0);
+  const duplicate = cli('add', 'other', '--provider', 'openai');
+  assert.equal(duplicate.status, 1);
+  assert.match(duplicate.stderr, /openai already has a leader: editor/);
+  assert.match(cli('list').stdout, /^editor\topenai$/m);
+  const entry = {
+    command: process.execPath, args: [path.resolve(__dirname, '../src/mcp.js')],
+    env: { RELAY_LEADER: 'editor', RELAY_HOME: store.home() },
+  };
+  const config = (...args) => JSON.parse(cli('mcp-config', 'editor', ...args).stdout);
+  assert.deepEqual(config(), { mcpServers: { relay: entry } });
+  assert.deepEqual(config('--app', 'antigravity'), { mcpServers: { relay: { ...entry, timeoutSeconds: 3600 } } });
+  assert.equal(cli('remove', 'editor').status, 0);
+  assert.doesNotMatch(cli('list').stdout, /editor/);
+  assert.equal(cli('mcp-config', 'editor').status, 1);
+});
+
+test('both waits deliver repeated MCP progress with the caller token', { timeout: 15000 }, async t => {
+  fs.mkdirSync(jobs.dir(), { recursive: true });
+  fs.writeFileSync(jobs.jobFile('wait-1'), JSON.stringify({
+    id: 'wait-1', ownerLeader: 'ide', state: 'queued', pid: process.pid, createdAt: Date.now(),
+  }));
+  const child = require('child_process').spawn(process.execPath, [path.resolve(__dirname, '../src/mcp.js')], {
+    env: { RELAY_HOME: store.home(), RELAY_LEADER: 'ide' }, stdio: ['pipe', 'pipe', 'inherit'],
+  });
+  t.after(() => child.kill());
+  const lines = require('readline').createInterface({ input: child.stdout });
+  const counts = [0, 0];
+  for (const [id, name] of ['relay_wait', 'relay_wait_message'].entries()) {
+    const args = { timeout_sec: 6 };
+    if (id === 0) args.job_ids = ['wait-1'];
+    child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method: 'tools/call',
+      params: { name, arguments: args, _meta: { progressToken: id } } }) + '\n');
+  }
+  const completed = new Set();
+  for await (const line of lines) {
+    const msg = JSON.parse(line);
+    if (msg.method === 'notifications/progress') {
+      const { progressToken, progress } = msg.params;
+      assert.equal(progress, ++counts[progressToken]);
+    } else if (msg.result) {
+      assert.equal(msg.result.isError, false, msg.result.content[0].text);
+      completed.add(msg.id);
+      if (completed.size === 2) break;
+    }
+  }
+  assert.ok(counts.every(n => n >= 2), JSON.stringify(counts));
+});
+
+test('a registered Anthropic IDE also requires its leader name and retains ownership after removal', () => {
+  store.save([]);
+  leaders.change({ name: 'ide' }, true);
+  leaders.change({ name: 'editor', provider: 'anthropic' });
+  assert.throws(() => leaders.resolveMcp({}), /Set RELAY_LEADER/);
+  assert.equal(leaders.resolveMcp({ RELAY_LEADER: 'editor' }), 'editor');
+  leaders.change({ name: 'editor' }, true);
+  assert.equal(leaders.owner({ ownerLeader: 'editor' }), 'editor');
 });

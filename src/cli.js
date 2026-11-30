@@ -60,6 +60,25 @@ function runLogin(acct) {
 
 async function main() {
   switch (cmd) {
+    case 'leader': {
+      const leaders = require('./core/leaders');
+      const [action, name, option, value] = rest;
+      if (action === 'list' && rest.length === 1) {
+        for (const leader of leaders.list()) console.log(leader.name + '\t' + leader.provider);
+      } else if (action === 'add' && rest.length === 4 && option === '--provider') {
+        leaders.change({ name, provider: value });
+      } else if (action === 'remove' && rest.length === 2) {
+        leaders.change({ name }, true);
+      } else if (action === 'mcp-config' && name && (rest.length === 2 || (rest.length === 4 && option === '--app' && value === 'antigravity'))) {
+        leaders.resolve({ RELAY_LEADER: name });
+        const entry = connect.mcpEntry(name);
+        if (value === 'antigravity') entry.timeoutSeconds = 3600;
+        console.log(JSON.stringify({ mcpServers: { relay: entry } }, null, 2));
+      } else {
+        throw Error('usage: relay leader add <name> --provider google|openai|anthropic | list | remove <name> | mcp-config <name> [--app antigravity]');
+      }
+      break;
+    }
     case 'add': {
       const taken = new Set(store.load().map((a) => a.name));
       let n = 1;
@@ -184,7 +203,7 @@ async function main() {
       break;
     }
     default:
-      console.log('relay add | add-codex <name> <codexHome> --model <id> | codex-login <name> [--device-auth] [--force] | codex-model <name> <model> [--other] | login <name> | list | takes-jobs <name> on|off | takes-code-jobs <name> on|off | desktop <name> | remove <name> | connect | disconnect | remove-all | hook install|uninstall|status');
+      console.log('relay leader add|list|remove|mcp-config | add | add-codex <name> <codexHome> --model <id> | codex-login <name> [--device-auth] [--force] | codex-model <name> <model> [--other] | login <name> | list | takes-jobs <name> on|off | takes-code-jobs <name> on|off | desktop <name> | remove <name> | connect | disconnect | remove-all | hook install|uninstall|status');
   }
 }
 
