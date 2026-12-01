@@ -163,16 +163,18 @@ test('queue: jobs in one folder run in the order they arrived', async () => {
     c.on('close', () => { try { resolve(JSON.parse(out.trim().split('\n').pop())); } catch { resolve({ code: 'no_output', text: out }); } });
   });
   const order = ['a', 'b', 'c', 'd'];
+  const ran = () => s.invocations().map((i) => (/job (\w)/.exec(i.prompt) || [])[1]);
   const jobs = [start('a')];
   await T.until(() => fs.existsSync(lockFile), undefined, { what: 'a to hold the folder' });
-  for (const [k, t] of order.slice(1).entries()) {
+  for (const t of order.slice(1)) {
     jobs.push(start(t));
-    await T.until(() => tickets(memory, cwd).length >= k + 1, undefined, { what: `${t} to be in line` }); // t is in line before the next arrives
+    // t is in line before the next arrives: its ticket as Relay reads it (a file count also sees the temp file a ticket
+    // is written to first), or t already ran (everyone ahead of it finished before this check came round)
+    await T.until(() => memory.queue(cwd).some((x) => x.thread === t) || ran().includes(t), undefined, { what: `${t} to be in line` });
   }
   const res = await Promise.all(jobs);
   assert.deepEqual(res.map((r) => r.code), ['done', 'done', 'done', 'done'], JSON.stringify(res));
-  const ran = s.invocations().map((i) => (/job (\w)/.exec(i.prompt) || [])[1]);
-  assert.deepEqual(ran, order, 'first come, first served');
+  assert.deepEqual(ran(), order, 'first come, first served');
   assert.deepEqual(tickets(memory, cwd), [], 'no ticket left behind');
 });
 

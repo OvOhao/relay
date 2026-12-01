@@ -115,7 +115,8 @@ test('a parked job whose code changes while it sleeps wakes on the new code', as
 });
 
 test('exactly one runner wakes the job while the sleeping runner hands over and revivers and extra runners race it', async () => {
-  const s = sandbox({ w1: ['park:5', 'ok'] }, { minuteMs: 300 });
+  // parked 10 s: relay_wait sees the park before the wake on a loaded machine too (1.5 s was shorter than one wait)
+  const s = sandbox({ w1: ['park:5', 'ok'] }, { minuteMs: 2000 });
   const jobs = require(`${REPO}/src/core/jobs`);
   const id = jobId((await s.toolCall('relay_start', { task: 'launch', cwd: s.project })).text);
   assert.match((await s.toolCall('relay_wait', { job_ids: [id], timeout_sec: WAIT_SEC })).text, /PARKED/);

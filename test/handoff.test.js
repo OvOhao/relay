@@ -187,7 +187,8 @@ test('reactive, and the old session cannot write a note: Relay builds one from t
 });
 
 test('a parked job whose session is full is handed off at its wake; poll shows "handed off (1)"', async () => {
-  const s = sandbox({ w1: ['park:5', 'ok'] });
+  // park:5 at 2 s a minute: parked 10 s, so relay_wait sees the park before the wake on a loaded machine too
+  const s = sandbox({ w1: ['park:5', 'ok'] }, { minuteMs: 2000 });
   process.env.FAKE_CONTEXT = '180000';
   const jobs = require(`${SRC}/core/jobs`);
   const started = await toolCall('relay_start', { task: 'launch the long run', cwd: s.project, title: 'Long run' });
@@ -231,7 +232,7 @@ test('the context window is the session model\'s, not a larger one another model
 
 test('a tool round completes before a mid-run handoff at the absolute cap', async () => {
   for (const [tokens, isolated] of [[159999, false], [160000, false], [160001, true]]) {
-    const s = sandbox({ w1: ['tool-round', 'ok'] });
+    const s = sandbox({ w1: [tokens < 160000 ? 'tool-round' : 'tool-round:stop', 'ok'] });
     // a first run learns its window only from its result event: until then the contextWindow setting counts
     s.store.saveSettings({ contextWindow: 1000000 });
     Object.assign(process.env, { FAKE_TRANSCRIPTS: '1', FAKE_CONTEXT: String(tokens), FAKE_CONTEXT_START: '20000', FAKE_CONTEXT_WINDOW: '1000000' });
@@ -245,7 +246,7 @@ test('a tool round completes before a mid-run handoff at the absolute cap', asyn
       assert.deepEqual(inv.map(i => i.behaviour), ['tool-round']);
       assert.match(out.text, /FAKE OK after the tool round/);
     } else {
-      assert.deepEqual(inv.map(i => i.behaviour), ['tool-round', 'handoff', 'ok']);
+      assert.deepEqual(inv.map(i => i.behaviour), ['tool-round:stop', 'handoff', 'ok']);
       const [old] = memory().getThread(s.project, 'parser').sessions;
       const note = fs.readFileSync(old.note, 'utf8');
       assert.ok(old.transcripts.length);
@@ -297,29 +298,32 @@ test('handoff and wake settings validate writes and recover from invalid setting
 });
 
 test('a cold parked job keeps its recovery plan and wake mode in the job record', async () => {
-  const s = sandbox({ w1: ['park:5', 'ok'] }, { minuteMs: 1000 });
+  // park:30 at 1 s a minute: the wake is 30 s away, room for the test to age the context first on a loaded machine
+  const s = sandbox({ w1: ['park:30', 'ok'] }, { minuteMs: 1000 });
   Object.assign(process.env, { FAKE_CONTEXT: '90000', FAKE_TRANSCRIPTS: '1' });
   const jobs = require(`${SRC}/core/jobs`);
   const started = await toolCall('relay_start', { task: 'track parser run', cwd: s.project });
   const id = started.text.match(/Started job ([a-z0-9-]+)/)[1];
   const parked = await toolCall('relay_wait', { job_ids: [id], timeout_sec: WAIT_SEC });
   assert.match(parked.text, /PARKED/);
-  const job = jobs.update(id, cur => ({ ...cur, context: { ...cur.context, at: Date.now() - 61 * 60000 } }));
+  let stillParked = false;
+  const job = jobs.update(id, cur => { stillParked = cur.state === 'parked' && !cur.wakes; return { ...cur, context: { ...cur.context, at: Date.now() - 61 * 60000 } }; });
+  assert.ok(stillParked, 'the context was aged before the wake started');
   const done = await toolCall('relay_wait', { job_ids: [id], timeout_sec: WAIT_SEC });
   assert.match(done.text, /DONE/, done.text);
   const [event] = jobs.read(id).wakeLog;
   assert.equal(event.sessionMode, 'fresh');
   assert.equal(event.contextTokens, 90000);
-  assert.deepEqual(s.invocations().map(i => i.behaviour), ['park:5', 'ok']);
+  assert.deepEqual(s.invocations().map(i => i.behaviour), ['park:30', 'ok']);
   assert.ok(s.invocations()[1].prompt.includes(job.parkCheck));
 });
 
 test('a fresh session that starts at the cap is not stopped again (no handoff loop); a user hook stop is not Relay\'s', async () => {
-  const s = sandbox({ w1: ['tool-round', 'tool-round'] });
+  const s = sandbox({ w1: ['tool-round:stop', 'tool-round'] });
   Object.assign(process.env, { FAKE_TRANSCRIPTS: '1', FAKE_CONTEXT: '170000', FAKE_CONTEXT_START: '20000', FAKE_CONTEXT_WINDOW: '1000000' });
   const out = await workers().runWorker({ task: 'check parser', cwd: s.project, thread: 'loop' });
   assert.ok(out.ok, out.text);
-  assert.deepEqual(s.invocations().map(i => i.behaviour), ['tool-round', 'handoff', 'tool-round']);
+  assert.deepEqual(s.invocations().map(i => i.behaviour), ['tool-round:stop', 'handoff', 'tool-round']);
   assert.match(out.text, /FAKE OK after the tool round/);
   assert.equal(memory().getThread(s.project, 'loop').handoffs, 1);
 });
@@ -349,7 +353,7 @@ test('the stop hook only fires once Relay has written its stop file', () => {
 });
 
 test('a continuation bounds long notes and tasks and preserves full task access', async () => {
-  const s = sandbox({ w1: ['tool-round', 'ok'] });
+  const s = sandbox({ w1: ['tool-round:stop', 'ok'] });
   Object.assign(process.env, { FAKE_CONTEXT: '160000', FAKE_CONTEXT_START: '20000', FAKE_HANDOFF_LONG: '1' });
   const task = 'Fix parser. ' + 'irrelevant detail '.repeat(200) + '\n## Constraints\nPreserve UTF-8.\n## Examples\n' + 'long example '.repeat(200) + 'Keep the public API.';
   const out = await workers().runWorker({ task, context: 'unique dispatcher background', cwd: s.project, thread: 'bounded' });
@@ -375,7 +379,7 @@ test('a continuation bounds long notes and tasks and preserves full task access'
 });
 
 test('a handoff turn refuses every tool call before it runs (PreToolUse deny), with the work turn\'s tools; its note is kept', async () => {
-  const s = sandbox({ w1: ['tool-round', 'ok'] });
+  const s = sandbox({ w1: ['tool-round:stop', 'ok'] });
   Object.assign(process.env, { FAKE_CONTEXT: '160000', FAKE_CONTEXT_START: '20000', FAKE_HANDOFF_TOOL: '1' });
   const out = await workers().runWorker({ task: 'fix parser', cwd: s.project });
   const [work, handoff, fresh] = s.invocations();
@@ -388,7 +392,7 @@ test('a handoff turn refuses every tool call before it runs (PreToolUse deny), w
 });
 
 test('a handoff turn whose tool call ran anyway (not refused) uses the Relay fallback', async () => {
-  const s = sandbox({ w1: ['tool-round', 'ok'] });
+  const s = sandbox({ w1: ['tool-round:stop', 'ok'] });
   Object.assign(process.env, { FAKE_CONTEXT: '160000', FAKE_CONTEXT_START: '20000', FAKE_HANDOFF_TOOL: '1', FAKE_HANDOFF_TOOL_RUNS: '1' });
   const out = await workers().runWorker({ task: 'fix parser', cwd: s.project });
   assert.equal(out.meta.sessions[0].noteBy, 'relay');

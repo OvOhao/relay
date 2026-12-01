@@ -10,7 +10,7 @@ const path = require('path');
 const readline = require('readline');
 const store = require('./store');
 const memory = require('./memory');
-const { withFileLock, alive, token: newToken } = require('./fslock');
+const { withFileLock, writeFileAtomic, alive, token: newToken } = require('./fslock');
 const { backendFor, getBackend, providerOf, DEFAULT_PROVIDER } = require('./backends');
 
 const CONTINUE_PROMPT =
@@ -375,10 +375,12 @@ class Engine extends EventEmitter {
     r.last.push({ at: Date.now(), waitMs, holdMs, ...(timedOut ? { timeout: true } : {}) });
     if (r.last.length > LOCK_SLOW_KEEP) r.last.splice(0, r.last.length - LOCK_SLOW_KEEP);
   }
-  // Keep this run's ticket fresh without the pick lock (the ticket file is this run's own).
+  // Keep this run's ticket fresh without the pick lock (the ticket file is this run's own). Written atomically (a temp
+  // name not ending in .json, then a rename): liveTickets() removes a ticket it cannot read, so a reader that caught it
+  // half-written would otherwise drop this run's place in line.
   _beatTicket() {
     if (!this.ticket) return;
-    try { fs.writeFileSync(path.join(ticketsDir(), `${this.ticket.token}.json`), JSON.stringify({ ...this.ticket, accepts: this.accepts || null, pinned: this.pinnedWait || null, beat: Date.now() })); } catch { /* the next pick writes it */ }
+    try { writeFileAtomic(path.join(ticketsDir(), `${this.ticket.token}.json`), JSON.stringify({ ...this.ticket, accepts: this.accepts || null, pinned: this.pinnedWait || null, beat: Date.now() })); } catch { /* the next pick writes it */ }
   }
 
   // Gives back the account _pick reserved for this engine without running anything (a pick that is not followed by a run).

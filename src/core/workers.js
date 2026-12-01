@@ -575,7 +575,12 @@ async function runWorker({
   // A follow-up job (then) is checked now, exactly as if it were started on its own (core/followup.js).
   if (then != null && !wake) {
     const ft = await require('./followup').checkThen(then, { cwd, ownerLeader, force, parentTitle: title || deriveTitle(task) });
-    if (ft.error) return { ok: false, code: 'bad_request', text: ft.error };
+    // In a background job's runner the follow-up was already checked when the job was started (relay_start). Its
+    // re-check here can fail only because no worker or account is free right now (e.g. the only account still needs
+    // a new login while the first job retries): that says nothing about the follow-up, which is checked again when it
+    // starts, and must not fail the pair. Any other refusal still does.
+    const capacity = ['busy', 'workers_limited', 'no_workers', 'no_account'].includes(ft.code);
+    if (ft.error && !(background && !validateOnly && capacity)) return { ok: false, code: 'bad_request', text: ft.error };
   }
   if (codex && model && require('./backends').getBackend('codex').isClaudeModel(model)) {
     return { ok: false, code: 'bad_request', text: `"${model}" is a Claude model; for a Codex job omit model (the account's own is used) or give a Codex model id.` };

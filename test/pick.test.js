@@ -94,22 +94,19 @@ test('relay_status says who is next in line and why, with running and parked cou
 });
 
 test('three jobs at once on one account: separate sessions, all run side by side, none waits', async () => {
-  const s = sandbox(['a'], { a: ['ok', 'ok', 'ok'] });
-  process.env.FAKE_DELAY_MS = '700';
+  // barrier:3: each run waits until all three are running at once, so a run queued behind another never finishes
+  const s = sandbox(['a'], { a: ['barrier:3', 'barrier:3', 'barrier:3'] });
   s.store.saveSettings({ jobsPerWorker: 3 });
   s.setUsage({ a: [10, 2 * 24 * H] }); // 35 %/day to spare: its own cap is 3 (unknown usage would give 2)
   const { runWorker } = require(`${SRC}/core/workers`);
   const dirs = [0, 1, 2].map((i) => { const d = path.join(s.root, `p${i}`); fs.mkdirSync(d); return d; });
-  const t0 = Date.now();
   const outs = await Promise.all(dirs.map((cwd, i) => runWorker({ task: `job ${i}`, cwd, thread: `t${i}` })));
-  const ms = Date.now() - t0;
-  assert.deepEqual(outs.map((o) => o.code), ['done', 'done', 'done']);
+  assert.deepEqual(outs.map((o) => o.code), ['done', 'done', 'done'], outs.map((o) => o.text).join('\n'));
   assert.deepEqual(outs.map((o) => o.accountName), ['a', 'a', 'a']);
   assert.equal(new Set(outs.map((o) => o.sessionId)).size, 3, 'three separate sessions');
-  assert.ok(ms < 2 * 3 * 700, `ran concurrently (${ms} ms), not one after another`);
+  assert.equal(fs.readdirSync(path.join(process.env.FAKE_STATE, 'barrier')).length, 3, 'all three ran at the same time, none waited');
   const memory = require(`${SRC}/core/memory`);
   assert.equal(memory.listRuns().filter((r) => r.pid === process.pid).length, 0, 'every run file was removed');
-  delete process.env.FAKE_DELAY_MS;
 });
 
 test('jobsPerWorker: 3 for a new install, a settings file saved before the setting existed keeps 1', () => {

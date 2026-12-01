@@ -87,7 +87,8 @@ const show = (r) => JSON.stringify(r && { state: r.state, code: r.code, lastLine
 // Starts the jobs at once (each fake worker waits, writes, waits, reports: their runs overlap), waits for all of them.
 async function together(s, specs) {
   const ids = await Promise.all(specs.map(({ args, env }) => toolCall('relay_start', { cwd: s.project, ...args }, { FAKE_DELAY_MS: '1500', ...env }).then((r) => jobId(r.text))));
-  const w = await toolCall('relay_wait', { job_ids: ids, timeout_sec: 60, mode: 'all' });
+  // a ceiling only (the wait returns as soon as all have finished): a starved machine took over a minute to start a runner
+  const w = await toolCall('relay_wait', { job_ids: ids, timeout_sec: T.sec(300), mode: 'all' });
   return { ids, text: w.text, rec: ids.map((id) => jobs().read(id)) };
 }
 

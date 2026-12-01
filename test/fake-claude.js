@@ -183,7 +183,7 @@ process.stdin.on('end', async () => {
     return;
   }
   await sleep(DELAY);
-  const [kind, arg] = behaviour.split(':');
+  let [kind, arg] = behaviour.split(':');
   const result = (is_error, text) => out({ type: 'result', subtype: 'success', is_error, result: text, duration_ms: 5, num_turns: 1 });
 
   // tool-round: one tool call, then the PostToolUse hooks from --settings run as the real CLI runs them (Relay's
@@ -196,10 +196,17 @@ process.stdin.on('end', async () => {
     const start = Number(process.env.FAKE_CONTEXT_START || 0);
     if (start && !/Handoff from this thread's previous session/.test(prompt)) out({ type: 'assistant', message: { content: [{ type: 'text', text: 'starting' }], usage: { input_tokens: 10, cache_creation_input_tokens: 0, cache_read_input_tokens: start - 10, output_tokens: 5 } } });
     out({ type: 'assistant', message: { content: [{ type: 'tool_use', id: 'check', name: 'Bash', input: { command: 'check-parser' } }] } });
-    await sleep(150); // the engine reads the usage (and may arm the stop) while the tool runs
-    out({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'check', is_error: true, content: 'Exit code 7' }] } });
     const settings = args.includes('--settings') ? JSON.parse(args[args.indexOf('--settings') + 1]) : {};
     const hooks = (settings.hooks?.PostToolUse || []).flatMap((m) => m.hooks || []);
+    // The engine reads the usage (and may arm the stop) while the tool runs. `tool-round:stop`: the test expects Relay
+    // to arm it, so the tool runs until the stop file exists (a loaded machine delivers the usage late), with a ceiling
+    // that only decides how long a broken run takes to fail; plain `tool-round`: a short tool, no stop expected.
+    if (arg === 'stop') {
+      const stopFiles = hooks.map((h) => (h.command.match(/^if \[ -f '([^']+)' \]/) || [])[1]).filter(Boolean);
+      const end = Date.now() + 60000 * (Number(process.env.RELAY_TEST_TIME_SCALE) > 0 ? Number(process.env.RELAY_TEST_TIME_SCALE) : 1);
+      while (Date.now() < end && !stopFiles.some((f) => fs.existsSync(f))) await sleep(25);
+    } else await sleep(150);
+    out({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'check', is_error: true, content: 'Exit code 7' }] } });
     let stop = false;
     for (const h of hooks) {
       const o = require('child_process').execFileSync('/bin/sh', ['-c', h.command], { encoding: 'utf8' }).trim();
@@ -209,6 +216,17 @@ process.stdin.on('end', async () => {
     out({ type: 'assistant', message: { content: [{ type: 'text', text: 'FAKE OK after the tool round' }] } });
     result(false, 'FAKE OK after the tool round');
     return;
+  }
+  // barrier:<n>: the run waits until <n> barrier runs of this test are running at once, then goes on as `ok`. Proves
+  // runs are side by side without timing them (a run that had to wait for another never sees the others arrive).
+  if (kind === 'barrier') {
+    const dir = path.join(state, 'barrier');
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, String(process.pid)), '');
+    const end = Date.now() + 60000 * (Number(process.env.RELAY_TEST_TIME_SCALE) > 0 ? Number(process.env.RELAY_TEST_TIME_SCALE) : 1);
+    while (fs.readdirSync(dir).length < Number(arg) && Date.now() < end) await sleep(25);
+    if (fs.readdirSync(dir).length < Number(arg)) { result(true, `barrier: only ${fs.readdirSync(dir).length} of ${arg} runs at once`); return; }
+    kind = 'ok';
   }
   if (kind === 'ok') {
     // FAKE_WRITE: comma-separated paths (relative to the job folder) the fake worker writes, as a shell command would

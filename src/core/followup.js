@@ -50,7 +50,7 @@ async function checkThen(raw, { cwd, parentTitle = '', ownerLeader, force } = {}
   const { runWorker } = require('./workers');
   const req = childRequest(c.then, { cwd, parentTitle, input: '(the first job\'s results)' });
   const check = await runWorker({ ...req, ownerLeader, force, validateOnly: true });
-  if (!check.ok) return { error: `then (the follow-up job) was refused: ${check.text}` };
+  if (!check.ok) return { error: `then (the follow-up job) was refused: ${check.text}`, code: check.code };
   return { then: c.then };
 }
 

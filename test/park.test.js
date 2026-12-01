@@ -82,7 +82,10 @@ test('park line: clamped to 5..1440 minutes, malformed lines are recognised, oth
 });
 
 test('park → account released → wake → park again → wake → finish, all in one session', async () => {
-  const s = sandbox({ w1: ['park:5', 'park:7', 'ok'] });
+  // 2 s a minute: parks of 10 s and 14 s, so each park outlasts the tool calls that look at it on a loaded machine
+  // (with 1 s parks the job could wake, or park again, between relay_wait's answer and the checks that follow it)
+  const minuteMs = 2000;
+  const s = sandbox({ w1: ['park:5', 'park:7', 'ok'] }, undefined, { minuteMs });
   const jobs = require(`${SRC}/core/jobs`);
   const memory = require(`${SRC}/core/memory`);
   const id = jobId((await toolCall('relay_start', { task: 'launch the experiment', cwd: s.project, thread: 'exp', title: 'Run exp' })).text);
@@ -90,11 +93,12 @@ test('park → account released → wake → park again → wake → finish, all
   const first = await toolCall('relay_wait', { detail: 'full', job_ids: [id], timeout_sec: WAIT_SEC, include_parked: 'first' });
   assert.match(first.text, new RegExp(`Job ${id} · PARKED`), first.text);
   assert.match(first.text, /1 parked/);
-  assert.match(first.text, /Parked until .*scheduled checks so far: 0 of at most 48\. On wake it checks: check whether out\.txt says done/);
+  // "Parked until <time>", or "Parked, wake was due <time>" when a very busy machine answers after the wake time
+  assert.match(first.text, /Parked(?: until|, wake was due) .*scheduled checks so far: 0 of at most 48\. On wake it checks: check whether out\.txt says done/);
   assert.match(first.text, /Latest report:[\s\S]*Launched the experiment/);
   const rec = jobs.read(id);
   assert.equal(rec.state, 'parked');
-  assert.ok(rec.wakeAt > rec.parkedAt && rec.wakeAt - rec.parkedAt <= 5 * 200 + 500);
+  assert.ok(rec.wakeAt > rec.parkedAt && rec.wakeAt - rec.parkedAt <= 5 * minuteMs + 500);
   assert.ok(rec.sessionId);
   // nothing runs while it is parked: no run file holds w1
   assert.ok(!memory.listRuns().some((r) => r.account === 'w1') || jobs.read(id).state !== 'parked');
@@ -123,15 +127,17 @@ test('park → account released → wake → park again → wake → finish, all
 });
 
 test('a parked job is no load: another job runs on the only worker meanwhile (one job per worker)', async () => {
-  // parked 30 s: the other job surely runs while it sleeps, on a busy machine too; then it is woken now (relay_wake)
-  const s = sandbox({ w1: ['park:30', 'ok', 'ok'] }, undefined, { minuteMs: 1000 });
+  // parked 120 s: the other job surely runs while it sleeps, on a busy machine too; then it is woken now (relay_wake).
+  // The only worker takes one job at a time: had the parked job held it, the other would have waited for its wake.
+  const s = sandbox({ w1: ['park:120', 'ok', 'ok'] }, undefined, { minuteMs: 1000 });
   const jobs = require(`${SRC}/core/jobs`);
   const a = jobId((await toolCall('relay_start', { task: 'long one', cwd: s.project, title: 'Long' })).text);
   assert.match((await toolCall('relay_wait', { job_ids: [a], timeout_sec: WAIT_SEC })).text, /PARKED/);
-  const t0 = Date.now();
   const b = await toolCall('relay_run', { detail: 'full', task: 'quick one', cwd: s.project });
   assert.match(b.text, /finished/);
-  assert.ok(Date.now() - t0 < Math.min(T.ms(15000), 25000), 'no waiting for a free worker (until the parked job wakes)');
+  const meanwhile = jobs.read(a);
+  assert.ok(meanwhile.state === 'parked' && !meanwhile.wakes, 'no waiting for a free worker: the other job ran and finished while the parked one slept, before its wake');
+  assert.match(s.invocations()[1].prompt, /quick one/, 'the worker\'s next run was the other job');
   assert.equal(jobs.read(a).state, 'parked', 'the parked job was still parked while the other ran');
   const st = await toolCall('relay_status', {});
   assert.match(st.text, /w1@x\.com \[worker\].*1 parked/, st.text);
@@ -170,7 +176,9 @@ test('at most RELAY_MAX_WAKES scheduled checks, then the job fails with a clear 
 });
 
 test('the runner dies while parked: the next Relay call starts a new one, and the job still wakes and finishes', async () => {
-  const s = sandbox({ w1: ['park:5', 'ok'] }, undefined, { minuteMs: 600 });
+  // parked 20 s: the kill and the revive both happen before the wake, on a loaded machine too, so the new runner is
+  // still asleep when it is checked
+  const s = sandbox({ w1: ['park:5', 'ok'] }, undefined, { minuteMs: 4000 });
   const jobs = require(`${SRC}/core/jobs`);
   const id = jobId((await toolCall('relay_start', { task: 'x', cwd: s.project })).text);
   assert.match((await toolCall('relay_wait', { job_ids: [id], timeout_sec: WAIT_SEC })).text, /PARKED/);

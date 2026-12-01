@@ -77,7 +77,8 @@ function parkedJob(s, { wakeAt, pid = null, extra = {} }) {
 }
 
 test('every wake records when it was due, when it woke and how late, in the job record (wakeLog, lastWake) and the ledger', async () => {
-  const s = sandbox({ w1: ['park:5', 'ok'] });
+  // parked 10 s: relay_wait sees the park before the wake on a loaded machine too
+  const s = sandbox({ w1: ['park:5', 'ok'] }, { minuteMs: 2000 });
   const jobs = require(`${SRC}/core/jobs`);
   const memory = require(`${SRC}/core/memory`);
   const id = jobId((await toolCall('relay_start', { task: 'launch', cwd: s.project, thread: 'exp', title: 'Exp' })).text);

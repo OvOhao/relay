@@ -219,6 +219,24 @@ test('relay_start with then: "No usable account" keeps the pair queued; the foll
   delete process.env.RELAY_PARK_MINUTE_MS;
 });
 
+test('relay_start with then: a retry while the only account still needs a login keeps the pair queued (the follow-up\'s re-check does not fail it)', async () => {
+  const s = sandbox({ w1: ['auth', 'ok', 'ok'] });
+  process.env.RELAY_PARK_MINUTE_MS = '200'; // a retry every 5 "minutes": 1 s
+  const id = jobId((await toolCall('relay_start', { task: 'build', cwd: s.project, then: { task: 'Analyse it.' } })).text);
+  // the account stays signed out until the job has tried again at least once without it
+  const rec = await until(() => { const j = jobs().read(id); return j && j.notStarted && j.notStarted.tries >= 2 ? j : (j && jobs().FINISHED.has(j.state) ? j : null); }, T.ms(60000));
+  assert.equal(rec.state, 'queued', `still queued after a retry with no account: ${rec.state} ${rec.report || ''}`);
+  assert.doesNotMatch(String(rec.lastLine || ''), /refused/);
+  s.store.update('w1', { needsLogin: false });
+  const w = await toolCall('relay_wait', { job_ids: [id], timeout_sec: WAIT_SEC });
+  assert.match(w.text, /All 1 job finished/, w.text);
+  const done = jobs().read(id);
+  assert.equal(done.state, 'done');
+  assert.equal(jobs().read(done.followUp.id).state, 'done');
+  assert.equal(s.claudeRuns().length, 3, 'auth failure, the job, its follow-up');
+  delete process.env.RELAY_PARK_MINUTE_MS;
+});
+
 // ---- C: deadlines ----
 
 test('cleanDeadline: minutes above 0 up to 7 days; on_deadline cancel or flag (default flag); refused by relay_start', async () => {

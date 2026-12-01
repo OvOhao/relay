@@ -143,14 +143,17 @@ test('queued -> running -> done: the queue raises the fallback while queued, eac
 });
 
 test('a probe that keeps failing stops after 3 tries: the timer (the worker\'s own estimate) wakes the job, and the wake says why', async () => {
-  const s = sandbox({ w1: ['park:61', 'ok'] }, { minuteMs: 100, tail: ' | watch: no-such-status-command --json' });
+  // 400 ms a minute: the timer wakes it 24 s after the park, room for the poll and status calls that look at the blind
+  // park on a loaded machine (at 100 ms the 6 s park could end before relay_status ran)
+  const minuteMs = 400;
+  const s = sandbox({ w1: ['park:61', 'ok'] }, { minuteMs, tail: ' | watch: no-such-status-command --json' });
   const id = jobId((await toolCall('relay_start', { task: 'launch', cwd: s.project, title: 'Failing' })).text);
   const p = await until(() => parkedNo(id, 0));
   assert.equal(p.parkMinutes, 183, 'with the probe: 3× 61');
   const stopped = await until(() => { const r = rec(id); return r.probe && r.probe.status === 'failed' ? r : null; });
   assert.equal(stopped.probeLog.length, 3);
   assert.match(stopped.probe.stopWhy, /3 failures in a row, last: the command could not run \(exit 127\)/);
-  assert.ok(Math.abs(stopped.wakeAt - (stopped.parkedAt + 61 * 100)) < 300, 'back to the 61-minute timer');
+  assert.ok(Math.abs(stopped.wakeAt - (stopped.parkedAt + 61 * minuteMs)) < 300, 'back to the 61-minute timer');
   const poll = await toolCall('relay_poll', { detail: 'full', job_ids: [id] });
   assert.match(poll.text, /Probe blind: the watch command failed 3 times in a row \(exit 127: .*\) \(since .*\); the timer wakes it at/);
   assert.doesNotMatch(poll.text, /Needs action/, 'blind for minutes only: a note, not Needs action');
