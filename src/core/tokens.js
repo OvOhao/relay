@@ -89,6 +89,28 @@ function byProvider({ ms = 86400e3, now = Date.now() } = {}) {
   return out;
 }
 
+// { <account>: { ...record, runs } } per account. Each account's run counts from since[<account>] (ms) when given,
+// else from `now - ms` (default 7 days): relay_status and `relay list` show what each account used since its weekly
+// window began, so the provider's percentage (which resets) can be checked against the tokens actually sent.
+function byAccount({ since = {}, ms = 7 * 86400e3, now = Date.now() } = {}) {
+  const out = {};
+  let text = '';
+  try { text = fs.readFileSync(logFile(), 'utf8'); } catch { return out; }
+  for (const l of text.split('\n')) {
+    if (!l) continue;
+    let e;
+    try { e = JSON.parse(l); } catch { continue; }
+    if (!e || !e.account) continue;
+    const from = Number.isFinite(since[e.account]) ? since[e.account] : now - ms;
+    const at = Number(e.at || 0);
+    if (at < from || at > now) continue;
+    out[e.account] = { ...add(out[e.account] || empty(), e.tokens), runs: (out[e.account]?.runs || 0) + 1 };
+  }
+  return out;
+}
+// "5.6M tokens in 3 runs" (or "no runs")
+const runsLine = (t) => (t && t.runs ? `${short(total(t))} tokens in ${t.runs} run${t.runs === 1 ? '' : 's'}` : 'no runs');
+
 // relay_status's line: "Tokens, last 24 h by provider: claude 1.2M tokens (...) in 12 runs · codex ..."
 function statusLine(opts) {
   const all = byProvider(opts);
@@ -97,4 +119,4 @@ function statusLine(opts) {
   return `Tokens, last 24 h by provider: ${names.map((p) => `${p} ${fmt(all[p])} in ${all[p].runs} run${all[p].runs === 1 ? '' : 's'}${all[p].healthRuns ? ` (${all[p].healthRuns} health)` : ''}`).join(' · ')}.`;
 }
 
-module.exports = { empty, isEmpty, fromClaude, fromCodex, add, total, fmt, short, record, byProvider, statusLine, logFile };
+module.exports = { empty, isEmpty, fromClaude, fromCodex, add, total, fmt, short, record, byProvider, byAccount, runsLine, statusLine, logFile };

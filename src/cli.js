@@ -136,9 +136,15 @@ async function main() {
     case 'list': {
       const accounts = store.load();
       if (!accounts.length) return console.log('No accounts yet. Add one with `relay add`.');
+      // the last usage reading (or why there is none) and what each account's runs reported, from Relay's files only
+      const usage = require('./core/usage');
+      const cache = usage.readCache();
+      const used = usage.tokenLines(accounts, cache);
       for (const a of accounts) {
         const state = a.needsLogin ? 'SIGN IN NEEDED' : a.blockedUntil > store.nowSec() ? `limited until ${fmt(a.blockedUntil)} (${a.blockedReason})` : 'ready';
         console.log(`${a.desktop ? '★' : ' '} ${a.name.padEnd(12)} ${(a.provider || 'claude').padEnd(6)} ${(a.email || '-').padEnd(34)} ${(a.plan || '-').padEnd(6)} ${state}${a.provider === 'codex' ? ` model ${a.model || '(none)'}` : ''}${store.isWorker(a) ? ` · up to ${store.maxJobsOf(a)} at once${store.cleanMaxJobs(a.maxJobs) != null ? ' (own)' : ''}` : ''}`);
+        console.log(`    ${usage.describe(cache[a.name], { provider: a.provider || 'claude' })}`);
+        if (store.isWorker(a)) console.log(`    ${used.get(a.name)}`);
       }
       console.log('\n★ = the account your Claude desktop app is signed in to');
       break;

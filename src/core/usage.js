@@ -212,4 +212,45 @@ async function refreshAll({ maxAgeMs = 0 } = {}) {
   return readCache();
 }
 
-module.exports = { parseUsage, parseResetText, fetchUsage, refresh, refreshAll, readCache, isBusy, stale };
+// One line for `relay list` and relay_status: the numbers, or why there are none. A reading that failed never looks
+// like 0%: with no numbers it says "usage unknown (<reason>)", and older numbers shown after a failed try say so.
+// with the date: "resets Wed 03:46 PM" next to "the week began Wed 03:46 PM" would read as the same day
+const whenDefault = (sec) => new Date(sec * 1000).toLocaleString([], { weekday: 'short', month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
+const ago = (ms) => (ms < 90e3 ? `${Math.max(1, Math.round(ms / 1000))} s` : ms < 90 * 60e3 ? `${Math.round(ms / 60e3)} min` : ms < 48 * 3600e3 ? `${Math.round(ms / 3600e3)} h` : `${Math.round(ms / 86400e3)} days`);
+function describe(entry, { provider = 'claude', when = whenDefault, now = Date.now() } = {}) {
+  const reason = (e) => String(e || '').replace(/\s+/g, ' ').trim().slice(0, 160);
+  if (!entry) return 'usage unknown (not read yet)';
+  const d = entry.data;
+  if (!d || !(d.session || d.week)) return `usage unknown (${reason(entry.error) || 'no numbers in the last reading'})`;
+  const fable = (d.others || []).find((r) => /fable/i.test(r.label || ''));
+  const rows = [
+    d.session ? `${provider === 'codex' ? 'session' : '5h'} window ${d.session.pct}% used` : '',
+    d.week ? `week ${d.week.pct}% used${d.week.resetsAt ? `, resets ${when(d.week.resetsAt)}` : ''}` : '',
+    fable ? `Fable week ${fable.pct}% used` : '',
+  ].filter(Boolean).join(', ');
+  if (!(entry.error && (entry.at || 0) > (entry.okAt || 0))) return rows;
+  return `${rows}; last reading failed (${reason(entry.error)}), numbers from ${entry.okAt ? `${ago(now - entry.okAt)} ago` : 'an older reading'}`;
+}
+// When the current weekly window began (ms), from its reset time and length; null when unknown.
+function weekStartMs(entry) {
+  const w = entry?.data?.week;
+  if (!w || !Number(w.resetsAt)) return null;
+  return (Number(w.resetsAt) - (Number(w.windowMins) || 7 * 24 * 60) * 60) * 1000;
+}
+// Per account, the tokens its runs reported (tokens.jsonl) since its weekly window began and over the last 7 days:
+// "tokens since the week began Wed 03:42 PM: 5.6M tokens in 3 runs; last 7 days: 186M tokens in 124 runs".
+function tokenLines(accounts, cache = readCache(), { when = whenDefault, now = Date.now() } = {}) {
+  const tokens = require('./tokens');
+  const since = {};
+  for (const a of accounts) { const s = weekStartMs(cache[a.name]); if (s != null && s <= now) since[a.name] = s; }
+  const win = tokens.byAccount({ since, now });
+  const week = tokens.byAccount({ now });
+  const out = new Map();
+  for (const a of accounts) {
+    const last7 = `last 7 days: ${tokens.runsLine(week[a.name])}`;
+    out.set(a.name, since[a.name] != null ? `tokens since the week began ${when(since[a.name] / 1000)}: ${tokens.runsLine(win[a.name])}; ${last7}` : `tokens ${last7}`);
+  }
+  return out;
+}
+
+module.exports = { parseUsage, parseResetText, fetchUsage, refresh, refreshAll, readCache, isBusy, stale, describe, weekStartMs, tokenLines };

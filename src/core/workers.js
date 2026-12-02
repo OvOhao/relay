@@ -1764,13 +1764,13 @@ function statusText(cwd) {
     const fewest = order.length ? order[0].total : 0;
     order.forEach((o, k) => place.set(o.x.name, { k, o, fewest, alone: order.length === 1, order }));
   }
+  const used = usage.tokenLines(accounts, cache);
   for (const a of accounts) {
-    const u = cache[a.name]?.data;
     const paused = !a.desktop && !store.acceptsJobs(a);
     const noCode = !paused && !a.desktop && providerOf(a) === 'codex' && !store.acceptsWriteJobs(a);
     const state = a.needsLogin ? 'SIGN-IN NEEDED' : a.blockedUntil > now ? `limited until ${when(a.blockedUntil)}` : 'ready';
-    const fable = (u?.others || []).find((r) => /fable/i.test(r.label));
-    const bits = [u?.session ? `${providerOf(a) === 'codex' ? 'session' : '5h'} window ${u.session.pct}% used` : '', u?.week ? `week ${u.week.pct}% used` : '', fable ? `Fable week ${fable.pct}% used` : ''].filter(Boolean).join(', ');
+    // the numbers, or "usage unknown (<reason>)": a failed reading must not look like 0%; then what its runs reported
+    const bits = (a.needsLogin || !isWorker(a)) && !cache[a.name] ? '' : [usage.describe(cache[a.name], { provider: providerOf(a) }), isWorker(a) ? used.get(a.name) : ''].filter(Boolean).join('; ');
     const kind = a.desktop ? (isWorker(a) ? 'LEADER: desktop account; also takes jobs (switch "Leader takes jobs too" on)' : 'LEADER: desktop account, does not take jobs (switch "Leader takes jobs too" off)')
       : providerOf(a) === 'codex' ? `codex worker (agent: "codex": reviews with read_only, or code writing with scope / write_paths)${a.model ? `, model ${a.model}` : ''}` : 'worker';
     let extra = '';

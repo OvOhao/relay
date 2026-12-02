@@ -392,7 +392,7 @@ test('unknown usage counts as cap 2', () => {
   assert.equal(s.job(), 'B', 'A at its cap of 2: the week-full B takes one');
   assert.equal(s.job(), 'BUSY');
   const { statusText } = require(`${SRC}/core/workers`);
-  assert.match(statusText(), /A@x\.com \[worker\] ready · 2 running, 0 parked · usage unknown → cap 2 · full: 2 of 2 jobs/);
+  assert.match(statusText(), /A@x\.com \[worker\] ready \(usage unknown \(not read yet\); tokens last 7 days: no runs\) · 2 running, 0 parked · usage unknown → cap 2 · full: 2 of 2 jobs/);
   s.release();
 });
 

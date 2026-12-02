@@ -52,6 +52,7 @@ const T = {
     confirm_remove_title: 'Remove this account?', confirm_remove: (x) => `${x} will be removed and its saved sign-in on this computer deleted.`,
     usage_5h: '5h', usage_wk: 'Week', usage_fable: 'Fable wk', resets_at: (x) => `resets ${x}`,
     usage_reading: 'Reading usage…', usage_unavailable: 'Usage not available yet', usage_updating: 'Updating…',
+    usage_unknown: (why) => `Usage unknown (${why})`,
     usage_failed: 'Could not read usage', usage_from: 'numbers from\u00a0', usage_from_post: '', usage_old: 'numbers are old',
     updated_pre: 'Updated ', updated_post: '', age_now: 'just now', age_s: (s) => `${s}s ago`, age_m: (m) => `${m} min ago`, age_h: (h) => `${h} h ago`, age_d: (d) => (d === 1 ? 'yesterday' : `${d} days ago`),
     model_aria: (x) => `Model: ${x}. Change`, model_tip: 'The model this account uses when Relay runs work on it. A model named in a request wins over this.',
@@ -172,6 +173,7 @@ const T = {
     confirm_remove_title: '移除这个账号？', confirm_remove: (x) => `将移除 ${x}，并删除本机上保存的登录信息。`,
     usage_5h: '5小时', usage_wk: '本周', usage_fable: 'Fable 周', resets_at: (x) => `${x} 恢复`,
     usage_reading: '读取额度中…', usage_unavailable: '额度暂时读不到', usage_updating: '更新中…',
+    usage_unknown: (why) => `额度未知（${why}）`,
     usage_failed: '额度读取失败', usage_from: '显示的是', usage_from_post: '的数据', usage_old: '显示的是旧数据',
     updated_pre: '', updated_post: '更新', age_now: '刚刚', age_s: (s) => `${s} 秒前`, age_m: (m) => `${m} 分钟前`, age_h: (h) => `${h} 小时前`, age_d: (d) => (d === 1 ? '昨天' : `${d} 天前`),
     model_aria: (x) => `模型：${x}。点击更改`, model_tip: 'Relay 在这个账号上干活时用的模型。请求里单独指定了模型时，以请求为准。',
@@ -547,7 +549,9 @@ function usageBlock(a, where) {
   if (!u || !(u.session || u.week)) {
     if (a.status === 'login') return null;
     const reading = a.usageBusy || manualPending(a);
-    return h('div', { class: 'u-note', title: a.usageError || null }, reading ? h('span', { class: 'spin sm' }) : null, reading ? t('usage_reading') : t('usage_unavailable'));
+    // a failed reading says why (not a bar at 0%): "Usage unknown (timed out after 60 s)"
+    const why = a.usageError ? String(a.usageError).replace(/\s+/g, ' ').trim().slice(0, 80) : '';
+    return h('div', { class: 'u-note', title: a.usageError || null }, reading ? h('span', { class: 'spin sm' }) : null, reading ? t('usage_reading') : why ? t('usage_unknown', why) : t('usage_unavailable'));
   }
   const row = (kind, name, r) => {
     if (!r) return null;

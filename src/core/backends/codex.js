@@ -486,9 +486,16 @@ function appServer(acct, timeoutMs, modelsOnly = false) {
 }
 
 const USAGE_TIMEOUT_MS = () => Number(process.env.RELAY_USAGE_TIMEOUT_MS || 60000);
+// The Codex limit from an account/rateLimits/read answer: `rateLimits`, or (when that carries no window) the "codex"
+// entry of `rateLimitsByLimitId` (Codex CLI 0.170 sends both; the map is the newer shape).
+function codexLimit(res) {
+  const byId = res?.rateLimitsByLimitId && typeof res.rateLimitsByLimitId === 'object' ? res.rateLimitsByLimitId : {};
+  const has = (rl) => rl && (rl.primary || rl.secondary);
+  return [res?.rateLimits, byId.codex, ...Object.values(byId)].find(has) || res?.rateLimits || null;
+}
 async function readUsage(acct, timeoutMs = USAGE_TIMEOUT_MS()) {
   const r = await appServer(acct, timeoutMs);
-  const data = r.limits && !r.limits.error ? rowsFromRateLimits(r.limits.rateLimits) : null;
+  const data = r.limits && !r.limits.error ? rowsFromRateLimits(codexLimit(r.limits)) : null;
   const acc = r.account && !r.account.error ? (r.account.account || r.account) : null;
   if (data) {
     const patch = {};
@@ -498,7 +505,7 @@ async function readUsage(acct, timeoutMs = USAGE_TIMEOUT_MS()) {
     if (Object.keys(patch).length && store.get(acct.name)) { try { store.update(acct.name, patch); } catch { /* the reading still counts */ } }
     return { data };
   }
-  const why = r.limits?.error ? short(JSON.stringify(r.limits.error), 200) : r.error || 'no rate limits in the answer';
+  const why = r.limits?.error ? short(r.limits.error.message || JSON.stringify(r.limits.error), 200) : r.error || 'no rate-limit window in the answer';
   return { error: why, authFailed: detectAuth(why) || (r.account && !r.account.error && r.account.account === null), timedOut: !!r.timedOut };
 }
 
@@ -696,5 +703,5 @@ module.exports = {
   appServer, runCmd, id, PROFILE, WRITE_PROFILE, NET_TEXT, netMode, systemReads, extraWritable, sandboxPath, pathReads, resumeAcrossAccounts, buildArgs, deniedCommandHits, commandParts, env, spawn, killTree, prepare, parseEvent, sessionIdFrom, limitFromEvent,
   resultFrom, outcome, detectLimit, detectAuth, readUsage, loginStatus, preflight, verifyRun, register,
   // for tests and the docs
-  codexCmd, loginGuard, insideTmp, profileEntries, profileArgs, isolationArgs, programPaths, unsafeCwd, parseCodexReset, rowsFromRateLimits, isClaudeModel, canaryFile, findRollout,
+  codexCmd, loginGuard, insideTmp, profileEntries, profileArgs, isolationArgs, programPaths, unsafeCwd, parseCodexReset, rowsFromRateLimits, codexLimit, isClaudeModel, canaryFile, findRollout,
 };
