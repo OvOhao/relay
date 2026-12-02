@@ -121,6 +121,7 @@ function spawnRun(backend, acct, { prompt, cwd, sessionId, workerConfig, recover
     let sid = sessionId;
     let result = null;
     let rejected = null;
+    let assistantAuthError = false;
     let stderr = '';
     let closed = false;
     let early = null; // a backend's early check found the run is not sandboxed as required: it was stopped
@@ -153,12 +154,15 @@ function spawnRun(backend, acct, { prompt, cwd, sessionId, workerConfig, recover
       if (id) sid = id;
       if (id && backend.verifyRun && !watching) watch(id);
       rejected = backend.limitFromEvent(ev) || rejected;
+      if (backend.id === 'claude' && ev.type === 'assistant' && !ev.parent_tool_use_id) {
+        assistantAuthError = ev.error === 'authentication_failed';
+      }
       result = backend.resultFrom(ev, result) || result;
     });
     child.on('close', (code) => {
       closed = true;
       if (early) return resolve({ kind: 'error', code: 'guard_violation', sid, text: `Stopped at the start: the session is not running under the required sandbox (${early.text}).` });
-      resolve(backend.outcome({ sid, result, rejected, stderr, code }));
+      resolve(backend.outcome({ sid, result, rejected, assistantAuthError, stderr, code }));
     });
   });
 }
@@ -449,6 +453,7 @@ class Engine extends EventEmitter {
   // An account this run may use: the caller's filter, and the session's provider. While the session could not be
   // carried to another account (sessionHomes, until homeDeadline): only the accounts that already see it.
   _accepts(x) {
+    if (this.authExcluded?.has(x.name)) return false;
     const homeOk = !this.sessionHomes || Date.now() >= (this.homeDeadline || 0) || this.sessionHomes.has(x.name);
     // Takeover sessions can use the desktop login independently of its worker switch. A run that already started on an
     // account keeps it for its later sends (handoff note, write phase, retry) after the account is paused: a pause only
@@ -550,6 +555,12 @@ class Engine extends EventEmitter {
   }
 
   async _loop({ prompt, cwd, permissionMode, workerConfig, recoveryPaths, checkTurn, noTools = false, extraArgs, allowedTools, deniedTools, appendSystemPrompt, hidePaths = [], isolated = false, sandbox = null }) {
+    const jobs = require('./jobs');
+    let failures = this.jobId ? jobs.read(this.jobId)?.authFailures || [] : [];
+    this.authExcluded = new Set(failures.filter((f) => !f.signedOut).map((f) => f.account));
+    const authLimit = () => failures.length >= 3 || new Set(failures.map((f) => f.account)).size >= 2;
+    const authError = () => Object.assign(new Error(failures.at(-1)?.reason || 'Job authentication failed.'), { code: 'job_auth_env' });
+    if (authLimit()) throw authError();
     let next = prompt;
     let preferred = this.account;
     let busySince = 0;
@@ -568,6 +579,7 @@ class Engine extends EventEmitter {
       if (['worker', 'paused', 'nocode'].includes(this.waitingFor)) { busySince = 0; this._state('running', { waitingFor: null }); }
       if (!acct) {
         let wake = this._limitWake();
+        if (!wake && this.authExcluded.size) throw authError();
         if (wake == null) throw Object.assign(new Error('No usable account. Add one, or sign in again from the Accounts panel.'), { code: 'no_account' });
         if (this.maxWait != null && !wake.home && wake.at - store.nowSec() > this.maxWait) throw Object.assign(new Error('Every worker account has reached its limit.'), { code: 'workers_limited', until: wake.at });
         this._push({ kind: 'notice', level: 'warn', code: 'all_limited', params: { until: wake.at }, text: `Every account has hit its limit. Resuming automatically at ${hhmm(wake.at)}.` });
@@ -680,7 +692,26 @@ class Engine extends EventEmitter {
         if (this.sessionId) next = CONTINUE_PROMPT;
         this.emit('state', this.snapshot());
       } else if (out.kind === 'auth') {
-        store.markNeedsLogin(acct.name);
+        if (backend.id === 'claude') {
+          const status = await backend.loginStatus(acct);
+          if (this.stopped) return;
+          const signedOut = status?.loggedIn === false && !status.error;
+          const reason = signedOut ? 'login status confirmed signed out' : status?.loggedIn === true
+            ? 'auth error in job environment, account login OK' : 'auth error in job environment, account login status unknown';
+          const failure = { account: acct.name, signedOut, reason };
+          failures = [...failures, failure];
+          if (this.jobId) {
+            const saved = jobs.update(this.jobId, (job) => ({ ...job, authFailures: [...(job.authFailures || []), failure] }));
+            if (saved) failures = saved.authFailures;
+          }
+          if (authLimit()) throw authError();
+          if (!signedOut) {
+            this.authExcluded.add(acct.name);
+            this._push({ kind: 'notice', level: 'warn', code: 'job_auth_env', text: reason });
+            continue;
+          }
+        }
+        store.markNeedsLogin(acct.name, { source: this.authSource || 'job', jobId: this.jobId || this.runId || null, error: out.text });
         this._push({ kind: 'notice', level: 'warn', code: 'needs_login', params: { account: acct.name }, text: `${acct.name} needs to sign in again. Trying another account.` });
         this.emit('needs-login', acct.name);
       } else {

@@ -135,15 +135,6 @@ function applyTruth(acct, data) {
 // account be tried again, which is how a login that still works comes back by itself after a restart).
 const AUTH_STRIKES = 2;
 
-// A login that disappears is rare and its cause is outside Relay (it never signs anyone out by itself, except when you
-// remove an account): leave a dated line in events.log so it can be matched with whatever else happened then.
-function noteSignedOut(acct, cached) {
-  try {
-    const line = { at: new Date().toISOString(), event: 'signed-out', account: acct.name, configDir: acct.configDir, lastUsageOk: cached?.okAt ? new Date(cached.okAt).toISOString() : null };
-    fs.appendFileSync(path.join(store.home(), 'events.log'), `${JSON.stringify(line)}\n`);
-  } catch { /* logging must never break a reading */ }
-}
-
 // One reading takes 13-20 s (it starts the official Claude Code and asks Anthropic), so it can never be instant.
 // What keeps it feeling live is never reading the same account twice at once and reading all accounts side by side.
 const inflight = new Map();
@@ -176,7 +167,7 @@ async function readOne(name, { recheck = false } = {}) {
   const res = await slot(() => backend.readUsage(acct));
   if (res.data) {
     applyTruth(acct, res.data);
-    if (acct.needsLogin || acct.authFails) store.update(name, { needsLogin: false, authFails: 0 });
+    if (acct.needsLogin || acct.authFails) store.update(name, { needsLogin: false, authFails: 0 }, { source: recheck ? 'recheck' : 'usage' });
     return updateCache(name, () => ({ at: Date.now(), okAt: Date.now(), data: res.data }));
   }
   // No numbers came back. A folder whose login Claude Code cannot read answers /usage with a cost summary instead of an
@@ -190,7 +181,7 @@ async function readOne(name, { recheck = false } = {}) {
   }
   if (signedOut || res.authFailed) {
     const fails = (acct.authFails || 0) + 1;
-    if (fails >= AUTH_STRIKES && !acct.needsLogin) { noteSignedOut(acct, readCache()[name]); store.markNeedsLogin(name); }
+    if (fails >= AUTH_STRIKES && !acct.needsLogin) store.markNeedsLogin(name, { source: recheck ? 'recheck' : 'usage', error: signedOut ? 'signed out' : res.error });
     store.update(name, { authFails: fails });
   }
   // `at` is when Relay last tried, `okAt` when a reading last worked: the panel dates the numbers by okAt.

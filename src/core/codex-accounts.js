@@ -13,15 +13,15 @@ function account(name) {
   return acct;
 }
 
-function change(acct, edit) {
+function change(acct, edit, context) {
   store.changeAccounts((accounts) => {
     const current = accounts.find((a) => a.provider === 'codex' && a.name === acct.name && a.configDir === acct.configDir);
     if (current && edit(current)) return accounts;
-  });
+  }, context);
 }
 
-function signedIn(acct) {
-  change(acct, (a) => Object.assign(a, { needsLogin: false, authFails: 0 }));
+function signedIn(acct, source = 'health') {
+  change(acct, (a) => Object.assign(a, { needsLogin: false, authFails: 0 }), { source });
 }
 
 // A flagged account is cleared only when Codex's server accepts it again: `codex login status` only looks at the local
@@ -41,7 +41,7 @@ async function recheck(force = false) {
       return (claimed = true);
     });
     if (!claimed || !(await serverAccepts(acct))) return false;
-    signedIn(acct);
+    signedIn(acct, 'recheck');
     return true;
   }));
   return cleared.some(Boolean);

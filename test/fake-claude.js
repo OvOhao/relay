@@ -285,7 +285,11 @@ Next I will run the tests.` }, { type: 'tool_use', name: 'Edit', input: { file_p
     result(true, 'Prompt is too long');
     process.exit(1);
   } else if (kind === 'auth') {
-    result(true, 'Failed to authenticate. API Error: 401 {"type":"error","error":{"type":"authentication_error","message":"OAuth access token is invalid."}}');
+    out({ type: 'result', is_error: true, error: 'authentication_failed', api_error_status: 401, result: 'authentication_failed · Not logged in' });
+    process.exit(1);
+  } else if (kind === 'auth-tool') {
+    out({ type: 'user', message: { content: [{ type: 'tool_result', content: 'not logged in' }] } });
+    result(true, 'tool reported: not logged in');
     process.exit(1);
   } else if (kind === 'hang') {
     setInterval(() => {}, 1000);

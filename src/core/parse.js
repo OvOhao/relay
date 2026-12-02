@@ -4,7 +4,8 @@
 
 const LIMIT_RE =
   /(hit your[^.·|]{0,40}limit|usage limit reached|(?:5-hour|session|weekly|opus|sonnet|usage) limit reached)/i;
-const AUTH_RE =
+// Only the dedicated /usage command uses this text fallback.
+const USAGE_AUTH_RE =
   /(failed to authenticate|authentication_error|oauth (?:access )?token|not logged in|please run \/login|invalid api key)/i;
 const MONTHS = 'jan feb mar apr may jun jul aug sep oct nov dec'.split(' ');
 
@@ -27,8 +28,15 @@ function looksLikeMissingSession(text) {
   return MISSING_SESSION_RE.test(String(text || ''));
 }
 
+function isJobAuthFailure(result) {
+  return result?.type === 'result' && result.is_error === true && (
+    Number(result.api_error_status) === 401 || result.error === 'authentication_failed' ||
+    result.subtype === 'authentication_failed' || /^authentication_failed(?:$|\s*[·:])/i.test(result.result || '')
+  );
+}
+
 function looksLikeAuthError(text) {
-  return AUTH_RE.test(text);
+  return USAGE_AUTH_RE.test(text);
 }
 
 // Best-effort reset time (epoch seconds) from CLI text such as
@@ -53,4 +61,4 @@ function parseReset(text, nowSec = Date.now() / 1000) {
   return t.getTime() / 1000;
 }
 
-module.exports = { looksLikeLimit, looksLikeAuthError, looksLikeContextLimit, looksLikeMissingSession, parseReset };
+module.exports = { looksLikeLimit, isJobAuthFailure, looksLikeAuthError, looksLikeContextLimit, looksLikeMissingSession, parseReset };

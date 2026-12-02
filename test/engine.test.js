@@ -62,11 +62,62 @@ test('every account limited: waits for the earliest reset, then resumes on it', 
   assert.equal(engine.status, 'idle');
 });
 
-test('expired login on one account: marked needs-login, next account takes over', async () => {
+test('expired login on one account: marked needs-login, next account takes over', async (t) => {
+  process.env.FAKE_SIGNED_OUT = 'a';
+  t.after(() => { delete process.env.FAKE_SIGNED_OUT; });
   const { store, engine, invocations } = sandbox({ a: ['auth'], b: ['ok'] });
   await engine.send({ prompt: 'x' });
   assert.equal(store.get('a').needsLogin, true);
+  store.update('a', { needsLogin: false }, { source: 'recheck' });
+  const events = fs.readFileSync(path.join(store.home(), 'events.log'), 'utf8').trim().split('\n').map(JSON.parse);
+  assert.deepEqual(events.map((e) => [e.account, e.source, e.needsLogin]), [['a', 'job', true], ['a', 'recheck', false]]);
+  assert.equal(events[0].error, 'authentication_failed · Not logged in');
+  const context = { source: 'job', jobId: 'test-auth', error: '401 Unauthorized: Bearer fake-secret' };
+  store.markNeedsLogin('a', context);
+  store.markNeedsLogin('a', context);
+  const after = fs.readFileSync(path.join(store.home(), 'events.log'), 'utf8').trim().split('\n').map(JSON.parse);
+  assert.equal(after.length, 3);
+  assert.equal(after[2].jobId, context.jobId);
+  assert.equal(after[2].error, '401 Unauthorized: [redacted]');
   assert.deepEqual(invocations().map((i) => i.account), ['a', 'b']);
+});
+
+test('job auth on two signed-in accounts stops with an environment action', async () => {
+  const { store, engine, invocations } = sandbox({ a: ['auth'], b: ['auth'] });
+  let failed;
+  engine.on('failed', (e) => { failed = e; });
+  await engine.send({ prompt: 'x' });
+  assert.deepEqual(invocations().map((i) => i.account), ['a', 'b']);
+  assert.equal(failed.code, 'job_auth_env');
+  assert.match(failed.message, /account login OK/);
+  assert.ok(store.load().every((a) => !a.needsLogin));
+  assert.match(require('../src/core/jobs').needsAction({ code: failed.code })[0], /check its environment/);
+});
+
+test('a restarted job stops on its third failure on the same account before setting another flag', async (t) => {
+  const { store, engine, invocations } = sandbox({ a: ['auth'] }, ['a']);
+  process.env.FAKE_SIGNED_OUT = 'a';
+  t.after(() => { delete process.env.FAKE_SIGNED_OUT; });
+  const jobs = require('../src/core/jobs');
+  engine.jobId = 'test-auth';
+  const file = path.join(store.home(), 'jobs', engine.jobId + '.json');
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const previous = { account: 'a', signedOut: true, reason: 'login status confirmed signed out' };
+  fs.writeFileSync(file, JSON.stringify({ id: engine.jobId, state: 'running', authFailures: [previous, previous] }));
+  await engine.send({ prompt: 'retry' });
+  assert.equal(engine.lastError.code, 'job_auth_env');
+  assert.equal(jobs.read(engine.jobId).authFailures.length, 3);
+  await engine.send({ prompt: 'retry' });
+  assert.equal(invocations().length, 1);
+  assert.equal(store.get('a').needsLogin, false);
+});
+
+test('tool output reporting not logged in does not start account failover', async () => {
+  const { store, engine, invocations } = sandbox({ a: ['auth-tool'] });
+  await engine.send({ prompt: 'x' });
+  assert.equal(invocations().length, 1);
+  assert.equal(store.get('a').needsLogin, false);
+  assert.ok(!engine.items.some((item) => item.code === 'job_auth_env'));
 });
 
 test('a context-length error is not mistaken for an account limit', async () => {

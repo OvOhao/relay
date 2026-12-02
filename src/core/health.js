@@ -210,6 +210,8 @@ async function runJob(acct, root, checks, permissionMode, { signal = null } = {}
   const runId = `health-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
   memory.writeRun(runId, { kind: 'health', status: 'running', account: acct.name, project: path.basename(root), cwd: root, title: 'Health check', thread: '', startedAt: Date.now(), updatedAt: Date.now() });
   const engine = new Engine();
+  engine.authSource = 'health';
+  engine.runId = runId;
   engine.filter = (a) => store.acceptsJobs(a) && a.name === acct.name; // this account only: no failover to another
   engine.provider = 'claude';
   engine.maxWait = 0; // a limited account is reported, not waited for

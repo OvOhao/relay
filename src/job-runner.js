@@ -419,6 +419,7 @@ const deadlineLine = (cur) => `[relay] DEADLINE PASSED: Relay cancelled this job
 const NOT_STARTED_TRIES = 3;
 const CAPACITY = ['busy', 'workers_limited', 'no_workers', 'no_account'];
 function retryNotStarted(cur, out) {
+  if (out.code === 'job_auth_env') return null;
   if (!cur.request || cur.request.then == null || out.ok || controller.signal.aborted) return null;
   const why = require('./core/followup').neverRan(out);
   if (!why) return null;

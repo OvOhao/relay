@@ -796,6 +796,8 @@ async function runWorker({
   try {
     const existing = thread ? memory.getThread(cwd, thread) : null; // re-read: a job ahead in the queue may have moved it on
     engine = new Engine();
+    engine.jobId = run.jobId;
+    engine.runId = runId;
     engine.filter = hc.avoid.size ? (a) => isWorker(a) && !hc.avoid.has(a.name) : isWorker;
     engine.provider = provider; // failover stays on accounts of this provider
     engine.priority = prio; // who gets a freed worker slot first (a parked job's wake keeps its job's priority)
@@ -1417,7 +1419,7 @@ async function runWorker({
     keepSession(clip(err?.message || 'unknown error', 120));
     const guardNote = guard && guard.changes.length ? ` The job folder also changed during this read-only job: ${guard.changes.slice(0, 10).join('; ')}.` : '';
     ledger({ thread, account: who, title: ledgerTitle, summary: `FAILED${err?.code ? ` (${err.code})` : ''}${unfinishedFlags}: ${clip(err?.message || 'unknown error', 300)}${guardNote}`, files: [...files], ok: false, ...(unfinished.flags.length ? { flags: unfinished.flags } : {}) });
-    return { ok: false, code: ['codex_sandbox_unsafe', 'guard_violation'].includes(err?.code) ? err.code : 'failed', ...(err?.code ? { errCode: err.code } : {}), neverRan: !modelStarted, accountName: engine.account || null, files: [...files], meta: { ...rulesMeta, ...lockMeta, ...unfinished.meta }, text: `Worker failed: ${err?.message || 'unknown error'}${guardNote}${files.size ? `\nFiles touched before failing: ${[...files].join(', ')}` : ''}${unfinishedText}` };
+    return { ok: false, code: ['codex_sandbox_unsafe', 'guard_violation', 'job_auth_env'].includes(err?.code) ? err.code : 'failed', ...(err?.code ? { errCode: err.code } : {}), neverRan: !modelStarted, accountName: engine.account || null, files: [...files], meta: { ...rulesMeta, ...lockMeta, ...unfinished.meta }, text: `Worker failed: ${err?.message || 'unknown error'}${guardNote}${files.size ? `\nFiles touched before failing: ${[...files].join(', ')}` : ''}${unfinishedText}` };
   }
 
   // The read-only guard. A Codex file-change event is always the job's own and fails it. A folder change fails it too,

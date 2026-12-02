@@ -67,10 +67,10 @@ test('claude backend: command line and event handling are what the engine used t
   assert.equal(claude.limitFromEvent({ type: 'rate_limit_event', rate_limit_info: { status: 'allowed' } }), null);
   assert.deepEqual(claude.outcome({ sid: 's', result: null, rejected: info, stderr: '' }), { kind: 'limited', sid: 's', resetAt: 123, limitType: 'five_hour', text: '' });
   assert.equal(claude.outcome({ sid: 's', result: { is_error: false }, rejected: null }).kind, 'done');
-  assert.equal(claude.outcome({ sid: 's', result: { is_error: true, result: 'Not logged in · Please run /login' } }).kind, 'auth');
+  assert.equal(claude.outcome({ sid: 's', result: { type: 'result', is_error: true, result: 'Not logged in · Please run /login' } }).kind, 'error');
   assert.equal(claude.outcome({ sid: 's', result: null, stderr: '', code: 3 }).text, 'claude exited with code 3');
   assert.equal(claude.detectLimit("You've hit your session limit · resets 3pm").limited, true);
-  assert.equal(claude.detectAuth('authentication_error'), true);
+  assert.equal(claude.detectAuth({ type: 'result', is_error: true, api_error_status: 401 }), true);
 });
 
 test('records saved before providers existed are Claude\'s: accounts and threads', () => {
@@ -144,4 +144,19 @@ test('a thread recorded on an unknown provider is never resumed by a Claude acco
   assert.equal(r.ok, false);
   assert.equal(r.code, 'no_workers');
   assert.deepEqual(s.invocations(), [], 'nothing was started');
+});
+
+test('a queued job records both signed-in failures and finishes with an environment action', async () => {
+  const s = sandbox({ w1: ['auth'], w2: ['auth'] }, [['w1'], ['w2']]);
+  const jobs = require('../src/core/jobs');
+  const started = await jobs.start({ task: 'check the project', cwd: s.project, then: { task: 'report' } });
+  assert.ok(started.job, started.text);
+  const id = started.job.id;
+  await require('./helpers/timing').until(() => jobs.read(id)?.state === 'failed');
+  const job = jobs.read(id);
+  assert.equal(job.code, 'job_auth_env');
+  assert.deepEqual(job.authFailures.map((f) => f.account), ['w1', 'w2']);
+  assert.ok(job.authFailures.every((f) => f.reason === 'auth error in job environment, account login OK'));
+  assert.match(jobs.needsAction(job).join(' '), /check its environment/);
+  assert.ok(s.store.load().every((a) => !a.needsLogin));
 });

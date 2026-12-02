@@ -66,9 +66,33 @@ function mutate(file, fallback, change) {
 }
 
 const load = () => readJson(accountsFile(), []);
-const save = (accounts) => { mutate(accountsFile(), [], () => accounts); };
+const save = (accounts) => { changeAccounts(() => accounts); };
 const get = (name) => load().find((a) => a.name === name) || null;
-const changeAccounts = (fn) => mutate(accountsFile(), [], fn);
+// Keep the diagnostic prefix but never echo arbitrary provider output, which can contain a token.
+function loginErrorExcerpt(error) {
+  if (!error) return '';
+  const safe = /^(?:(?:authentication_failed|authentication_error|not logged in|please run \/login|failed to authenticate|invalid api key|api error|401(?: unauthorized)?|oauth access token is invalid|signed out|login status confirmed signed out)\b[\s·:.,-]*)+/i;
+  const prefix = String(error).match(safe)?.[0] || '';
+  return (prefix + (prefix.length < String(error).length ? '[redacted]' : '')).slice(0, 200);
+}
+
+function changeAccounts(fn, { source = 'health', jobId = null, error = '' } = {}) {
+  const file = accountsFile();
+  return fslock.withFileLock(file, () => {
+    const accounts = readJson(file, []);
+    const before = new Map(accounts.map((a) => [a.name, !!a.needsLogin]));
+    const next = fn(accounts);
+    if (next === undefined) return;
+    writeJson(file, next);
+    for (const a of next) {
+      if (!!before.get(a.name) === !!a.needsLogin) continue;
+      const line = { at: new Date().toISOString(), event: a.needsLogin ? 'signed-out' : 'signed-in', needsLogin: !!a.needsLogin,
+        source, jobId, account: a.name, error: loginErrorExcerpt(error) };
+      fs.appendFileSync(path.join(home(), 'events.log'), JSON.stringify(line) + '\n');
+    }
+    return next;
+  });
+}
 
 function upsert(acct) {
   require('./leaders').withWorkerName(acct.name, () => changeAccounts((accounts) => {
@@ -81,8 +105,8 @@ function upsert(acct) {
 
 const remove = (name) => { changeAccounts((accounts) => accounts.filter((a) => a.name !== name)); };
 
-function update(name, fields) {
-  changeAccounts((accounts) => accounts.map((a) => (a.name === name ? { ...a, ...fields } : a)));
+function update(name, fields, context) {
+  changeAccounts((accounts) => accounts.map((a) => (a.name === name ? { ...a, ...fields } : a)), context);
 }
 
 const newAccount = (name, configDir, email = '') => ({
@@ -150,7 +174,7 @@ const TIERS = [1, 2, 3];
 const cleanTier = (t) => { const n = Number(t); return TIERS.includes(n) ? n : null; };
 const tierOf = (a) => cleanTier(a && a.tier) || 1;
 const markLimited = (name, until, reason) => update(name, { blockedUntil: until, blockedReason: reason });
-const markNeedsLogin = (name) => update(name, { needsLogin: true });
+const markNeedsLogin = (name, context) => update(name, { needsLogin: true }, context);
 const markUsed = (name) => update(name, { lastUsed: nowSec() });
 // Which account is the leader (the one this Claude window is signed in to) as last reported by a
 // Claude Code session; the registry flag follows it, and an e-mail outside the pool is remembered too.

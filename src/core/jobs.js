@@ -126,8 +126,10 @@ function withMeta(cur, out, now = Date.now()) {
   };
 }
 // The needs-action items one segment raises (see needsAction).
+const AUTH_ENV_ITEM = 'job cannot log in although accounts are signed in — check its environment (isolated/sandbox/HOME/env)';
 function segmentItems(m, code) {
   const out = [...(m.flags || [])];
+  if (code === 'job_auth_env') out.push(AUTH_ENV_ITEM);
   if (['guard_violation', 'too_many_wakes'].includes(code) && !out.includes(code)) out.push(code);
   if (Number(m.concurrentProtected) > 0) out.push(`${m.concurrentProtected} in protected paths`);
   return out;
@@ -377,6 +379,7 @@ function reportView(v) {
 function flagItems(v) {
   if (!v) return [];
   const out = [...(v.flags || [])];
+  if (v.code === 'job_auth_env') out.push(AUTH_ENV_ITEM);
   for (const code of ['guard_violation', 'too_many_wakes']) if (v.code === code && !out.includes(code)) out.push(code);
   if (Number(v.concurrentProtected) > 0) out.push(`${v.concurrentProtected} in protected paths`);
   // a parked job whose last wakes found nothing new (core/probe.js): it keeps sleeping, with a longer timer

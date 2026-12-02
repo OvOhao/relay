@@ -5,7 +5,7 @@
 
 const setup = require('../setup');
 const { spawnClaude, accountEnv, killTree, authStatus } = require('../claude');
-const { looksLikeLimit, looksLikeAuthError, looksLikeContextLimit, looksLikeMissingSession, parseReset } = require('../parse');
+const { looksLikeLimit, isJobAuthFailure, looksLikeContextLimit, looksLikeMissingSession, parseReset } = require('../parse');
 
 const id = 'claude';
 
@@ -166,16 +166,15 @@ const detectLimit = (text) => {
   const limited = looksLikeLimit(text || '');
   return { limited, resetAt: limited ? parseReset(text || '') : null };
 };
-const detectAuth = (text) => looksLikeAuthError(text || '');
 
-function outcome({ sid, result, rejected, stderr = '', code }) {
+function outcome({ sid, result, rejected, assistantAuthError = false, stderr = '', code }) {
   const text = (result && result.result) || stderr.trim();
   if (result?.subtype === 'error_max_turns') return { kind: 'error', code: 'max_turns', sid, text: 'Claude reached its turn limit.' };
   if (result && !result.is_error) return { kind: 'done', sid, result };
+  if (isJobAuthFailure(result) || (result?.is_error === true && assistantAuthError)) return { kind: 'auth', sid, text: text || 'authentication_failed' };
   if (rejected || looksLikeLimit(text || '')) {
     return { kind: 'limited', sid, resetAt: rejected?.resetsAt || parseReset(text || ''), limitType: rejected?.rateLimitType, text };
   }
-  if (detectAuth(text)) return { kind: 'auth', sid, text };
   if (looksLikeContextLimit(text)) return { kind: 'error', code: 'context_limit', sid, text };
   if (looksLikeMissingSession(text)) return { kind: 'error', code: 'session_missing', sid, text };
   return { kind: 'error', sid, text: text || `claude exited with code ${code}` };
@@ -188,5 +187,5 @@ const loginStatus = (acct, timeoutMs) => authStatus(acct, timeoutMs);
 
 module.exports = {
   workerContext: require('../worker-context'), id, buildArgs, stopHook, noToolsHook, NO_TOOLS_REASON, sandboxSettings, carrySession, ISOLATED_SETTINGS, ISOLATED_ENV, isolatedEnv, env, spawn, killTree, prepare, parseEvent, sessionIdFrom, limitFromEvent, resultFrom, outcome,
-  detectLimit, detectAuth, readUsage, loginStatus, toolSummary, toolInput, contextTokens, contextWindowOf, contextWindows,
+  detectLimit, detectAuth: isJobAuthFailure, readUsage, loginStatus, toolSummary, toolInput, contextTokens, contextWindowOf, contextWindows,
 };

@@ -90,6 +90,8 @@ test('on start-up: a sign-in folder the list lost is listed again, and a wrongly
   assert.deepEqual(r.adopted, ['lost']);
   assert.deepEqual(r.revived, ['w1'], 'the fake claude accepts its login, so the flag goes away');
   assert.equal(store.get('w1').needsLogin, false);
+  const events = fs.readFileSync(path.join(store.home(), 'events.log'), 'utf8').trim().split('\n').map(JSON.parse);
+  assert.deepEqual(events.filter((e) => !e.needsLogin).map((e) => [e.account, e.source]), [['w1', 'recheck']]);
   assert.ok(store.get('lost'), 'adopted account is back on the list');
   assert.deepEqual((await reconcile()).adopted, [], 'nothing is adopted twice');
 });
