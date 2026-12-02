@@ -71,6 +71,7 @@ test('three fresh review jobs accept partial and summary-only responses and pres
     const response = { round: n, loop_id: args.loop_id, summary: 'Revised comparison.' };
     await assert.rejects(run('respond', { ...response, summary: ' ' }), /summary/);
     if (n !== 2) response.responses = [{ point: 1, decision: 'partial', explanation: 'Control group added.', change: 'Added a comparator.' }];
+    else response.responses = null;
     await assert.rejects(run('respond', { ...response, responses: [{ point: 1, decision: 'accept', explanation: '   ' }] }), /explanation/);
     const result = await run('respond', response);
     assert.equal(result.next, n === 3 ? 'closed' : 'start');
@@ -145,7 +146,7 @@ test('a round whose review is malformed is run again under the same number', asy
   const second = await reviews.call('relay_review_start', { ...args, loop_id: first.loop_id }, 'ide');
   await jobs.wait({ job_ids: [second.rounds[0].job_id], timeout_sec: 30 });
   assert.equal((await reviews.call('relay_review_status', { loop_id: first.loop_id }, 'ide')).next, 'invalid review');
-  process.env.FAKE_REPORT = review;
+  process.env.FAKE_REPORT = 'Verdict: provisional, see below.\n' + review;
   const retried = await reviews.call('relay_review_start', { ...args, loop_id: first.loop_id }, 'ide');
   assert.equal(retried.rounds.length, 1);
   assert.notEqual(retried.rounds[0].job_id, first.rounds[0].job_id);

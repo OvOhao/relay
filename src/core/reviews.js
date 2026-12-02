@@ -44,7 +44,8 @@ function parsed(loop, round) {
   const f = artifact(loop.id, round.n, 'review');
   if (!fs.existsSync(f)) return null;
   const review = read(f).replace(/\r\n/g, '\n');
-  const verdictLine = review.match(/^\s*(?:\*\*)?Verdict(?:\*\*)?:[ \t]*(?:\*\*)?([^\n]+)$/im);
+  // The review ends with its verdict, so the last Verdict line counts; an earlier one must not cut off the plan.
+  const verdictLine = [...review.matchAll(/^\s*(?:\*\*)?Verdict(?:\*\*)?:[ \t]*(?:\*\*)?([^\n]+)$/gim)].at(-1);
   const sections = review.slice(0, verdictLine?.index).split(/^##[ \t]+(优化意见|修改计划)[ \t]*$/gm);
   const [, suggestionsHeading, suggestions, planHeading, plan] = sections;
   const hasPlan = sections.length === 5 && suggestionsHeading === '优化意见' && nonempty(suggestions) &&
@@ -166,13 +167,13 @@ function respond(args, caller) {
     const review = parsed(loop, r);
     if (!review?.valid) throw Error('A complete review with points, 优化意见, 修改计划 and a verdict is required.');
     if (!nonempty(args.summary)) throw Error('Provide a short summary of what changed and why.');
-    const responses = args.responses === undefined ? [] : args.responses;
+    const responses = args.responses ?? [];
     if (!Array.isArray(responses) || !responses.every(v => v && review.points.some(p => p.point === v.point) &&
         ['accept', 'partial', 'reject'].includes(v.decision) && nonempty(v.explanation) && (v.change === undefined || typeof v.change === 'string')) ||
         new Set(responses.map(v => v.point)).size !== responses.length)
       throw Error('Each supplied response needs a distinct review point, decision and non-empty explanation.');
     r.response = { responses, summary: args.summary };
-    const body = [args.summary, ...review.points.map(p => {
+    const body = ['Summary: ' + args.summary.trim(), ...review.points.map(p => {
       const v = responses.find(response => response.point === p.point);
       return 'Point ' + p.point + ': ' + p.text + '\n' + (v ? v.decision + ' — ' + v.explanation + (v.change ? '\nChange: ' + v.change : '') : 'no response');
     })].join('\n\n');
