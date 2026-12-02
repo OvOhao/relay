@@ -67,9 +67,10 @@ async function sleepUntil(at, signal, stop = async () => false, onStep = () => {
     if (nextAt) ask = Math.max(10, Math.min(ask, nextAt() - Date.now()));
     const t0 = Date.now();
     await pause(ask, signal);
+    if (!signal.aborted) { try { onStep(); } catch { /* never stops the sleep */ } }
+    // timed with onStep: a stop that lands there is the same gap (stop() times its own code hash, codeChanged)
     const took = Date.now() - t0;
     if (!signal.aborted && took > ask + JUMP_MS) noteGap(t0, took - ask);
-    if (!signal.aborted) { try { onStep(); } catch { /* never stops the sleep */ } }
     if (!signal.aborted && Date.now() < target()) {
       const r = await stop();
       if (r) return r === true ? 'stop' : r;
@@ -303,11 +304,20 @@ function releaseAwake() {
 // Has the code on disk changed since this process started? Only a change that has settled counts (the same new hash
 // again a moment later), so a promotion that is still writing files is not picked up half-way.
 const SETTLE_MS = Number(process.env.RELAY_CODE_SETTLE_MS || 1000);
+// Each hash is timed for the clock-jump check too: it reads every source file at every step of a park, so a stop (the
+// computer sleeping) can land in it rather than in sleepUntil's pause.
+function timedCodeHash() {
+  const t0 = Date.now();
+  const h = jobs.codeHash();
+  const took = Date.now() - t0;
+  if (took > JUMP_MS) noteGap(t0, took);
+  return h;
+}
 async function codeChanged() {
-  const now = jobs.codeHash();
+  const now = timedCodeHash();
   if (now === BOOT_CODE) return false;
   await pause(SETTLE_MS, controller.signal);
-  return !controller.signal.aborted && jobs.codeHash() === now;
+  return !controller.signal.aborted && timedCodeHash() === now;
 }
 
 // Gives the parked job to a fresh runner process and says whether this one must leave now. false only when a fresh
