@@ -123,3 +123,21 @@ test('an early response closes the loop and full leader status includes the inbo
   assert.equal(closed.next, 'closed');
   assert.ok(!reviews.openLines().includes(loop.loop_id));
 });
+
+test('a round whose review is malformed is run again under the same number', async t => {
+  const cwd = setup(t);
+  process.env.FAKE_REPORT = 'Looks fine overall.';
+  fs.writeFileSync(path.join(cwd, 'idea.md'), 'An idea.\n');
+  const args = { cwd, doc_paths: ['idea.md'], kind: 'idea', title: 'Idea check' };
+  const first = await reviews.call('relay_review_start', args, 'ide');
+  await jobs.wait({ job_ids: [first.rounds[0].job_id], timeout_sec: 30 });
+  const stuck = await reviews.call('relay_review_status', { loop_id: first.loop_id }, 'ide');
+  assert.equal(stuck.next, 'invalid review');
+  process.env.FAKE_REPORT = '1. MINOR State the hypothesis.\nVerdict: Promising';
+  const retried = await reviews.call('relay_review_start', { ...args, loop_id: first.loop_id }, 'ide');
+  assert.equal(retried.rounds.length, 1);
+  assert.notEqual(retried.rounds[0].job_id, first.rounds[0].job_id);
+  await jobs.wait({ job_ids: [retried.rounds[0].job_id], timeout_sec: 30 });
+  assert.equal((await reviews.call('relay_review_status', { loop_id: first.loop_id }, 'ide')).next, 'respond');
+  assert.match(fs.readFileSync(path.join(cwd, '.relay-reviews', first.loop_id, 'round-1-review.md'), 'utf8'), /State the hypothesis/);
+});

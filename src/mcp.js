@@ -24,9 +24,10 @@ function tools() {
   delete require.cache[require.resolve(DEFS)];
   const all = require(DEFS).TOOLS;
   const leaders = require('./core/leaders');
-  if (process.env.RELAY_TAKEOVER) return all.filter(t => !t.name.startsWith('relay_review_'));
-  return process.env.RELAY_LEADER && leaders.reviewOnly(process.env.RELAY_LEADER)
-    ? all.filter(t => leaders.reviewTools.has(t.name)) : all;
+  // The review tools are listed only to review leaders (their schemas would push every other session's tool list past
+  // its size budget); a full leader can still call them, and relay_help documents them.
+  if (!process.env.RELAY_TAKEOVER && process.env.RELAY_LEADER && leaders.reviewOnly(process.env.RELAY_LEADER)) return all.filter(t => leaders.reviewTools.has(t.name));
+  return all.filter(t => !t.name.startsWith('relay_review_'));
 }
 let heartbeat;
 let listed = false;

@@ -118,6 +118,13 @@ async function start(args, owner) {
   let loop, round, task;
   lock.withFileLock(file(id), () => {
     loop = args.loop_id ? load(id, owner) : { id, owner, cwd, title: args.title, kind: args.kind, rounds: [] };
+    // A round whose job finished without a usable review (failed, cancelled, malformed) is run again under the same
+    // number; otherwise the loop could neither be answered nor continued.
+    const last = loop.rounds.at(-1);
+    if (!loop.closed && last && !last.response && jobs.FINISHED.has(jobs.read(last.job)?.state) && !parsed(loop, last)?.valid) {
+      loop.rounds.pop();
+      fs.rmSync(artifact(id, last.n, 'review'), { force: true });
+    }
     if (loop.closed || loop.rounds.length >= 3) throw Error('Review loop closed to new rounds.');
     if (loop.cwd !== cwd || loop.kind !== args.kind) throw Error('Loop cwd and kind must match.');
     const prev = loop.rounds.at(-1);
@@ -135,7 +142,7 @@ async function start(args, owner) {
   });
   try {
     const r = await jobs.start({ task, cwd, preset: 'none', title: loop.title, thread: 'review-' + round.job, agent: 'claude', model: 'opus', effort: 'xhigh',
-      isolated: true, read_only: true, hide_paths: ['.relay-reviews'], output_file: publicPath(id, 'round-' + round.n + '-review.md') },
+      isolated: true, read_only: true, hide_paths: ['.relay-reviews'], output_file: publicPath(id, 'round-' + round.n + '-review.md'), overwrite: true },
     { ownerLeader: owner, reviewRound: { id, n: round.n, job: round.job } });
     if (!r.job) throw Error(r.text);
   } catch (error) {
