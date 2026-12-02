@@ -453,7 +453,7 @@ class Engine extends EventEmitter {
     // Takeover sessions can use the desktop login independently of its worker switch. A run that already started on an
     // account keeps it for its later sends (handoff note, write phase, retry) after the account is paused: a pause only
     // stops new jobs, wakes and failovers going there.
-    const eligible = store.acceptsJobs(x) || (x.desktop && this.maxPerAccount == null) || x.name === this.heldAccount;
+    const eligible = store.acceptsJobs(x) || (x.desktop && this.provider === 'claude' && this.maxPerAccount == null) || x.name === this.heldAccount;
     // A Codex job that may change files (codeJob) only goes to accounts whose "Takes code jobs" switch is on (or the
     // one it already runs on).
     const codeOk = !this.codeJob || store.acceptsWriteJobs(x) || x.name === this.heldAccount;

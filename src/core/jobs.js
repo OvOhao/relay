@@ -902,11 +902,12 @@ async function workflowRequest(args, ownerLeader) {
 // ---- relay_start ----
 // Validates exactly like relay_run (runWorker with validateOnly), then records the job and starts its runner, detached:
 // it has its own log file and no stdin from the caller, so it outlives this process, the MCP server and the window.
-async function start(args, { env = process.env, via = '', ownerLeader = leaders.resolve(env) } = {}) {
+async function start(args, { env = process.env, via = '', reviewRound, ownerLeader = leaders.resolve(env) } = {}) {
   const { runWorker } = require('./workers');
   let req;
   try { req = await workflowRequest(args, ownerLeader); }
   catch (e) { return { text: e.message, isError: true }; }
+  if (reviewRound) req.reviewRound = reviewRound;
   const check = await runWorker({ ...req, validateOnly: true });
   if (!check.ok) return { text: check.text, isError: isErrorResult(check) };
   if (req.thread) {
@@ -915,7 +916,7 @@ async function start(args, { env = process.env, via = '', ownerLeader = leaders.
   }
   try { prune(); } catch { /* never blocks a start */ }
 
-  const id = newId();
+  const id = reviewRound?.job || newId();
   const title = check.title || '';
   const createdAt = Date.now();
   const dl = cleanDeadline(req.deadlineMin, req.onDeadline);

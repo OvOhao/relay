@@ -64,9 +64,9 @@ async function main() {
       const leaders = require('./core/leaders');
       const [action, name, option, value] = rest;
       if (action === 'list' && rest.length === 1) {
-        for (const leader of leaders.list()) console.log(leader.name + '\t' + leader.provider);
-      } else if (action === 'add' && rest.length === 4 && option === '--provider') {
-        leaders.change({ name, provider: value });
+        for (const leader of leaders.list()) console.log(leader.name + '\t' + leader.provider + (leader.role ? '\t' + leader.role : ''));
+      } else if (action === 'add' && (rest.length === 4 || (rest.length === 6 && rest[4] === '--role')) && option === '--provider') {
+        leaders.change({ name, provider: value, role: rest[5] });
       } else if (action === 'remove' && rest.length === 2) {
         leaders.change({ name }, true);
       } else if (action === 'mcp-config' && name && (rest.length === 2 || (rest.length === 4 && option === '--app' && value === 'antigravity'))) {
@@ -75,7 +75,7 @@ async function main() {
         if (value === 'antigravity') entry.timeoutSeconds = 3600;
         console.log(JSON.stringify({ mcpServers: { relay: entry } }, null, 2));
       } else {
-        throw Error('usage: relay leader add <name> --provider google|openai|anthropic | list | remove <name> | mcp-config <name> [--app antigravity]');
+        throw Error('usage: relay leader add <name> --provider google|openai|anthropic [--role full|review] | list | remove <name> | mcp-config <name> [--app antigravity]');
       }
       break;
     }

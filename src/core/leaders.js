@@ -19,7 +19,15 @@ function list() {
   }
   return saved;
 }
-function change({ name, provider }, remove = false) {
+const reviewTools = new Set(['relay_review_start', 'relay_review_respond', 'relay_review_status', 'relay_wait', 'relay_poll', 'relay_send_message', 'relay_inbox', 'relay_wait_message', 'relay_help']);
+const reviewOnly = name => list().some(l => l.name === name && l.role === 'review');
+function withWorkerName(name, fn) {
+  return lock.withFileLock(registry(), () => {
+    if (reviewOnly(name)) throw Error('A review leader cannot be a worker account.');
+    return fn();
+  });
+}
+function change({ name, provider, role = 'full' }, remove = false) {
   return lock.withFileLock(registry(), () => {
     const records = lock.readJson(registry(), []);
     const current = list();
@@ -28,6 +36,7 @@ function change({ name, provider }, remove = false) {
       if (!found || found.automatic) throw Error('Select a registered external leader to remove.');
     } else {
       if (typeof name !== 'string' || !/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/.test(name)) throw Error('Use a leader name of 1–64 letters, digits, dots, underscores or hyphens.');
+      if (!['full', 'review'].includes(role)) throw Error('Unknown leader role.');
       if (!providers.includes(provider)) throw Error('Unknown leader provider.');
       const peer = current.find(l => l.provider === provider);
       if (peer) throw Error(provider + ' already has a leader: ' + peer.name);
@@ -35,7 +44,7 @@ function change({ name, provider }, remove = false) {
       if (found || name === 'claude' || store.get(name)) throw Error('Leader name already in use or reserved.');
     }
     const saved = records.filter(l => l.name !== name);
-    saved.push(remove ? { ...found, removed: true } : { name, provider });
+    saved.push(remove ? { ...found, removed: true } : { name, provider, ...(role === 'review' ? { role } : {}) });
     if (!lock.readJson(legacyFile(), null)) lock.writeJson(legacyFile(), legacy());
     lock.writeJson(registry(), saved);
     known = null;
@@ -128,4 +137,4 @@ async function wait(name, { timeout_sec = 60, from }, { signal, onProgress = () 
 function summary() {
   return list().map(l => ({ ...l, lastSeen: lock.readJson(fileFor(l.name, '.seen'), null), unread: inbox(l.name, { unread_only: true }).length }));
 }
-module.exports = { list, change, legacy, resolve, resolveMcp, owner, authorize, inbox, send, wait, seen, summary };
+module.exports = { reviewOnly, reviewTools, withWorkerName, list, change, legacy, resolve, resolveMcp, owner, authorize, inbox, send, wait, seen, summary };

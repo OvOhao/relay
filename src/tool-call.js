@@ -22,13 +22,39 @@ async function callTool(name, args, { onProgress = () => {}, signal = null } = {
   // A Relay worker session (RELAY_TAKEOVER) is no leader: it keeps its read-only tools (status, poll, wait, ledger,
   // help, health) whatever leaders are registered, and is refused the ones that act as a leader.
   const worker = !!process.env.RELAY_TAKEOVER;
-  if (worker && ['relay_task_doc', 'relay_task_note', 'relay_overview', 'relay_run', 'relay_start', 'relay_cancel', 'relay_send_message', 'relay_inbox', 'relay_wait_message'].includes(name)) return { text: `${name} refused: this is a Relay worker session. Only a leader window can use it; report what you need instead.`, isError: true };
+  if (worker && (name.startsWith('relay_review_') || ['relay_task_doc', 'relay_task_note', 'relay_overview', 'relay_run', 'relay_start', 'relay_cancel', 'relay_send_message', 'relay_inbox', 'relay_wait_message'].includes(name))) return { text: `${name} refused: this is a Relay worker session. Only a leader window can use it; report what you need instead.`, isError: true };
   const caller = worker ? '' : leaders.resolveMcp();
   if (caller) leaders.seen(caller);
+  const reviews = require('./core/reviews');
+  if (caller && leaders.reviewOnly(caller)) {
+    if (!leaders.reviewTools.has(name)) return { text: 'this leader is review-only', isError: true };
+    if (name === 'relay_poll' || name === 'relay_wait') {
+      if (name === 'relay_poll' && !args.job_ids?.length && args.cwd) {
+        args = { ...args, job_ids: jobs.listLight().filter(j => j.cwd === args.cwd && j.ownerLeader === caller).map(j => j.id) };
+        if (!args.job_ids.length) return { text: 'No owned jobs.' };
+      }
+      if (!Array.isArray(args.job_ids) || !args.job_ids.length || args.job_ids.some(id => jobs.read(id)?.ownerLeader !== caller))
+        return { text: 'this leader is review-only and may collect only its own jobs', isError: true };
+    }
+    if (name === 'relay_help') return { text: require('./tool-defs').helpText(leaders.reviewTools) };
+  }
+  if (name.startsWith('relay_review_')) {
+    try { return { text: JSON.stringify(await reviews.call(name, args, caller), null, 2) }; }
+    catch (e) { return { text: e.message, isError: true }; }
+  }
   if (name === 'relay_send_message') return { text: 'Sent ' + leaders.send(caller, args) };
   if (name === 'relay_inbox') return { text: messagesText(leaders.inbox(caller, args)) };
   if (name === 'relay_wait_message') return { text: messagesText(await leaders.wait(caller, args, { onProgress, signal })) };
-  if (name === 'relay_status') return { text: `${statusText(args.cwd)}${caller ? `\nLeader ${caller}: ${leaders.inbox(caller, { unread_only: true }).length} unread messages.` : ''}\n\nTip: call relay_help for the current parameters of every Relay tool (a session opened before a Relay update may show old ones; the new ones work anyway).` };
+  if (name === 'relay_status') {
+    const lines = [statusText(args.cwd)];
+    if (caller) {
+      const unread = leaders.inbox(caller, { unread_only: true });
+      const senders = [...new Set(unread.map(m => m.from))];
+      lines.push(reviews.openLines(), 'Inbox · Leader ' + caller + ': ' + unread.length + ' unread messages' + (senders.length ? ' from ' + senders.join(', ') : '') + '.');
+    }
+    lines.push('Tip: call relay_help for the current parameters of every Relay tool.');
+    return { text: lines.filter(Boolean).join('\n') };
+  }
   if (['relay_task_doc', 'relay_task_note', 'relay_overview'].includes(name)) {
     const docs = require('./core/task-doc');
     try {

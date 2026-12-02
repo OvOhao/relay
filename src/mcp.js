@@ -22,7 +22,11 @@ let defsSeen = 0;
 function tools() {
   try { defsSeen = fs.statSync(DEFS).mtimeMs; } catch { /* keep the last time */ }
   delete require.cache[require.resolve(DEFS)];
-  return require(DEFS).TOOLS;
+  const all = require(DEFS).TOOLS;
+  const leaders = require('./core/leaders');
+  if (process.env.RELAY_TAKEOVER) return all.filter(t => !t.name.startsWith('relay_review_'));
+  return process.env.RELAY_LEADER && leaders.reviewOnly(process.env.RELAY_LEADER)
+    ? all.filter(t => leaders.reviewTools.has(t.name)) : all;
 }
 let heartbeat;
 let listed = false;

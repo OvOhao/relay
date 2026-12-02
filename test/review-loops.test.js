@@ -1,0 +1,125 @@
+'use strict';
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('fs');
+const path = require('path');
+const os = require('os');
+const store = require('../src/core/store');
+const jobs = require('../src/core/jobs');
+const leaders = require('../src/core/leaders');
+const reviews = require('../src/core/reviews');
+const { spawnSync } = require('child_process');
+
+function setup(t) {
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'relay-review-')));
+  t.after(() => fs.rmSync(root, { recursive: true }));
+  Object.assign(process.env, { RELAY_HOME: path.join(root, 'home'), RELAY_HUB: path.join(root, 'hub'), RELAY_LEADER: 'ide',
+    RELAY_CLAUDE_CMD: JSON.stringify([process.execPath, path.join(__dirname, 'fake-claude.js')]), FAKE_STATE: root,
+    FAKE_REPORT: '1. MAJOR Explain the baseline.\nVerdict: Revise' });
+  delete process.env.RELAY_TAKEOVER;
+  const cwd = path.join(root, 'project');
+  fs.mkdirSync(cwd);
+  fs.mkdirSync(process.env.RELAY_HUB);
+  store.save([store.newAccount('worker', path.join(root, 'worker'))]);
+  leaders.change({ name: 'ide', provider: 'google', role: 'review' });
+  return cwd;
+}
+
+test('three fresh review jobs require explained responses and preserve exact revisions', async t => {
+  const cwd = setup(t);
+  const run = (tool, args) => reviews.call('relay_review_' + tool, args, 'ide');
+  const args = { cwd, kind: 'paper', title: 'Baseline study', doc_paths: ['draft.md'] };
+  await assert.rejects(run('start', args), /self_review/);
+  args.self_review = 'The baseline needs justification.';
+  const threads = new Set();
+  for (let n = 1; n <= 3; n++) {
+    fs.writeFileSync(path.join(cwd, 'draft.md'), 'Draft ' + n + '\n');
+    const started = await run('start', args);
+    args.loop_id = started.loop_id;
+    const id = started.rounds.at(-1).job_id;
+    const archive = path.join(store.home(), 'reviews', args.loop_id.split('-')[0], args.loop_id);
+    const entry = JSON.parse(fs.readFileSync(path.join(archive, 'loop.json'))).rounds[n - 1].docs[0];
+    const bytes = fs.readFileSync(path.join(archive, entry.snapshot));
+    assert.equal(entry.sha256, require('crypto').createHash('sha256').update(bytes).digest('hex'));
+    assert.equal(bytes.toString(), 'Draft ' + n + '\n');
+    const req = jobs.read(id).request;
+    assert.deepEqual([req.model, req.effort, req.agent, req.isolated, req.readOnly], ['opus', 'xhigh', 'claude', true, true]);
+    threads.add(req.thread);
+    assert.match(req.task, /paper-writing-principles/);
+    if (n > 1) {
+      assert.match(req.task, /-Draft \d\n\+Draft \d/);
+      assert.match(req.task, /Explain the baseline/);
+      assert.match(req.task, /Control group added/);
+    }
+    const waited = await jobs.wait({ job_ids: [id], timeout_sec: 30 });
+    assert.equal(jobs.read(id).state, 'done', waited.text);
+    const calls = fs.readFileSync(path.join(process.env.FAKE_STATE, 'invocations.jsonl'), 'utf8').trim().split('\n').map(line => JSON.parse(line));
+    assert.equal(calls.length, n);
+    const invocation = calls.at(-1);
+    assert.deepEqual([invocation.model, invocation.effort, invocation.resume, invocation.memoryOffEnv], ['opus', 'xhigh', null, '1']);
+    for (const tool of ['Write', 'Edit', 'NotebookEdit']) assert.ok(invocation.disallowedTools.includes(tool));
+    assert.match(invocation.prompt, /ISOLATED job/);
+    await assert.rejects(run('start', args), /previous round|closed/);
+    const response = { round: n, loop_id: args.loop_id, responses: [], summary: 'Revised comparison.' };
+    await assert.rejects(run('respond', response), /every point/);
+    response.responses.push({ point: 1, decision: 'partial', explanation: 'Control group added.', change: 'Added a comparator.' });
+    await assert.rejects(run('respond', { ...response, responses: [{ point: 1, decision: 'accept', explanation: '   ' }] }), /every point/);
+    const result = await run('respond', response);
+    assert.equal(result.next, n === 3 ? 'closed' : 'start');
+  }
+  assert.equal(threads.size, 3);
+  await assert.rejects(run('start', args), /closed/);
+  const summary = fs.readFileSync(path.join(cwd, '.relay-reviews', args.loop_id, 'final-summary.md'), 'utf8');
+  assert.match(summary, /Round 3/);
+  assert.match(summary, /Remaining disagreements[\s\S]*Round 3, point 1 \(partial\): Control group added/);
+});
+
+test('review tools list and direct calls enforce the role and job ownership', t => {
+  setup(t);
+  const invoke = (script, input) => {
+    const r = spawnSync(process.execPath, [path.join(__dirname, '../src', script)], { input: JSON.stringify(input) + '\n', encoding: 'utf8' });
+    assert.equal(r.status, 0, r.stderr);
+    return JSON.parse(r.stdout.trim()).result;
+  };
+  const list = invoke('mcp.js', { id: 1, method: 'tools/list' });
+  assert.deepEqual(new Set(list.tools.map(v => v.name)), leaders.reviewTools);
+  for (const name of ['relay_run', 'relay_start', 'relay_poll', 'relay_wait']) {
+    const result = invoke('tool-call.js', { name, args: { job_ids: ['foreign'] } });
+    assert.match(result.text, /review-only/);
+  }
+  assert.throws(() => store.upsert(store.newAccount('ide', 'unused')), /review leader/);
+});
+
+test('Claude identity changes cannot turn a paused Codex account into a desktop worker', t => {
+  setup(t);
+  const email = 'owner@example.test';
+  store.save([{ ...store.newAccount('codex-a', 'codex', email), provider: 'codex', takesJobs: true }, store.newAccount('claude-a', 'claude', email)]);
+  store.setTakesJobs('codex-a', false);
+  store.observeLeader(email);
+  assert.equal(store.get('claude-a').desktop, true);
+  const { Engine } = require('../src/core/engine');
+  const engine = new Engine();
+  engine.provider = 'codex';
+  assert.equal(engine._pick('codex-a'), null);
+});
+
+test('an early response closes the loop and full leader status includes the inbox sender', async t => {
+  const cwd = setup(t);
+  leaders.change({ name: 'desktop', provider: 'anthropic' });
+  leaders.send('ide', { to: 'desktop', body: 'Requested review' });
+  fs.writeFileSync(path.join(cwd, 'plan.md'), 'Compare treatments.');
+  const args = { cwd, doc_paths: ['plan.md'], kind: 'experiment', title: 'Treatment comparison' };
+  const loop = await reviews.call('relay_review_start', args, 'ide');
+  const status = spawnSync(process.execPath, [path.join(__dirname, '../src/tool-call.js')], {
+    env: { ...process.env, RELAY_LEADER: 'desktop' }, input: JSON.stringify({ name: 'relay_status', args: { cwd } }) + '\n', encoding: 'utf8' });
+  assert.equal(status.status, 0);
+  const message = JSON.parse(status.stdout).result.text;
+  assert.match(message, new RegExp(loop.loop_id));
+  assert.match(message, /Inbox.*from ide/);
+  await jobs.wait({ job_ids: [loop.rounds[0].job_id], timeout_sec: 30 });
+  const closed = await reviews.call('relay_review_respond', { loop_id: loop.loop_id, round: 1, close: true, summary: 'Baseline documented.',
+    responses: [{ point: 1, decision: 'accept', explanation: 'Added the missing comparator.' }] }, 'ide');
+  assert.equal(closed.next, 'closed');
+  assert.ok(!reviews.openLines().includes(loop.loop_id));
+});

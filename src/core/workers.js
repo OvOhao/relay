@@ -535,7 +535,7 @@ async function runWorker({
   task, context = '', cwd, thread = '', readOnly = false, model = '', effort = '', title = '', account = '', scope = null, preset = '', agent = '',
   isolated = false, hidePaths = null, writePaths = null, outputFile = '', overwrite = false, priority = '', network = null, then = null, dialogue = null,
   onProgress = () => {}, signal = null, validateOnly = false, wake = null, jobId = '', docThread = '', originalGoal, background = false, limitReport = false,
-  deadlineMin = null, onDeadline = '', ownerLeader, force = false,
+  reviewRound, deadlineMin = null, onDeadline = '', ownerLeader, force = false,
 }) {
   if (!task || !String(task).trim()) return { ok: false, code: 'bad_request', text: 'relay_run needs a task.' };
   const wantAgent = String(agent || '').trim().toLowerCase();
@@ -988,7 +988,7 @@ async function runWorker({
     // for Claude the bash sandbox's filesystem.denyRead. Read deny rules alone do not stop shell commands: a live probe
     // (Claude Code 2.1.32x, auto mode) showed `grep -r TOKEN .` printing hidden files while Read was refused.
     let hiddenAbs = hide.flatMap((h) => project.hiddenPaths(cwd, h));
-    const privateDirs = isolatedJob ? ['projects', 'jobs', 'leaders', '.relay-handoff'].map(d => path.join(store.home(), d)) : [];
+    const privateDirs = isolatedJob ? ['projects', 'jobs', 'leaders', 'reviews', '.relay-handoff'].map(d => path.join(store.home(), d)) : [];
     hiddenAbs.push(...privateDirs);
     const denyKeep = [cwd];
     // isolated_hide_paths outside cwd: denied the same way, relative to the project root
@@ -1523,7 +1523,7 @@ async function runWorker({
   let parsed = park.parseParkLine(report);
   const parkInMain = !parsed && picked.postscript.length ? park.parseParkLine(picked.main) : null;
   if (parkInMain && parkInMain.park) parsed = parkInMain;
-  const parked = parsed && parsed.park && engine.sessionId ? { ...parsed.park, wakeAt: Date.now() + parsed.park.minutes * park.minuteMs() } : null;
+  const parked = !reviewRound && parsed && parsed.park && engine.sessionId ? { ...parsed.park, wakeAt: Date.now() + parsed.park.minutes * park.minuteMs() } : null;
   const parkNote = parsed && parsed.malformed ? `Note: the worker's last line looked like a RELAY_PARK request but could not be read ("${clip(parsed.malformed, 120)}"), so it was ignored and the job ended normally. The format is: RELAY_PARK: <minutes> | <what to check on wake>.`
     : parsed && parsed.park && !parked ? 'Note: the worker asked to park, but its session id is unknown, so it cannot be woken: the job ended normally.' : '';
   const shown = !parked ? report : parkInMain && parkInMain.park ? withPostscript(park.stripParkLine(picked.main), picked.postscript) : park.stripParkLine(report);
@@ -1545,7 +1545,10 @@ async function runWorker({
   let relayReport = ''; // the worker wrote output_file itself: Relay's copy of the report went here
   if (out && !parked) {
     const w = project.writeOutputFile(cwd, out.rel, shown, { overwrite: !!overwrite });
-    if (w.ok) outputSaved = out.rel;
+    if (w.ok) {
+      outputSaved = out.rel;
+      if (reviewRound) require('./reviews').archive(reviewRound, shown);
+    }
     else if (w.exists && own.has(project.cwdForm(cwd, out.rel))) {
       // The file appeared during the job and the job's own edit tool calls wrote it: the worker's file stays, and
       // Relay's report goes next to it. (A file someone else created still fails the save, as before.)
@@ -1557,7 +1560,7 @@ async function runWorker({
   // The project's post checks, once the job is finished (not on a park), on what it changed (all its segments). A park
   // at the last scheduled check Relay allows ends the job (too_many_wakes): its changes are checked then as well.
   const finalPark = !!(parked && wake && wake.final);
-  const checkNow = !parked || finalPark;
+  const checkNow = !reviewRound && (!parked || finalPark);
   let checks = [];
   let firstChecks = [];
   let repair = null; // { status: done | failed | skipped, why, stoppedAtCap, reply, rerun, flags, notes }

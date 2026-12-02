@@ -71,12 +71,12 @@ const get = (name) => load().find((a) => a.name === name) || null;
 const changeAccounts = (fn) => mutate(accountsFile(), [], fn);
 
 function upsert(acct) {
-  changeAccounts((accounts) => {
+  require('./leaders').withWorkerName(acct.name, () => changeAccounts((accounts) => {
     const i = accounts.findIndex((a) => a.name === acct.name);
     if (i >= 0) accounts[i] = acct;
     else accounts.push(acct);
     return accounts;
-  });
+  }));
 }
 
 const remove = (name) => { changeAccounts((accounts) => accounts.filter((a) => a.name !== name)); };
@@ -119,13 +119,13 @@ const isReady = (a, now = nowSec()) => !a.needsLogin && a.blockedUntil <= now;
 // Who takes worker jobs: every account except the leader (the account this Claude window is signed in to), and the
 // leader too when its card's switch "Leader takes jobs too" is on (`takesJobs` on its record in accounts.json).
 const isWorker = (a) => !!a && (!a.desktop || a.takesJobs === true);
-const acceptsJobs = (a) => isWorker(a) && (a.desktop || a.acceptsJobs !== false);
+const acceptsJobs = (a) => isWorker(a) && ((a.desktop && a.provider !== 'codex') || a.acceptsJobs !== false);
 function setTakesJobs(name, on) {
   if (typeof on !== 'boolean') throw new Error('Expected on to be a boolean.');
   changeAccounts((accounts) => {
     const account = accounts.find((a) => a.name === name);
     if (!account) throw new Error('Unknown account.');
-    account[account.desktop ? 'takesJobs' : 'acceptsJobs'] = on;
+    account[account.desktop && account.provider !== 'codex' ? 'takesJobs' : 'acceptsJobs'] = on;
     return accounts;
   });
 }
@@ -176,7 +176,7 @@ function observeLeader(email, uuid = '') {
   rememberAccountUuid(u, e);
   let out;
   changeAccounts((accounts) => {
-    const match = accounts.find((a) => a.email && a.email.toLowerCase() === e) || null;
+    const match = accounts.find((a) => a.provider !== 'codex' && a.email && a.email.toLowerCase() === e) || null;
     const before = accounts.find((a) => a.desktop) || null;
     let prev = null;
     let seenChanged = false;
@@ -194,7 +194,12 @@ function observeLeader(email, uuid = '') {
 }
 
 // Exactly one account is the one the Claude desktop app is signed in to.
-const setDesktop = (name) => { changeAccounts((accounts) => accounts.map((a) => ({ ...a, desktop: a.name === name }))); };
+function setDesktop(name) {
+  changeAccounts(accounts => {
+    if (accounts.some(a => a.name === name && a.provider === 'codex')) throw Error('Select a Claude desktop account.');
+    return accounts.map(a => ({ ...a, desktop: a.name === name }));
+  });
+}
 
 // First ready account, scanning cyclically from the one after `after`. With no `after` the scan
 // starts at the first registered account (primary preferred); after a failover it rotates onward
