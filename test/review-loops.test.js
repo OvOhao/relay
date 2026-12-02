@@ -11,12 +11,19 @@ const leaders = require('../src/core/leaders');
 const reviews = require('../src/core/reviews');
 const { spawnSync } = require('child_process');
 
+const review = [
+  '1. MAJOR Explain the baseline.', '2. MINOR Report uncertainty.',
+  '## 优化意见', '1. Name the control group.', '2. Give confidence intervals.',
+  '## 修改计划', '1. First add the control for point 1.', '2. Estimate intervals for point 2.',
+  'Verdict: Revise',
+].join('\n');
+
 function setup(t) {
   const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'relay-review-')));
   t.after(() => fs.rmSync(root, { recursive: true }));
   Object.assign(process.env, { RELAY_HOME: path.join(root, 'home'), RELAY_HUB: path.join(root, 'hub'), RELAY_LEADER: 'ide',
     RELAY_CLAUDE_CMD: JSON.stringify([process.execPath, path.join(__dirname, 'fake-claude.js')]), FAKE_STATE: root,
-    FAKE_REPORT: '1. MAJOR Explain the baseline.\nVerdict: Revise' });
+    FAKE_REPORT: review });
   delete process.env.RELAY_TAKEOVER;
   const cwd = path.join(root, 'project');
   fs.mkdirSync(cwd);
@@ -26,12 +33,10 @@ function setup(t) {
   return cwd;
 }
 
-test('three fresh review jobs require explained responses and preserve exact revisions', async t => {
+test('three fresh review jobs accept partial and summary-only responses and preserve exact revisions', async t => {
   const cwd = setup(t);
   const run = (tool, args) => reviews.call('relay_review_' + tool, args, 'ide');
   const args = { cwd, kind: 'paper', title: 'Baseline study', doc_paths: ['draft.md'] };
-  await assert.rejects(run('start', args), /self_review/);
-  args.self_review = 'The baseline needs justification.';
   const threads = new Set();
   for (let n = 1; n <= 3; n++) {
     fs.writeFileSync(path.join(cwd, 'draft.md'), 'Draft ' + n + '\n');
@@ -50,7 +55,9 @@ test('three fresh review jobs require explained responses and preserve exact rev
     if (n > 1) {
       assert.match(req.task, /-Draft \d\n\+Draft \d/);
       assert.match(req.task, /Explain the baseline/);
-      assert.match(req.task, /Control group added/);
+      assert.match(req.task, /Revised comparison/);
+      assert.match(req.task, /Point 2: MINOR Report uncertainty\.\nno response/);
+      assert.match(req.task, n === 2 ? /Point 1: MAJOR Explain the baseline\.\npartial — Control group added/ : /Point 1: MAJOR Explain the baseline\.\nno response/);
     }
     const waited = await jobs.wait({ job_ids: [id], timeout_sec: 30 });
     assert.equal(jobs.read(id).state, 'done', waited.text);
@@ -61,10 +68,10 @@ test('three fresh review jobs require explained responses and preserve exact rev
     for (const tool of ['Write', 'Edit', 'NotebookEdit']) assert.ok(invocation.disallowedTools.includes(tool));
     assert.match(invocation.prompt, /ISOLATED job/);
     await assert.rejects(run('start', args), /previous round|closed/);
-    const response = { round: n, loop_id: args.loop_id, responses: [], summary: 'Revised comparison.' };
-    await assert.rejects(run('respond', response), /every point/);
-    response.responses.push({ point: 1, decision: 'partial', explanation: 'Control group added.', change: 'Added a comparator.' });
-    await assert.rejects(run('respond', { ...response, responses: [{ point: 1, decision: 'accept', explanation: '   ' }] }), /every point/);
+    const response = { round: n, loop_id: args.loop_id, summary: 'Revised comparison.' };
+    await assert.rejects(run('respond', { ...response, summary: ' ' }), /summary/);
+    if (n !== 2) response.responses = [{ point: 1, decision: 'partial', explanation: 'Control group added.', change: 'Added a comparator.' }];
+    await assert.rejects(run('respond', { ...response, responses: [{ point: 1, decision: 'accept', explanation: '   ' }] }), /explanation/);
     const result = await run('respond', response);
     assert.equal(result.next, n === 3 ? 'closed' : 'start');
   }
@@ -126,18 +133,23 @@ test('an early response closes the loop and full leader status includes the inbo
 
 test('a round whose review is malformed is run again under the same number', async t => {
   const cwd = setup(t);
-  process.env.FAKE_REPORT = 'Looks fine overall.';
+  process.env.FAKE_REPORT = review.replace('## 修改计划', 'Next steps');
   fs.writeFileSync(path.join(cwd, 'idea.md'), 'An idea.\n');
-  const args = { cwd, doc_paths: ['idea.md'], kind: 'idea', title: 'Idea check' };
+  const args = { cwd, doc_paths: ['idea.md'], kind: 'paper', title: 'Idea check', self_review: 'Baseline is tentative.' };
   const first = await reviews.call('relay_review_start', args, 'ide');
   await jobs.wait({ job_ids: [first.rounds[0].job_id], timeout_sec: 30 });
+  assert.match(jobs.read(first.rounds[0].job_id).request.task, /Author self-review: Baseline is tentative/);
   const stuck = await reviews.call('relay_review_status', { loop_id: first.loop_id }, 'ide');
   assert.equal(stuck.next, 'invalid review');
-  process.env.FAKE_REPORT = '1. MINOR State the hypothesis.\nVerdict: Promising';
+  process.env.FAKE_REPORT = review.replace('## 优化意见', 'Suggestions');
+  const second = await reviews.call('relay_review_start', { ...args, loop_id: first.loop_id }, 'ide');
+  await jobs.wait({ job_ids: [second.rounds[0].job_id], timeout_sec: 30 });
+  assert.equal((await reviews.call('relay_review_status', { loop_id: first.loop_id }, 'ide')).next, 'invalid review');
+  process.env.FAKE_REPORT = review;
   const retried = await reviews.call('relay_review_start', { ...args, loop_id: first.loop_id }, 'ide');
   assert.equal(retried.rounds.length, 1);
   assert.notEqual(retried.rounds[0].job_id, first.rounds[0].job_id);
   await jobs.wait({ job_ids: [retried.rounds[0].job_id], timeout_sec: 30 });
   assert.equal((await reviews.call('relay_review_status', { loop_id: first.loop_id }, 'ide')).next, 'respond');
-  assert.match(fs.readFileSync(path.join(cwd, '.relay-reviews', first.loop_id, 'round-1-review.md'), 'utf8'), /State the hypothesis/);
+  assert.match(fs.readFileSync(path.join(cwd, '.relay-reviews', first.loop_id, 'round-1-review.md'), 'utf8'), /Explain the baseline/);
 });

@@ -261,8 +261,8 @@ for (const tool of TOOLS.filter(t => ['relay_start', 'relay_run', 'relay_ack', '
 const string = { type: 'string' };
 const pointResponse = { type: 'object', properties: { point: { type: 'integer' }, decision: { enum: ['accept', 'partial', 'reject'] }, explanation: string, change: string }, required: ['point', 'decision', 'explanation'] };
 for (const [name, description, properties, required] of [
-  ['relay_review_start', 'Request one independent Opus review.', { cwd: string, doc_paths: { type: 'array', items: string }, kind: { enum: ['idea', 'experiment', 'paper', 'other'] }, title: string, loop_id: string, self_review: string, focus: string }, ['cwd', 'doc_paths', 'kind', 'title']],
-  ['relay_review_respond', 'Answer every point before revising or closing.', { loop_id: string, round: { type: 'integer' }, responses: { type: 'array', items: pointResponse }, summary: string, close: { type: 'boolean' } }, ['loop_id', 'round', 'responses', 'summary']],
+  ['relay_review_start', 'Request an Opus review with suggestions and a revision plan. Self-review is optional.', { cwd: string, doc_paths: { type: 'array', items: string }, kind: { enum: ['idea', 'experiment', 'paper', 'other'] }, title: string, loop_id: string, self_review: string, focus: string }, ['cwd', 'doc_paths', 'kind', 'title']],
+  ['relay_review_respond', 'Summarize what changed and why before continuing or closing. Replies to individual points are optional.', { loop_id: string, round: { type: 'integer' }, responses: { type: 'array', items: pointResponse }, summary: string, close: { type: 'boolean' } }, ['loop_id', 'round', 'summary']],
   ['relay_review_status', 'Show review rounds and next action.', { loop_id: string }, []],
 ]) TOOLS.push({ name, description, inputSchema: { type: 'object', properties, required, additionalProperties: false } });
 

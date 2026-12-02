@@ -44,9 +44,14 @@ function parsed(loop, round) {
   const f = artifact(loop.id, round.n, 'review');
   if (!fs.existsSync(f)) return null;
   const review = read(f).replace(/\r\n/g, '\n');
-  const points = [...review.matchAll(/^(\d+)[.)]\s+(.*)$/gm)].map(m => ({ point: Number(m[1]), text: m[2] }));
-  const verdict = review.match(/^\s*(?:\*\*)?Verdict(?:\*\*)?:[ \t]*(?:\*\*)?([^\n]+)$/im)?.[1]?.trim();
-  const valid = !!verdict && (points.length || /^No points\.[ \t]*$/im.test(review)) && points.every((p, i) => p.point === i + 1 && /^(?:\*\*)?\[?(FATAL|MAJOR|MINOR)\b/.test(p.text));
+  const verdictLine = review.match(/^\s*(?:\*\*)?Verdict(?:\*\*)?:[ \t]*(?:\*\*)?([^\n]+)$/im);
+  const sections = review.slice(0, verdictLine?.index).split(/^##[ \t]+(优化意见|修改计划)[ \t]*$/gm);
+  const [, suggestionsHeading, suggestions, planHeading, plan] = sections;
+  const hasPlan = sections.length === 5 && suggestionsHeading === '优化意见' && nonempty(suggestions) &&
+    planHeading === '修改计划' && nonempty(plan);
+  const points = [...sections[0].matchAll(/^(\d+)[.)]\s+(.*)$/gm)].map(m => ({ point: Number(m[1]), text: m[2] }));
+  const verdict = verdictLine?.[1]?.trim();
+  const valid = hasPlan && !!verdict && (points.length || /^No points\.[ \t]*$/im.test(sections[0])) && points.every((p, i) => p.point === i + 1 && /^(?:\*\*)?\[?(FATAL|MAJOR|MINOR)\b/.test(p.text));
   return { points, verdict, valid: !!valid };
 }
 function status(loop) {
@@ -129,11 +134,10 @@ async function start(args, owner) {
     if (loop.cwd !== cwd || loop.kind !== args.kind) throw Error('Loop cwd and kind must match.');
     const prev = loop.rounds.at(-1);
     if (prev && !prev.response) throw Error('Respond to the previous round first.');
-    if (!prev && args.kind === 'paper' && !nonempty(args.self_review)) throw Error('Provide your paper self_review first.');
     const n = loop.rounds.length + 1;
     round = { n, job: jobs.newId(), docs: snapshots(loop, n, args.doc_paths) };
     const sections = [args.title, args.focus && 'Focus: ' + args.focus, args.self_review && 'Author self-review: ' + args.self_review].filter(Boolean);
-    if (prev) sections.push('First classify every earlier point as resolved / partly / not resolved, using lines beginning with Previous point N: resolved / partly / not resolved, followed by the rationale. Then review changes and new issues.',
+    if (prev) sections.push('First classify every earlier point as resolved / partly / not resolved, using lines beginning with Previous point N: resolved / partly / not resolved, followed by the rationale. Then review changes and new issues. Base the revision plan for the next version on those checks and the remaining work.',
       'Previous review:\n' + read(artifact(id, prev.n, 'review')), 'Author responses:\n' + read(artifact(id, prev.n, 'response')), 'Unified diff:\n' + changes(loop, prev.docs, round.docs));
     sections.push(...round.docs.map(d => d.name + '\n' + read(path.join(directory(id), d.snapshot))));
     task = template.prompt(args.kind, sections);
@@ -160,13 +164,18 @@ function respond(args, caller) {
     const r = loop.rounds.at(-1);
     if (!r || loop.closed || r.response || r.n !== args.round) throw Error('Select the current unanswered round.');
     const review = parsed(loop, r);
-    if (!review?.valid) throw Error('A complete numbered review and verdict are required.');
-    const responses = args.responses;
-    if (!nonempty(args.summary) || !Array.isArray(responses) || responses.length !== review.points.length ||
-        !review.points.every(p => responses.some(v => v?.point === p.point && ['accept','partial','reject'].includes(v.decision) && nonempty(v.explanation) && (v.change === undefined || typeof v.change === 'string'))))
-      throw Error('Answer every point once with a decision and non-empty explanation, and provide a summary.');
+    if (!review?.valid) throw Error('A complete review with points, 优化意见, 修改计划 and a verdict is required.');
+    if (!nonempty(args.summary)) throw Error('Provide a short summary of what changed and why.');
+    const responses = args.responses === undefined ? [] : args.responses;
+    if (!Array.isArray(responses) || !responses.every(v => v && review.points.some(p => p.point === v.point) &&
+        ['accept', 'partial', 'reject'].includes(v.decision) && nonempty(v.explanation) && (v.change === undefined || typeof v.change === 'string')) ||
+        new Set(responses.map(v => v.point)).size !== responses.length)
+      throw Error('Each supplied response needs a distinct review point, decision and non-empty explanation.');
     r.response = { responses, summary: args.summary };
-    const body = [args.summary, ...responses.map(v => v.point + '. ' + v.decision + ' — ' + v.explanation + (v.change ? '\nChange: ' + v.change : ''))].join('\n\n');
+    const body = [args.summary, ...review.points.map(p => {
+      const v = responses.find(response => response.point === p.point);
+      return 'Point ' + p.point + ': ' + p.text + '\n' + (v ? v.decision + ' — ' + v.explanation + (v.change ? '\nChange: ' + v.change : '') : 'no response');
+    })].join('\n\n');
     publish(loop, 'round-' + r.n + '-response.md', body);
     loop.closed = args.close === true || r.n === 3;
     if (loop.closed) {
