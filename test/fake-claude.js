@@ -20,7 +20,10 @@ const flagValues = (flag) => { const i = args.indexOf(flag); if (i < 0) return n
 const allowedArgs = () => flagValues('--allowedTools');
 const extraArgsSeen = () => { const i = args.indexOf('--extra'); return i < 0 ? null : args.slice(i + 1); };
 // FAKE_SIGNED_OUT: login folders (by name) that have no login, as if it was never made or was removed (the demo)
-if ((process.env.FAKE_SIGNED_OUT || '').split(',').includes(path.basename(process.env.CLAUDE_CONFIG_DIR || ''))) process.env.FAKE_LOGGED_OUT = '1';
+// FAKE_STATE/signed-out: the same, read at each call, so a test can sign a folder back in under a running job runner
+const signedOutFile = process.env.FAKE_STATE ? path.join(process.env.FAKE_STATE, 'signed-out') : null;
+const signedOut = [...(process.env.FAKE_SIGNED_OUT || '').split(','), ...(signedOutFile && fs.existsSync(signedOutFile) ? fs.readFileSync(signedOutFile, 'utf8').trim().split(',') : [])];
+if (signedOut.includes(path.basename(process.env.CLAUDE_CONFIG_DIR || ''))) process.env.FAKE_LOGGED_OUT = '1';
 if (args[0] === 'auth') {
   if (args[1] === 'logout') { // record which login folder was signed out (macOS: Claude Code drops its Keychain entry)
     if (process.env.FAKE_STATE) fs.appendFileSync(path.join(process.env.FAKE_STATE, 'logouts.log'), `${process.env.CLAUDE_CONFIG_DIR || ''}\n`);
@@ -285,6 +288,7 @@ Next I will run the tests.` }, { type: 'tool_use', name: 'Edit', input: { file_p
     result(true, 'Prompt is too long');
     process.exit(1);
   } else if (kind === 'auth') {
+    if (process.env.FAKE_AUTH_TOUCH) fs.writeFileSync(process.env.FAKE_AUTH_TOUCH, '1'); // the login session went away
     out({ type: 'result', is_error: true, error: 'authentication_failed', api_error_status: 401, result: 'authentication_failed · Not logged in' });
     process.exit(1);
   } else if (kind === 'auth-tool') {

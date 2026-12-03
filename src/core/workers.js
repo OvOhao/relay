@@ -1419,7 +1419,7 @@ async function runWorker({
     keepSession(clip(err?.message || 'unknown error', 120));
     const guardNote = guard && guard.changes.length ? ` The job folder also changed during this read-only job: ${guard.changes.slice(0, 10).join('; ')}.` : '';
     ledger({ thread, account: who, title: ledgerTitle, summary: `FAILED${err?.code ? ` (${err.code})` : ''}${unfinishedFlags}: ${clip(err?.message || 'unknown error', 300)}${guardNote}`, files: [...files], ok: false, ...(unfinished.flags.length ? { flags: unfinished.flags } : {}) });
-    return { ok: false, code: ['codex_sandbox_unsafe', 'guard_violation', 'job_auth_env'].includes(err?.code) ? err.code : 'failed', ...(err?.code ? { errCode: err.code } : {}), neverRan: !modelStarted, accountName: engine.account || null, files: [...files], meta: { ...rulesMeta, ...lockMeta, ...unfinished.meta }, text: `Worker failed: ${err?.message || 'unknown error'}${guardNote}${files.size ? `\nFiles touched before failing: ${[...files].join(', ')}` : ''}${unfinishedText}` };
+    return { ok: false, code: ['codex_sandbox_unsafe', 'guard_violation', 'job_auth_env', 'runner_session_gone'].includes(err?.code) ? err.code : 'failed', ...(err?.code ? { errCode: err.code } : {}), neverRan: !modelStarted, accountName: engine.account || null, files: [...files], meta: { ...rulesMeta, ...lockMeta, ...unfinished.meta }, text: `Worker failed: ${err?.message || 'unknown error'}${guardNote}${files.size ? `\nFiles touched before failing: ${[...files].join(', ')}` : ''}${unfinishedText}` };
   }
 
   // The read-only guard. A Codex file-change event is always the job's own and fails it. A folder change fails it too,

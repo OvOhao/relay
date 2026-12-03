@@ -692,6 +692,9 @@ class Engine extends EventEmitter {
         if (this.sessionId) next = CONTINUE_PROMPT;
         this.emit('state', this.snapshot());
       } else if (out.kind === 'auth') {
+        // This process cannot reach the user's keychain any more: the account is not the problem, and its login
+        // status read from here would wrongly say signed out too.
+        if (require('./login-session').gone()) throw Object.assign(new Error(require('./login-session').GONE_TEXT), { code: 'runner_session_gone' });
         if (backend.id === 'claude') {
           const status = await backend.loginStatus(acct);
           if (this.stopped) return;

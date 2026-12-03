@@ -82,6 +82,20 @@ test('expired login on one account: marked needs-login, next account takes over'
   assert.deepEqual(invocations().map((i) => i.account), ['a', 'b']);
 });
 
+test('auth failure in a runner that outlived its login session marks no account and stops at once', async (t) => {
+  process.env.FAKE_SIGNED_OUT = 'a'; // a login status read from here would say signed out: it must not be asked
+  process.env.RELAY_TEST_SESSION_GONE = '1';
+  t.after(() => { delete process.env.FAKE_SIGNED_OUT; delete process.env.RELAY_TEST_SESSION_GONE; });
+  const { store, engine, invocations } = sandbox({ a: ['auth'], b: ['ok'] });
+  let failed;
+  engine.on('failed', (e) => { failed = e; });
+  await engine.send({ prompt: 'x' });
+  assert.equal(failed.code, 'runner_session_gone');
+  assert.deepEqual(invocations().map((i) => i.account), ['a'], 'no other account is tried from a dead session');
+  assert.ok(store.load().every((a) => !a.needsLogin));
+  assert.equal(fs.existsSync(path.join(store.home(), 'events.log')), false, 'no flag change');
+});
+
 test('job auth on two signed-in accounts stops with an environment action', async () => {
   const { store, engine, invocations } = sandbox({ a: ['auth'], b: ['auth'] });
   let failed;

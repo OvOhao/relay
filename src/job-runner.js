@@ -34,6 +34,7 @@ const memory = require('./core/memory');
 const park = require('./core/park');
 const awake = require('./core/awake');
 const probe = require('./core/probe');
+const loginSession = require('./core/login-session');
 const { runWorker } = require('./core/workers');
 
 const id = process.argv[2];
@@ -320,6 +321,28 @@ async function codeChanged() {
   return !controller.signal.aborted && timedCodeHash() === now;
 }
 
+// A runner that outlived the user's login session (core/login-session.js) leaves its parked job to the Relay app's
+// reviver (every minute, from the live session; jobs.reviveOne) rather than handing it to a child of its own, which
+// would inherit the dead session: the record stays parked, with this runner's pid, and this runner exits. At most
+// SESSION_LEAVES times in a row (a runner started in a live session resets the count), in case whoever revives the job
+// is cut off too: then it carries on as before. extra: fields to set with it (a check that could not log in re-parks).
+const SESSION_LEAVES = 3;
+function leaveForLiveSession(where, extra = {}) {
+  if (!loginSession.gone()) return false;
+  let left = false;
+  try {
+    jobs.update(id, (c) => {
+      const count = (c.sessionLost && c.sessionLost.count) || 0;
+      if (c.pid !== process.pid || count >= SESSION_LEAVES) return null;
+      left = true;
+      return { ...c, ...(typeof extra === 'function' ? extra(c) : extra), sessionLost: { at: Date.now(), count: count + 1, pid: process.pid, where } };
+    });
+  } catch { return false; }
+  if (left) log(`leaving the job to a fresh runner started by the Relay app (${where}): this runner outlived the login session it was started in (no user entry for this uid: the user logged out since), so neither it nor a runner it starts can read the keychain`);
+  else log(`this runner outlived its login session (${where}), but the job was already left ${SESSION_LEAVES} times in a row: carrying on here`);
+  return left;
+}
+
 // Gives the parked job to a fresh runner process and says whether this one must leave now. false only when a fresh
 // runner could not be started: this process then keeps the job (it wakes it itself, on its own code).
 function handOver(why) {
@@ -419,7 +442,7 @@ const deadlineLine = (cur) => `[relay] DEADLINE PASSED: Relay cancelled this job
 const NOT_STARTED_TRIES = 3;
 const CAPACITY = ['busy', 'workers_limited', 'no_workers', 'no_account'];
 function retryNotStarted(cur, out) {
-  if (out.code === 'job_auth_env') return null;
+  if (['job_auth_env', 'runner_session_gone'].includes(out.code)) return null;
   if (!cur.request || cur.request.then == null || out.ok || controller.signal.aborted) return null;
   const why = require('./core/followup').neverRan(out);
   if (!why) return null;
@@ -437,7 +460,8 @@ async function main() {
   if (!job) { log('no such job'); return; }
   if (jobs.FINISHED.has(job.state)) { log('already', job.state); return; }
   // One runner per job: whoever started this process wrote its pid into the record; another live runner wins.
-  const mine = jobs.update(id, (cur) => (cur.pid && cur.pid !== process.pid && jobs.runnerAlive(cur) ? null : { ...cur, pid: process.pid, runnerStartedAt: Date.now(), runnerCode: BOOT_CODE }));
+  const liveSession = !loginSession.gone();
+  const mine = jobs.update(id, (cur) => (cur.pid && cur.pid !== process.pid && jobs.runnerAlive(cur) ? null : { ...cur, pid: process.pid, runnerStartedAt: Date.now(), runnerCode: BOOT_CODE, ...(liveSession ? { sessionLost: null } : {}) }));
   if (!mine || mine.pid !== process.pid) { log('another runner has this job: pid', mine && mine.pid); return; }
   log('started', JSON.stringify({ cwd: job.cwd, thread: job.request.thread, agent: job.request.agent || 'claude', state: job.state, code: BOOT_CODE }));
   armDeadline(mine);
@@ -467,13 +491,18 @@ async function main() {
               if (r && r.wake) { probeWhy = r.wake; return 'probe'; }
               if (r && r.target != null) target = r.target;
             }
+            if (leaveForLiveSession('while parked')) return 'session';
             return (await codeChanged()) ? 'stop' : false;
           }, () => keepAwakeFor(target), prober ? prober.nextAt : null);
+          if (slept === 'session') return;
           if (slept === 'cancelled') { const c = jobs.cancelParked(id); log('cancelled while parked'); if (!c) log('(record was not parked any more)'); return; }
           if (slept === 'gone') { const c = jobs.read(id); log('not waking: the job is', c ? `${c.state}, runner pid ${c.pid}` : 'gone', '; leaving'); return; }
+          if (leaveForLiveSession('at the wake')) return;
           if (handOver(slept === 'stop' ? 'the code on disk changed while parked' : slept === 'probe' ? `the watch probe saw a change: ${probeWhy}` : 'wake time')) return;
           cur = jobs.read(id); // no fresh runner: this one wakes the job
           if (!cur || cur.state !== 'parked') { log('the record is', cur ? cur.state : 'gone', '; leaving'); return; }
+        } else if (leaveForLiveSession('at the wake')) {
+          return;
         } else if (jobs.codeHash() !== BOOT_CODE && handOver('the code on disk changed since this runner started')) {
           return;
         }
@@ -613,6 +642,14 @@ async function main() {
           });
         } catch { /* only a note */ }
       }
+
+      // The check failed to log in because this runner outlived its login session: the job goes back to parked, due
+      // now, for a fresh runner from the Relay app (this does not count as a wake). No account was marked.
+      if (wake && out.code === 'runner_session_gone' && !controller.signal.aborted && leaveForLiveSession('the check could not log in', (c) => ({
+        ...(wake.manualReq ? { manualWake: wake.manualReq } : {}), state: 'parked', wakes: Math.max(0, (c.wakes || 1) - 1), wakeAt: Date.now(),
+        wakeDueAt: wake.dueAt || null, parkedAt: c.parkedAt || Date.now(), wakeWhy: wake.why || null, wakeTrigger: null,
+        lastLine: 'Waiting for a fresh runner from the Relay app: this runner outlived the login session it was started in.',
+      }))) return;
 
       // A manual progress check: its outcome and short report go into the record (and into the notification below).
       let check = null;

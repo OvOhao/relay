@@ -20,7 +20,7 @@ function sandbox(plan, { minuteMs = 200, copy = false } = {}) {
     FAKE_PLAN: JSON.stringify(plan), RELAY_CLAUDE_CMD: JSON.stringify([process.execPath, FAKE_CLAUDE]),
     RELAY_TICK: '0.05', RELAY_SLACK: '0', RELAY_PARK_MINUTE_MS: String(minuteMs), RELAY_PARK_STEP_MS: '100', RELAY_CODE_SETTLE_MS: '200',
   });
-  for (const k of ['RELAY_TAKEOVER', 'FAKE_DELAY_MS', 'FAKE_REPORT_CHARS', 'RELAY_MAX_WAKES']) delete process.env[k];
+  for (const k of ['RELAY_TAKEOVER', 'FAKE_DELAY_MS', 'FAKE_REPORT_CHARS', 'RELAY_MAX_WAKES', 'RELAY_TEST_SESSION_GONE', 'FAKE_AUTH_TOUCH']) delete process.env[k];
   fs.mkdirSync(process.env.FAKE_STATE, { recursive: true });
   fs.mkdirSync(process.env.RELAY_HUB, { recursive: true });
   const project = path.join(root, 'project');
@@ -201,4 +201,75 @@ test('a runner whose wake time already passed when it starts wakes the job itsel
   assert.match(w.text, /DONE/);
   assert.equal(jobs.read(id).handovers || 0, 0);
   assert.equal(count(logOf(jobs, id), /waking: 1/), 1);
+});
+
+// A runner that outlived the user's login session (the user logged out and in again: core/login-session.js) cannot
+// read the keychain, nor can any runner it starts. It leaves the parked job to a runner the Relay app starts.
+test('a runner that outlived its login session leaves the wake to a fresh runner, at most 3 times in a row', async (t) => {
+  t.after(() => { delete process.env.RELAY_TEST_SESSION_GONE; });
+  const s = sandbox({ w1: ['park:5', 'ok'] }, { minuteMs: 60000 });
+  const jobs = require(`${REPO}/src/core/jobs`);
+  const id = jobId((await s.toolCall('relay_start', { task: 'x', cwd: s.project })).text);
+  assert.match((await s.toolCall('relay_wait', { job_ids: [id], timeout_sec: WAIT_SEC })).text, /PARKED/);
+  let pid = jobs.read(id).pid;
+  process.kill(pid, 'SIGKILL');
+  await until(() => !alive(pid));
+  jobs.update(id, (cur) => ({ ...cur, wakeAt: Date.now() - 1000 }));
+
+  process.env.RELAY_TEST_SESSION_GONE = '1'; // runners started now are cut off from the session
+  for (let n = 1; n <= 3; n++) {
+    // the Relay app's reviver (a tool call would do it too, possibly twice in one call: its job view revives as well)
+    assert.ok(jobs.reviveOne(jobs.read(id), process.env, { by: 'test' }), 'revived');
+    pid = jobs.read(id).pid;
+    await until(() => !alive(pid));
+    const left = jobs.read(id);
+    assert.equal(left.state, 'parked');
+    assert.equal(left.sessionLost.count, n);
+    assert.equal(left.wakes || 0, 0);
+  }
+  assert.equal(s.invocations().length, 1, 'no model call from a dead session');
+  assert.equal(count(logOf(jobs, id), /leaving the job to a fresh runner/), 3);
+  assert.equal(jobs.read(id).handovers || 0, 0, 'it never starts a runner of its own');
+
+  // a fourth in a row: whoever revives it is cut off too, so the runner carries on as before
+  const w = await s.toolCall('relay_wait', { job_ids: [id], timeout_sec: WAIT_SEC });
+  assert.match(w.text, /DONE/, w.text);
+  assert.match(logOf(jobs, id), /already left 3 times in a row: carrying on here/);
+  assert.equal(count(logOf(jobs, id), /waking: 1/), 1);
+});
+
+test('a check that cannot log in because its runner outlived the session marks no account and wakes again on a fresh runner', async (t) => {
+  t.after(() => { delete process.env.RELAY_TEST_SESSION_GONE; delete process.env.FAKE_AUTH_TOUCH; });
+  const s = sandbox({ w1: ['park:5', 'auth', 'ok'] }, { minuteMs: 60000 });
+  const jobs = require(`${REPO}/src/core/jobs`);
+  const id = jobId((await s.toolCall('relay_start', { task: 'x', cwd: s.project })).text);
+  assert.match((await s.toolCall('relay_wait', { job_ids: [id], timeout_sec: WAIT_SEC })).text, /PARKED/);
+  let pid = jobs.read(id).pid;
+  process.kill(pid, 'SIGKILL');
+  await until(() => !alive(pid));
+  jobs.update(id, (cur) => ({ ...cur, wakeAt: Date.now() - 1000 }));
+
+  // the session goes away during the check: the fake Claude Code says "Not logged in" and the file appears
+  const gone = path.join(s.root, 'session-gone');
+  Object.assign(process.env, { RELAY_TEST_SESSION_GONE: gone, FAKE_AUTH_TOUCH: gone });
+  assert.ok(jobs.reviveOne(jobs.read(id), process.env, { by: 'test' }), 'revived');
+  pid = jobs.read(id).pid;
+  await until(() => !alive(pid));
+  const left = jobs.read(id);
+  assert.equal(left.state, 'parked', left.lastLine);
+  assert.equal(left.wakes, 0, 'the failed check does not count as a wake');
+  assert.ok(left.wakeAt <= Date.now());
+  assert.equal(left.sessionLost.count, 1);
+  assert.equal(left.authFailures, undefined);
+  assert.equal(s.store.get('w1').needsLogin, false);
+  assert.equal(s.invocations().length, 2);
+
+  fs.rmSync(gone); // the Relay app's runner lives in the new session
+  const w = await s.toolCall('relay_wait', { job_ids: [id], timeout_sec: WAIT_SEC });
+  assert.match(w.text, /DONE/, w.text);
+  const done = jobs.read(id);
+  assert.equal(done.wakes, 1);
+  assert.equal(done.sessionLost, null);
+  assert.equal(s.invocations().length, 3);
+  assert.equal(s.store.get('w1').needsLogin, false);
 });

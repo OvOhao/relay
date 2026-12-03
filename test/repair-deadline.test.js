@@ -198,16 +198,19 @@ test('shouldRun: no follow-up after a job that never really ran', () => {
 
 test('relay_start with then: "No usable account" keeps the pair queued; the follow-up starts only after the first job really ran', async () => {
   const s = sandbox({ w1: ['auth', 'ok', 'ok'] });
+  const signedOut = path.join(process.env.FAKE_STATE, 'signed-out');
+  fs.writeFileSync(signedOut, 'w1'); // really signed out: its login status says so too, so the account gets marked
   process.env.RELAY_PARK_MINUTE_MS = '200'; // the retry comes 5 "minutes" later: 1 s
   const st = await toolCall('relay_start', { task: 'build', cwd: s.project, then: { task: 'Analyse it.' } });
   const id = jobId(st.text);
-  const rec = await until(() => { const j = jobs().read(id); return j && j.notStarted ? j : null; });
+  const rec = await until(() => { const j = jobs().read(id); return j && j.notStarted ? j : null; }, T.ms(60000));
   assert.ok(rec, 'the record says it did not start');
   assert.equal(rec.state, 'queued');
   assert.match(rec.notStarted.why, /no_account/);
   assert.equal(rec.followUp, undefined, 'no follow-up yet');
   const poll = await toolCall('relay_poll', { job_ids: [id] });
   assert.match(poll.text, /not started yet \(no_account\)/);
+  fs.unlinkSync(signedOut);
   s.store.update('w1', { needsLogin: false });
   const w = await toolCall('relay_wait', { job_ids: [id], timeout_sec: WAIT_SEC });
   assert.match(w.text, /All 1 job finished/, w.text);
@@ -221,12 +224,15 @@ test('relay_start with then: "No usable account" keeps the pair queued; the foll
 
 test('relay_start with then: a retry while the only account still needs a login keeps the pair queued (the follow-up\'s re-check does not fail it)', async () => {
   const s = sandbox({ w1: ['auth', 'ok', 'ok'] });
+  const signedOut = path.join(process.env.FAKE_STATE, 'signed-out');
+  fs.writeFileSync(signedOut, 'w1'); // really signed out: its login status says so too, so the account gets marked
   process.env.RELAY_PARK_MINUTE_MS = '200'; // a retry every 5 "minutes": 1 s
   const id = jobId((await toolCall('relay_start', { task: 'build', cwd: s.project, then: { task: 'Analyse it.' } })).text);
   // the account stays signed out until the job has tried again at least once without it
   const rec = await until(() => { const j = jobs().read(id); return j && j.notStarted && j.notStarted.tries >= 2 ? j : (j && jobs().FINISHED.has(j.state) ? j : null); }, T.ms(60000));
   assert.equal(rec.state, 'queued', `still queued after a retry with no account: ${rec.state} ${rec.report || ''}`);
   assert.doesNotMatch(String(rec.lastLine || ''), /refused/);
+  fs.unlinkSync(signedOut);
   s.store.update('w1', { needsLogin: false });
   const w = await toolCall('relay_wait', { job_ids: [id], timeout_sec: WAIT_SEC });
   assert.match(w.text, /All 1 job finished/, w.text);
