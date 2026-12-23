@@ -59,7 +59,7 @@ const { until } = T; // condition waits with generous, scaled ceilings
 const alive = (pid) => { try { process.kill(pid, 0); return true; } catch { return false; } };
 // A process whose command line looks like a job's runner (ps shows "job-runner" and the id), doing nothing: a stuck one.
 function fakeRunner(id) {
-  const c = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)', 'job-runner', id], { stdio: 'ignore', detached: true });
+  const c = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)', 'job-runner.js', id], { stdio: 'ignore', detached: true });
   c.unref();
   return c.pid;
 }
@@ -104,7 +104,7 @@ test('every wake records when it was due, when it woke and how late, in the job 
   assert.ok(fs.readFileSync(jobs.logFile(id), 'utf8').match(/waking: 1 on w1 code \w+ due \S+, late \d+ s/));
 });
 
-test('a runner that was stopped (as by the computer sleeping) notices the clock jump, logs it and keeps it; the late wake shows how late', async () => {
+test('a runner that was stopped (as by the computer sleeping) notices the clock jump, logs it and keeps it; the late wake shows how late', { skip: process.platform === 'win32' && 'Windows has no SIGSTOP or SIGCONT' }, async () => {
   const s = sandbox({ w1: ['park:5', 'ok'] }, { minuteMs: 1000 });
   process.env.RELAY_CLOCK_JUMP_MS = '1000';
   const jobs = require(`${SRC}/core/jobs`);
@@ -202,7 +202,7 @@ test('revive from a Relay call: a parked job whose runner is gone, and one whose
   for (const j of [gone, stuck]) await until(() => ['done', 'failed'].includes(jobs.read(j).state));
 });
 
-test('Settings › preventSleepForWakes: caffeinate -i -s -w <runner> from preventSleepMinutes before the wake and during the check; off by default', async () => {
+test('Settings › preventSleepForWakes: caffeinate -i -s -w <runner> from preventSleepMinutes before the wake and during the check; off by default', { skip: process.platform === 'win32' && 'caffeinate is a macOS-only sleep assertion' }, async () => {
   const caf = path.join(fs.realpathSync(os.tmpdir()), `relay-fake-caffeinate-${process.pid}.js`);
   const callsFile = path.join(fs.realpathSync(os.tmpdir()), `relay-fake-caffeinate-${process.pid}.log`);
   fs.writeFileSync(caf, `#!${process.execPath}\nrequire('fs').appendFileSync(${JSON.stringify(callsFile)}, JSON.stringify(process.argv.slice(2)) + '\\n');\nsetInterval(() => {}, 1000);\n`);

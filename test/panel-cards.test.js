@@ -226,6 +226,83 @@ test('live jobs occupy slots once, parked checks and targeted queue entries have
   assert.match(run('setLang("en"); statusLine(acctOf("worker")).textContent'), /1 running · 1 parked · 1 queued \/ cap 3/);
 });
 
+test('a pinned quota wait shows the account and one short local time, keeping the ISO time for leaders', () => {
+  const { run, context } = panel();
+  const until = new Date().setHours(11, 30, 0, 0) / 1000;
+  const dana = { name: 'dana', label: 'dana@example.com', status: 'limited', blockedUntil: until };
+  const reason = require('../src/core/engine').pinWaitReason('dana', [dana], until - 3600, false);
+  const iso = new Date(until * 1000).toISOString();
+  assert.equal(reason, 'waiting for dana — limited until ' + iso);
+  context.accounts = [dana, { name: 'casey', status: 'ready' }];
+  context.job = { status: 'waiting', pinnedAccount: 'dana', waitingUntil: until, waitReason: reason,
+    lastLine: 'Waiting for a worker: ' + reason + '.', title: 'Proofread the guide' };
+  run('S.accounts = accounts');
+  for (const [lang, label] of [['en', 'Waiting for dana · back 11:30 AM'], ['zh', '等待 dana · 11:30 恢复额度']]) {
+    run(`setLang('${lang}')`);
+    assert.equal(run('resetView(job).text'), label);
+    assert.equal(run('resetView({ ...job, waitingUntil: null }).text'), label, 'live run has only the ISO reason');
+    assert.equal(run('resetView({ status: job.status, lastLine: job.lastLine }).text'), label, 'only progress text is available');
+    assert.equal(run('resetView({ ...job, waitReason: "", lastLine: "" }).text'), label, 'queue fields suffice');
+    const card = run('runCard(job)');
+    assert.ok(card.textContent.includes(label));
+    assert.doesNotMatch(card.textContent, /Starting|正在启动|All accounts|所有账号|limited until|Waiting for a worker|\d{4}-\d\d-\d\dT/);
+    assert.equal(card.children.find(c => c.className === 'job-meta').children.at(-1).attrs['data-cd'], until);
+  }
+  assert.equal(context.job.waitReason, reason);
+  assert.doesNotMatch(run('workerControls({ ...accounts[0], worker: true }).textContent'), /恢复/);
+});
+
+test('only a pool-wide reset says all accounts are recharging, and a folder wait keeps its own reason', () => {
+  const { run, context } = panel();
+  context.job = { status: 'waiting', waitingUntil: Date.now() / 1000 + 3600 };
+  run('S.accounts = [{ status: "limited" }, { status: "limited" }]');
+  assert.match(run('runCard(job).textContent'), /All accounts are recharging/);
+  assert.match(run('takeoverCard(job).textContent'), /All accounts are recharging/);
+  run('S.accounts[1].status = "ready"');
+  assert.match(run('resetView(job).text'), /^Waiting for quota/);
+  assert.doesNotMatch(run('takeoverCard(job).textContent'), /All accounts|Starting/);
+  const locked = run('runCard({ ...job, folderPos: 1, lastLine: "Waiting for another worker changing the same files…" }).textContent');
+  assert.match(locked, /same files/);
+  assert.doesNotMatch(locked, /quota|Starting/);
+  assert.match(run('runCard({ status: "running" }).textContent'), /Starting/);
+});
+
+test('Recent reserves the row for the title, project and age and keeps the full account in the tooltip', () => {
+  const { run, context } = panel();
+  const title = 'Load product images faster';
+  const email = 'long-account-name@example.com';
+  context.recent = [{ title, account: email, project: 'web-shop', ok: true, at: Date.now(), flags: ['CHECKS_FAILED'] }];
+  run('S.recent = recent; const item = recentItems()[0]');
+  const view = run('recentView(item)');
+  assert.equal(view.project, 'web-shop');
+  assert.ok(view.tooltip.includes(email));
+  assert.match(view.tooltip, /CHECKS_FAILED/);
+  const row = run('recentRow(item)');
+  assert.equal(row.children.find(c => c.className === 'recent-title').textContent, title);
+  assert.equal(row.children.find(c => c.className === 'recent-meta').textContent, view.project);
+  assert.equal(row.attrs.title, view.tooltip);
+  assert.doesNotMatch(row.textContent, /long-account/);
+  assert.equal(run('recentView({ ...item, title: item.project }).project'), '');
+});
+
+test('leader settings use the panel controls and translated labels, including inbox and job details', () => {
+  const { run } = panel();
+  run(`S.leaders = [{ name: 'editor', provider: 'google', unread: 2 }];
+    S.inboxName = S.jobsName = 'editor'; S.inboxMessages = [];
+    S.leaderJobs = [{ ownerLeader: 'editor', state: 'queued', title: 'Build' }]`);
+  const group = () => run('settingsView()[1].children[0].children.find(g => g.attrs["aria-labelledby"] === "g-leaders")');
+  assert.match(group().textContent, /Leaders.*Never connected.*Inbox \(2\).*Jobs.*Remove.*Empty.*Queued.*Add leader/);
+  run('setLang("zh")');
+  const section = group();
+  assert.match(section.textContent, /领队.*尚未连接.*收件箱（2）.*任务.*移除.*暂无消息.*排队中.*添加领队/);
+  const [name, provider, add] = section.children.at(-1).children;
+  assert.equal(name.attrs.placeholder, '领队名称');
+  assert.equal(name.attrs.type, 'text');
+  assert.equal(provider.attrs['aria-label'], '服务商');
+  assert.deepEqual(provider.children.map(c => c.attrs.value), ['google', 'openai', 'anthropic']);
+  for (const button of [...section.children[1].children[1].children, add]) assert.match(button.className, /\bbtn\b/);
+});
+
 test('desktop leaders, other leaders, workers in registry order, then Codex workers', () => {
   const { run, context } = panel();
   const names = ['z-worker', 'cx2', 'other', 'desktop', 'a-worker', 'cx1'];
@@ -268,6 +345,30 @@ test('Codex cards offer effort next to model and send the selected level or rese
   assert.doesNotMatch(run("accountCard({ ...S.accounts[0], provider: 'claude' }).textContent"), /思考强度/);
 });
 
+test('a healthy Codex card keeps sign-in in its menu; one that needs a sign-in shows the buttons', async () => {
+  const { run, context } = panel();
+  const cx = { name: 'cx', label: 'Codex worker', provider: 'codex', status: 'ready' };
+  context.state = { accounts: [cx], effortLevels: require('../src/core/store').EFFORT_LEVELS };
+  run('applyState(state); openMenu = (anchor, items) => { globalThis.items = items; };');
+  const look = (extra) => {
+    context.extra = extra;
+    run('card = { ...S.accounts[0], ...extra }; moreMenu(null, card)');
+    return {
+      card: [...run('accountCard(card).children.at(-1).children')].map(c => c.attrs['data-act']).filter(act => /^codex-/.test(act)),
+      menu: context.items.filter(i => /^(Sign in again|Use device code)$/.test(i.label)).length,
+    };
+  };
+  for (const healthy of [{}, { status: 'limited' }, { codexLogin: { phase: 'signedIn' } }]) assert.deepEqual(look(healthy), { card: [], menu: 2 });
+  for (const broken of [{ status: 'login' }, { codexLogin: { phase: 'failed' } }, { codexLogin: { phase: 'cancelled' } }]) {
+    assert.deepEqual(look(broken), { card: ['codex-signin', 'codex-device'], menu: 0 });
+  }
+  assert.deepEqual(look({ codexLogin: { phase: 'waiting' } }), { card: ['codex-signin', 'codex-cancel'], menu: 0 });
+  look({});
+  run('globalThis.calls = []; codexSignIn = (...args) => calls.push(args);');
+  for (const label of ['Sign in again', 'Use device code']) await context.items.find(i => i.label === label).run();
+  assert.equal(run('JSON.stringify(calls)'), '[["cx",false],["cx",true]]');
+});
+
 test('overview renders task previews, disclosure controls and the decision filter', () => {
   const { run, context } = panel();
   const card = { projectId: 'project', project: 'parser', thread: 'feature-1', title: 'Verify parser',
@@ -287,4 +388,17 @@ test('overview renders task previews, disclosure controls and the decision filte
   assert.match(render(), /D12 · parser.*Verify parser.*Publish the output\?.*已解决/);
   run("ACT['task-filter']({ dataset: { id: 'decision' } }); ACT['task-toggle']({ dataset: { id: 'older' } })");
   assert.match(render(), /Old work/);
+});
+
+test('overdue wakes use the current panel language without changing other flags', () => {
+  const { run, context } = panel();
+  const now = Date.now();
+  const row = { file: '/project/guide.md', cwd: '/project', thread: 'guide', state: 'parked', at: new Date(now).toISOString(), jobs: ['one'] };
+  const records = new Map([['one', { state: 'parked', wakeAt: now - 3600e3, flags: ['CHECKS_FAILED'] }]]);
+  context.card = require('../src/core/leader-overview').panelCard(row, records, now);
+  assert.equal(context.card.status, 'action');
+  assert.deepEqual(context.card.flags, ['CHECKS_FAILED', 'wake_overdue']);
+  run('taskOpen.add(card.id)');
+  assert.match(run('threadCard(card).textContent'), /CHECKS_FAILED WAKE OVERDUE/);
+  assert.match(run('setLang("zh"); threadCard(card).textContent'), /CHECKS_FAILED 唤醒超时/);
 });

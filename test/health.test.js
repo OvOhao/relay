@@ -134,7 +134,7 @@ test('relay_health: one haiku/low job per worker runs the listed commands; resul
     assert.equal(i.effort, 'low');
     assert.equal(i.resume, null);
     for (const t of ['Edit', 'Write']) assert.ok(i.disallowedTools.includes(t), 'no file edits');
-    assert.ok(i.disallowedTools.some((d) => d.startsWith('Read(/') && d.includes(`${path.sep}projects${path.sep}**`)), 'no reading Relay\'s records');
+    assert.ok(i.disallowedTools.includes('Read(/' + require('../src/core/paths').claudePath(path.join(process.env.RELAY_HOME, 'projects', '**')) + ')'), 'no reading Relay\'s records');
     for (const c of CHECKS) assert.equal(i.prompt.includes(`. ${c}`), !(i.account === 'w2' && c === CHECKS[2]), 'every listed command is in the prompt, but no network check in an untrusted folder');
   }
   assert.deepEqual(inv.map((i) => i.account).sort(), ['w1', 'w2']);

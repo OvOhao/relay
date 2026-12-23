@@ -10,7 +10,7 @@ const accounts = require('../src/core/codex-accounts');
 
 test('Codex account login, recovery and model selection', async (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'relay-account-'));
-  t.after(() => fs.rmSync(dir, { recursive: true }));
+  t.after(() => fs.promises.rm(dir, { recursive: true, force: true, maxRetries: 10 }));
   process.env.RELAY_HOME = dir;
   process.env.RELAY_CODEX_CMD = JSON.stringify([process.execPath, path.join(__dirname, 'fake-codex.js')]);
   const acct = { ...store.newAccount('worker', dir), provider: 'codex', needsLogin: true };
@@ -89,7 +89,7 @@ test('`codex login` / `logout` start only from a sign-in you asked for, and in t
   assert.throws(() => cli.loginGuard(['login'], { allowLogin: true, env: {} }), /during a test run/, 'an unset CODEX_HOME is refused');
   for (const args of [['login', 'status'], ['login', '--help'], ['exec', '--json']]) assert.doesNotThrow(() => cli.loginGuard(args, opts(realHome, false)));
   assert.ok(!fs.existsSync(realHome));
-  fs.rmSync(tmpHome, { recursive: true });
+  fs.rmSync(tmpHome, { recursive: true, force: true, maxRetries: 10 });
 });
 
 test('every place that starts a Codex sign-in is the sign-in manager, called by the panel route or the CLI', () => {

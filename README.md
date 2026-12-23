@@ -21,11 +21,24 @@ Your window plans and talks with you. Your other accounts do the heavy lifting.
 
 <table>
 <tr>
-<td width="33%" align="center"><img src="docs/screenshots/overview.png" alt="Overview: this window's account, the running job and recent jobs" width="100%"><br><sub><b>Overview</b> · this window, live jobs, recent work</sub></td>
-<td width="33%" align="center"><img src="docs/screenshots/accounts.png" alt="Accounts: usage bars, reset times and a model per account" width="100%"><br><sub><b>Accounts</b> · 5-hour and weekly usage, a model each</sub></td>
-<td width="33%" align="center"><img src="docs/screenshots/overview-dark.png" alt="The panel in dark mode" width="100%"><br><sub><b>Dark mode</b> · follows macOS</sub></td>
+<td width="50%" align="center" valign="top"><img src="docs/screenshots/overview.png" alt="Overview: the leader account with its weekly and 5-hour usage, two running jobs, one job waiting for an account to reset, and recent jobs" width="100%"><br><sub><b>Overview</b> · this window, live and waiting jobs, recent work</sub></td>
+<td width="50%" align="center" valign="top" rowspan="2"><img src="docs/screenshots/accounts.png" alt="Accounts: the leader, three Claude workers and a Codex worker, each with usage bars; one worker has a parked job and is held to one job by weekly pacing, one is at its 5-hour limit with a queued job" width="100%"><br><sub><b>Accounts</b> · weekly and 5-hour usage, and per worker: tier, job limit, weekly pacing and model</sub></td>
+</tr>
+<tr>
+<td width="50%" align="center" valign="top"><img src="docs/screenshots/tasks.png" alt="Task overview: a card per line of work, one waiting for your decision, two running and one parked until a set time" width="100%"><br><sub><b>Task overview</b> · what is running or parked, and what needs your decision</sub></td>
 </tr>
 </table>
+
+<details>
+<summary>Dark mode and settings</summary>
+<br>
+<table>
+<tr>
+<td width="50%" align="center" valign="top"><img src="docs/screenshots/overview-dark.png" alt="The Overview tab in dark mode" width="100%"><br><sub><b>Dark mode</b> · follows macOS</sub></td>
+<td width="50%" align="center" valign="top"><img src="docs/screenshots/settings.png" alt="Settings: leaders, language, and what Claude may do while taking over" width="100%"><br><sub><b>Settings</b> · leaders, language, permissions</sub></td>
+</tr>
+</table>
+</details>
 
 ## Why
 

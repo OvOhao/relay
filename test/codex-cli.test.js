@@ -21,7 +21,7 @@ function sandbox(t) {
       if (value == null) delete process.env[key];
       else process.env[key] = value;
     }
-    fs.rmSync(root, { recursive: true });
+    return fs.promises.rm(root, { recursive: true, force: true, maxRetries: 10 });
   });
   const first = path.join(root, 'first');
   const second = path.join(root, 'second bin');

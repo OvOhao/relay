@@ -19,6 +19,7 @@ const crypto = require('crypto');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
+const paths = require('./paths');
 
 // Claude Code's folder name for a project (cwd), as in its 2.1.32x code:
 //   k(e)  = e.replace(/[^a-zA-Z0-9]/g, "-")
@@ -36,14 +37,13 @@ function projectFolderName(cwd) {
   return n.length <= NAME_MAX ? n : `${n.slice(0, NAME_MAX)}-${Math.abs(strHash(s)).toString(36)}`;
 }
 // Both the cwd as given and its real path (a symlinked folder): Claude Code names the folder after the cwd it sees.
-function folderNames(cwd) {
-  const forms = [path.resolve(String(cwd))];
-  try { forms.push(fs.realpathSync(String(cwd))); } catch { /* as given */ }
+function folderNames(cwd, platform = paths) {
+  const forms = platform.forms(String(cwd));
   return [...new Set(forms.map(projectFolderName))];
 }
 
 const SID_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,100}$/; // a session id, never a path
-const real = (p) => { try { return fs.realpathSync(p); } catch { return null; } };
+const real = (p) => { try { return paths.expand(fs.realpathSync(p)); } catch { return null; } };
 const statOf = (p) => { try { return fs.statSync(p); } catch { return null; } };
 
 // Every place a copy of the session is: [{ projects (real path), folder, file, size, mtimeMs, dirs: [configDir...] }].
@@ -63,7 +63,9 @@ function locate(sessionId, { cwd, configDirs = [] } = {}) {
   for (const [projects, dirs] of byProjects) {
     let names = [];
     try { names = fs.readdirSync(projects); } catch { continue; }
-    const order = [...want.filter((n) => names.includes(n)), ...names.filter((n) => !want.includes(n))];
+    const actual = new Map(names.map(n => [paths.fold(n), n]));
+    const preferred = new Set(want.map(n => actual.get(paths.fold(n))).filter(Boolean));
+    const order = [...preferred, ...names.filter(n => !preferred.has(n))];
     for (const folder of order) {
       const file = path.join(projects, folder, `${sessionId}.jsonl`);
       const st = statOf(file);
@@ -141,7 +143,7 @@ function carry(configDir, sessionId, { cwd, configDirs = [] } = {}) {
   const srcDir = path.join(src.projects, src.folder, sessionId);
   if (there) {
     // its session folder may still lack files the best copy has (another account wrote it)
-    if (path.join(src.projects, src.folder) !== path.join(targetProjects, names[0]) && statOf(srcDir)) {
+    if (!paths.same(path.join(src.projects, src.folder), path.join(targetProjects, names[0])) && statOf(srcDir)) {
       try { copyFolder(srcDir, path.join(targetProjects, names[0], sessionId)); } catch { /* the transcript is what resume needs */ }
     }
     return { ok: true, copied: false };
@@ -151,7 +153,7 @@ function carry(configDir, sessionId, { cwd, configDirs = [] } = {}) {
     let files = 0;
     for (const name of names) {
       const to = path.join(targetProjects, name, `${sessionId}.jsonl`);
-      if (to === src.file) continue;
+      if (paths.same(to, src.file)) continue;
       copyFileChecked(src.file, to);
       bytes = src.size;
       if (statOf(srcDir)) files += copyFolder(srcDir, path.join(targetProjects, name, sessionId));

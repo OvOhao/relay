@@ -18,7 +18,7 @@ const sessions = require(`${SRC}/core/sessions`);
 
 // w1 and w2 share the hub's projects folder (symlinks, as Relay prepares them); w3 has a real one of its own.
 function sandbox(plan = {}, { cwdName = 'project' } = {}) {
-  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'relay-sessions-test-')));
+  const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'relay-sessions-test-')));
   Object.assign(process.env, {
     RELAY_HOME: path.join(root, 'home'), RELAY_HUB: path.join(root, 'hub'), FAKE_STATE: path.join(root, 'state'),
     FAKE_PLAN: JSON.stringify(plan), RELAY_CLAUDE_CMD: JSON.stringify([process.execPath, FAKE_CLAUDE]),

@@ -31,7 +31,7 @@ function sandbox(t) {
       if (previous[k] === undefined) delete process.env[k];
       else process.env[k] = previous[k];
     }
-    fs.rmSync(root, { recursive: true, force: true });
+    return fs.promises.rm(root, { recursive: true, force: true, maxRetries: 10 });
   });
   const job = (id, extra = {}) => {
     const j = { id, cwd, state: 'done', title: 'Fix parser', ownerLeader: 'claude', provider: 'codex', model: 'm1',

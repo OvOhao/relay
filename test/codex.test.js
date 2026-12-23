@@ -242,7 +242,7 @@ test('sealed Codex keeps only minimal system support, the executable and cwd rea
   assert.equal(s.execs()[1].resume, first.sessionId);
   for (const { args } of [...s.checks(), ...s.execs()]) {
     const profile = args.find(arg => arg.startsWith('permissions='));
-    const reads = [...profile.matchAll(/"([^"]+)"="read"/g)].map(m => m[1]);
+    const reads = [...profile.matchAll(/("(?:[^"\\]|\\.)*")="read"/g)].map(m => JSON.parse(m[1]));
     assert.deepEqual(new Set(reads), new Set([':minimal', cwd, fs.realpathSync(process.execPath)]));
     assert.ok(profile.includes(JSON.stringify(os.homedir()) + '="deny"'));
     assert.ok(profile.includes('network={enabled=false}') && !profile.includes('="write"'));
@@ -253,7 +253,7 @@ test('sealed Codex keeps only minimal system support, the executable and cwd rea
   }
   const external = path.join(s.root, 'old-transcript');
   const resume = codexBackend().buildArgs({ ...req, model: 'gpt-test', sessionId: first.sessionId, recoveryPaths: [external] });
-  assert.ok(!resume.some(arg => arg.includes(external)));
+  assert.ok(!resume.some(arg => arg.includes(JSON.stringify(external))));
   const acct = s.store.get('cx1');
   const file = codexBackend().findRollout(acct.configDir, first.sessionId);
   const turns = fs.readFileSync(file, 'utf8').trim().split('\n').map(line => JSON.parse(line));

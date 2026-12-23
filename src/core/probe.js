@@ -16,7 +16,7 @@ const crypto = require('crypto');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
-const { spawn } = require('child_process');
+const { spawnShell, killTree, filesOnly } = require('./shell');
 const store = require('./store');
 const fslock = require('./fslock');
 
@@ -125,7 +125,8 @@ function cleanProjectProbe(raw) {
 }
 // The probe a park uses, or { off, why } (no probe: the timer alone). park: parseParkLine's park; config: the
 // project's config (core/project.js, with watchProbe); summaryRunIds: the worker's relay-summary run_ids.
-function resolve({ park, config, summaryRunIds = [], cwd }) {
+function resolve({ park, config, summaryRunIds = [], job }, windows = process.platform === 'win32') {
+  if (filesOnly(job, windows)) return { off: true, refused: true, why: 'Windows cannot enforce the job’s file restrictions on a watch probe. Using the timer only' };
   const pp = (config && config.watchProbe) || null;
   const runIds = cleanIds([...(park.runs || []), ...summaryRunIds]);
   const fill = (cmd) => cmd.replace(/\{run_ids_csv\}/g, runIds.map(shq).join(',')).replace(/\{run_ids\}/g, runIds.map(shq).join(' '));
@@ -161,23 +162,25 @@ function profile({ root, home, writePaths }) {
   return `(version 1)\n(allow default)\n(deny file-write* ${deny})\n${allow ? `(allow file-write* ${allow})\n` : ''}`;
 }
 // Runs the probe once. Resolves { exit, out, ms, failed } (failed: why it does not count as a reading, else null).
-function run(spec, { cwd, root = cwd, signal = null } = {}) {
+function run(spec, { cwd, root = cwd, signal = null, job } = {}) {
   return new Promise((resolveRun) => {
-    const why = refusal(spec.cmd);
+    // A job parked by an older version may already have a probe.
+    const why = filesOnly(job) ? 'watch commands cannot enforce file isolation on Windows' : refusal(spec.cmd);
     if (why) return resolveRun({ exit: null, out: '', ms: 0, failed: `refused: ${why}` });
     const t0 = Date.now();
     const env = { ...process.env, RELAY_PROBE: '1', RELAY_RUN_IDS: (spec.runIds || []).join(' ') };
     delete env.ELECTRON_RUN_AS_NODE;
     const sb = sandboxPath();
-    const argv = sb ? [sb, ['-p', profile({ root: root || cwd, home: store.home(), writePaths: spec.writePaths }), '/bin/sh', '-c', spec.cmd]] : ['/bin/sh', ['-c', spec.cmd]];
+    const sandbox = sb && { bin: sb, profile: profile({ root: root || cwd, home: store.home(), writePaths: spec.writePaths }) };
     let child;
-    try { child = spawn(argv[0], argv[1], { cwd, env, stdio: ['ignore', 'pipe', 'pipe'], detached: process.platform !== 'win32' }); } catch (e) { return resolveRun({ exit: null, out: '', ms: 0, failed: `could not start: ${e.message}` }); }
+    try { child = spawnShell(spec.cmd, { cwd, env, sandbox }); } catch (e) { return resolveRun({ exit: null, out: '', ms: 0, failed: `could not start: ${e.message}` }); }
     let out = '';
     let size = 0;
     let failed = null;
     const stop = (reason) => {
-      if (!failed) failed = reason;
-      try { process.kill(-child.pid, 'SIGKILL'); } catch { try { child.kill('SIGKILL'); } catch { /* gone */ } }
+      if (failed) return;
+      failed = reason;
+      killTree(child, 'SIGKILL');
     };
     const take = (d) => {
       size += d.length;

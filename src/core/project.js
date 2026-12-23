@@ -22,8 +22,9 @@ const CHECK_TAIL_LINES = 20;
 const MAX_EACH_RUNS = 50;
 const EXPAND_MAX = 200000; // expandPattern: files a protected pattern may cover at most
 
-const toSlash = (p) => String(p).split(path.sep).join('/');
-const inside = (p, root) => { const a = path.resolve(p); const r = path.resolve(root); return a === r || a.startsWith(r + path.sep); };
+const paths = require('./paths');
+const { spawnShell, killTree } = require('./shell');
+const { slash: toSlash, within: inside, cwdForm, absRule, pathRules, relative: relTo } = paths;
 const clip = (s, n) => (String(s).length > n ? `${String(s).slice(0, n - 1)}…` : String(s));
 
 // ---- path patterns ----
@@ -56,7 +57,7 @@ function globRe(pattern) {
     else if ('\\^$+.()|{}[]'.includes(c)) re += `\\${c}`;
     else re += c;
   }
-  return new RegExp(`^${re}$`);
+  return new RegExp(`^${re}$`, paths.windows ? 'i' : '');
 }
 const reCache = new Map();
 const reFor = (p) => { if (!reCache.has(p)) reCache.set(p, globRe(p)); return reCache.get(p); };
@@ -65,7 +66,9 @@ const reFor = (p) => { if (!reCache.has(p)) reCache.set(p, globRe(p)); return re
 function matchPath(pattern, rel) {
   const r = toSlash(rel).replace(/^\.\//, '').replace(/\/+$/, '');
   if (!r || r === '..' || r.startsWith('../')) return false;
-  const re = reFor(pattern);
+  // path.relative returns an absolute path for a different Windows drive.
+  if (paths.windows && path.isAbsolute(r) && !path.isAbsolute(pattern)) return false;
+  const re = reFor(toSlash(pattern));
   if (re.test(r)) return true;
   const segs = r.split('/');
   for (let k = 1; k < segs.length; k++) if (re.test(segs.slice(0, k).join('/'))) return true;
@@ -137,10 +140,11 @@ function hiddenPaths(base, pattern) {
 // Widening only ever denies more, and never to the filesystem root, a glob, or a folder that is or contains a `keep`
 // path (the job's folder, its own Claude project folder whose new session folder must stay readable): when nothing
 // can be widened any more the list stays over budget.
-function compactDenies(paths, { max = DENY_MAX, keep = [] } = {}) {
-  const entries = new Set(paths);
+function compactDenies(input, { max = DENY_MAX, keep = [], platform = paths } = {}) {
+  const { api: path, within: inside } = platform;
+  const entries = new Set(platform.windows ? input.map(p => platform.expand(path.normalize(p))) : input);
   const kept = keep.filter(Boolean).map((k) => path.resolve(k));
-  const widenable = (d) => path.dirname(d) !== d && !hasGlob(d) && !kept.some((k) => k === d || k.startsWith(d + path.sep));
+  const widenable = (d) => path.dirname(d) !== d && !hasGlob(d) && !kept.some((k) => inside(k, d));
   function covered(p) {
     for (let d = path.dirname(p); d !== p; p = d, d = path.dirname(d)) if (entries.has(d)) return true;
     return false;
@@ -328,7 +332,7 @@ function loadConfig(cwd, { sealed = false } = {}) {
 function rulesPrompt(config) {
   const r = config && config.rules;
   if (!r || r.missing) return '';
-  const where = toSlash(path.relative(config.root, r.file));
+  const where = relTo(config.root, r.file);
   return [
     `Project rules for this folder (from ${where}; Relay adds them to every worker's instructions in this project, follow them):`,
     '',
@@ -346,12 +350,12 @@ function isolatedHideFor(config, cwd) {
   const root = path.resolve(config.root);
   const here = path.resolve(cwd);
   for (const p of config.isolatedHide) {
-    if (here === root) { out.inCwd.push(p); continue; }
+    if (paths.same(here, root)) { out.inCwd.push(p); continue; }
     const lp = literalPrefix(p);
     const absLp = path.join(root, lp);
     const rest = p.split('/').slice(lp ? lp.split('/').length : 0);
     if (inside(absLp, here)) { // its fixed part is cwd or inside it
-      const rel = [toSlash(path.relative(here, absLp)), ...rest].filter(Boolean).join('/');
+      const rel = [relTo(here, absLp), ...rest].filter(Boolean).join('/');
       if (rel) out.inCwd.push(rel); else out.outside.push(p);
     } else {
       out.outside.push(p);
@@ -391,9 +395,8 @@ function gitDataDirs(cwd) {
 // than 200 characters is cut there and gets "-<hash>" (Claude Code 2.1.32x). Both cwd as given and its real path.
 const CC_NAME_MAX = 200;
 const ccProjectName = (p) => String(p).replace(/[^a-zA-Z0-9]/g, '-');
-function isOwnProjectFolder(name, cwd) {
-  const forms = [path.resolve(cwd)];
-  try { forms.push(fs.realpathSync(cwd)); } catch { /* as given */ }
+function isOwnProjectFolder(name, cwd, platform = paths) {
+  const forms = platform.forms(cwd);
   const n = String(name).toLowerCase();
   return forms.map((f) => ccProjectName(f).toLowerCase()).some((o) => n === o || (o.length > CC_NAME_MAX && n.startsWith(`${o.slice(0, CC_NAME_MAX)}-`)));
 }
@@ -402,8 +405,7 @@ function isOwnProjectFolder(name, cwd) {
 // over allow rules, so other sessions' folders denied by isolationDenies stay denied. Both the account's path and
 // the real one (a symlinked "projects"); a name over 200 characters ends in "-<hash>": matched with "-*".
 function ownToolResultsRules({ cwd, configDirs = [] }) {
-  const forms = [path.resolve(cwd)];
-  try { forms.push(fs.realpathSync(cwd)); } catch { /* as given */ }
+  const forms = paths.forms(cwd);
   const names = [...new Set(forms.map(ccProjectName).map((n) => (n.length > CC_NAME_MAX ? `${n.slice(0, CC_NAME_MAX)}-*` : n)))];
   const out = new Set();
   for (const c of new Set(configDirs.filter(Boolean).map((d) => path.resolve(d)))) {
@@ -435,13 +437,14 @@ function isolationDenies({ cwd, configDirs = [], ownSessions = [] }) {
   const rules = [];
   const abs = [];
   const ownFolders = new Set();
+  const continuing = new Set(ownSessions.map(paths.fold));
   // Use the exact truncated name and hash, as when carrying a session. Keep the new project even before it exists.
   const names = require('./sessions').folderNames(cwd);
   const ownNames = names.map(n => n.toLowerCase());
   const roots = new Set();
   for (const c of configDirs.filter(Boolean)) {
     const projects = path.resolve(c, 'projects');
-    try { roots.add(fs.realpathSync(projects)); } catch { roots.add(projects); }
+    try { roots.add(paths.expand(fs.realpathSync(projects))); } catch { roots.add(paths.expand(projects)); }
   }
   const denyTree = (d) => { rules.push(absRule('Read', path.join(d, '**'))); abs.push(d); };
   for (const d of gitDataDirs(cwd)) { rules.push(absRule('Read', d)); denyTree(d); }
@@ -477,7 +480,7 @@ function isolationDenies({ cwd, configDirs = [], ownSessions = [] }) {
       let sessions = [];
       try { sessions = fs.readdirSync(dir, { withFileTypes: true }); } catch { /* none */ }
       for (const session of sessions) {
-        if (session.isDirectory() && session.name !== 'memory' && !ownSessions.includes(session.name)) {
+        if (session.isDirectory() && session.name !== 'memory' && !continuing.has(paths.fold(session.name))) {
           denyTree(path.join(dir, session.name));
         }
       }
@@ -488,7 +491,6 @@ function isolationDenies({ cwd, configDirs = [], ownSessions = [] }) {
 }
 
 // Root-relative (config patterns) and cwd-relative paths of one absolute path.
-const relTo = (base, abs) => toSlash(path.relative(base, abs));
 const isProtected = (config, abs, { kind = 'changed' } = {}) => {
   if (!config || !config.protected.length) return null;
   const rel = relTo(config.root, abs);
@@ -655,7 +657,7 @@ async function compareSnapshots(cwd, config, before, { log = null } = {}) {
 function diffSnapshots(before, after) {
   if (!before || !after) return [];
   const out = [];
-  const gitInternal = (abs) => abs.split(path.sep).includes('.git');
+  const gitInternal = (abs) => paths.fold(abs).split(path.sep).includes('.git');
   for (const [k, v] of after) {
     if (gitInternal(k)) continue;
     const was = before.get(k);
@@ -685,24 +687,14 @@ function judgeChanges(changes, { cwd, writePaths = null, config = null }) {
 // folders, its write_paths, the folder of its output_file) or to a file its own edit tool calls named (Claude's
 // Edit / Write / MultiEdit / NotebookEdit, Codex's file-change events). The rest are concurrent changes by others.
 
-// p as an absolute path in cwd's own spelling: a worker reports paths under the real path of cwd (macOS: /private/var
-// for /var), Relay's snapshots and scopes use cwd as given.
-function cwdForm(cwd, p) {
-  const abs = path.resolve(cwd, String(p));
-  let real = cwd;
-  try { real = fs.realpathSync(cwd); } catch { /* as given */ }
-  if (real !== path.resolve(cwd) && (abs === real || abs.startsWith(real + path.sep))) return path.join(path.resolve(cwd), abs.slice(real.length));
-  return abs;
-}
-
 // The job's own area, or null when it names none (no scope, write_paths or output_file: the whole folder is its own).
 // An output_file directly in cwd adds only that file (its folder would be the whole folder).
 function ownArea({ cwd, scopes = null, writePaths = null, outputFile = '' }) {
   const root = path.resolve(cwd);
-  const folders = (scopes || []).map((s) => path.resolve(cwd, s)).filter((s) => s !== root);
+  const folders = (scopes || []).map(s => cwdForm(cwd, s)).filter(s => !paths.same(s, root));
   if (outputFile) {
     const f = path.resolve(cwd, outputFile);
-    folders.push(path.dirname(f) === root ? f : path.dirname(f));
+    folders.push(paths.same(path.dirname(f), root) ? f : path.dirname(f));
   }
   const patterns = (writePaths || []).filter(Boolean);
   return folders.length || patterns.length ? { cwd: root, folders, patterns } : null;
@@ -731,16 +723,9 @@ function attributeChanges(changes, { area = null, own = new Set() } = {}) {
   if (!area) return { mine: [...changes], others: [] };
   const mine = [];
   const others = [];
-  for (const c of changes) (own.has(c.abs) || inArea(area, c.abs) ? mine : others).push(c);
+  const edited = paths.fileMatcher(own);
+  for (const c of changes) (edited(c.abs) || inArea(area, c.abs) ? mine : others).push(c);
   return { mine, others };
-}
-
-// ---- Claude Code permission rules ----
-// Absolute-path rules ("//abs/path"): a rule's meaning then does not depend on where Claude Code thinks the project is.
-const absRule = (tool, abs) => `${tool}(/${toSlash(abs)})`;
-function pathRules(tool, base, pattern) {
-  const abs = path.join(base, pattern);
-  return pattern.endsWith('**') ? [absRule(tool, abs)] : [absRule(tool, abs), absRule(tool, `${abs}/**`)];
 }
 
 // ---- after the run: post checks ----
@@ -753,7 +738,7 @@ function runShell(cmd, { cwd, timeoutSec }) {
     let out = '';
     let child;
     try {
-      child = spawn(cmd, { cwd, shell: true, windowsHide: true, detached: process.platform !== 'win32', stdio: ['ignore', 'pipe', 'pipe'] });
+      child = spawnShell(cmd, { cwd });
     } catch (e) {
       return resolve({ code: -1, timedOut: false, out: e.message, ms: 0 });
     }
@@ -763,7 +748,7 @@ function runShell(cmd, { cwd, timeoutSec }) {
     child.stderr.on('data', keep);
     const timer = setTimeout(() => {
       timedOut = true;
-      try { if (process.platform !== 'win32') process.kill(-child.pid, 'SIGKILL'); else child.kill('SIGKILL'); } catch { try { child.kill('SIGKILL'); } catch { /* gone */ } }
+      killTree(child, 'SIGKILL');
     }, timeoutSec * 1000);
     child.on('error', (e) => { clearTimeout(timer); resolve({ code: -1, timedOut, out: `${out}${e.message}`, ms: Date.now() - t0 }); });
     child.on('close', (code) => { clearTimeout(timer); resolve({ code: timedOut ? null : code, timedOut, out, ms: Date.now() - t0 }); });
@@ -999,12 +984,12 @@ function scanBreach(tools, { cwd, hidePaths }) {
     let what = '';
     for (const k of PATH_KEYS) {
       if (typeof input[k] !== 'string' || !input[k]) continue;
-      const abs = path.resolve(cwd, input[k]);
+      const abs = cwdForm(cwd, input[k]);
       hit = hits(abs);
       if (hit) { what = input[k]; break; }
     }
     if (!hit && typeof input.pattern === 'string' && /^(Glob|Grep)$/.test(t.name)) {
-      const base = typeof input.path === 'string' && input.path ? path.resolve(cwd, input.path) : cwd;
+      const base = typeof input.path === 'string' && input.path ? cwdForm(cwd, input.path) : cwd;
       const pat = input.pattern;
       if (t.name === 'Glob') {
         const lit = literalPrefix(pat.replace(/\\/g, '/'));
@@ -1017,14 +1002,15 @@ function scanBreach(tools, { cwd, hidePaths }) {
     }
     if (!hit && typeof input.command === 'string' && input.command) {
       const cmd = withoutExclusions(input.command);
+      const normalized = paths.fold(toSlash(cmd));
       for (const p of hidePaths) {
         const lit = hasGlob(p) ? '' : p;
-        if (lit && (cmd.includes(lit) || cmd.includes(path.join(cwd, lit)))) { hit = p; what = clip(input.command, 200); break; }
+        if (lit && (normalized.includes(paths.fold(toSlash(lit))) || normalized.includes(paths.fold(toSlash(path.join(cwd, lit)))))) { hit = p; what = clip(input.command, 200); break; }
       }
       if (!hit) {
         for (const w of cmd.split(/[\s;|&<>()`$"']+/).filter(Boolean)) {
-          if (!/[/.]/.test(w) || /^-/.test(w)) continue;
-          const h = hits(path.resolve(cwd, w));
+          if (!/[\\/.]/.test(w) || /^-/.test(w)) continue;
+          const h = hits(cwdForm(cwd, w));
           if (h) { hit = h; what = clip(input.command, 200); break; }
         }
       }
@@ -1042,7 +1028,7 @@ function checkOutputFile(cwd, raw, { overwrite = false, config = null, skipExist
   const c = cleanPattern(raw, 'output_file');
   if (c.error) return { error: c.error };
   if (hasGlob(c.pattern)) return { error: `output_file must be one file, not a pattern (got: ${clip(raw, 80)}).` };
-  if (c.pattern.split('/').includes('.git')) return { error: 'output_file may not be inside .git.' };
+  if (paths.fold(c.pattern).split('/').includes('.git')) return { error: 'output_file may not be inside .git.' };
   if (/[\\/]$/.test(String(raw).trim())) return { error: `output_file must name a file, not a folder (got: ${clip(raw, 80)}).` };
   const abs = path.resolve(cwd, c.pattern);
   // A symlinked folder on the way must not lead outside cwd.

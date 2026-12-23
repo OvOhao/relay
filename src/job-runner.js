@@ -97,7 +97,7 @@ function makeProber(start) {
       if (!cur || cur.state !== 'parked' || cur.pid !== process.pid) return { gone: true };
       const spec = cur.probe;
       if (!spec || spec.status !== 'active') { off = true; return null; }
-      const res = await probe.run(spec, { cwd: cur.cwd, root, signal: controller.signal });
+      const res = await probe.run(spec, { job: cur, cwd: cur.cwd, root, signal: controller.signal });
       if (controller.signal.aborted) return null;
       const at = Date.now();
       nextAt = at + spec.intervalMs;

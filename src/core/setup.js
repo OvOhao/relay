@@ -7,6 +7,8 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const store = require('./store');
+const { slash } = require('./paths');
+const { bashHook } = require('./shell');
 const fslock = require('./fslock');
 
 const SHARED_DIRS = ['projects', 'skills', 'plugins', 'agents', 'commands'];
@@ -50,7 +52,7 @@ function hookRuntime() {
 const GUARD_MARK = 'relay-guard';
 const guardHook = () => ({
   matcher: 'Bash',
-  hooks: [{ type: 'command', timeout: 10, command: `ELECTRON_RUN_AS_NODE=1 "${hookRuntime()}" "${GUARD}" # ${GUARD_MARK}` }],
+  hooks: [{ ...bashHook(`ELECTRON_RUN_AS_NODE=1 "${slash(hookRuntime())}" "${slash(GUARD)}" # ${GUARD_MARK}`), timeout: 10 }],
 });
 
 function workerSettings() {

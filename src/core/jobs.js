@@ -22,6 +22,8 @@ const path = require('path');
 const { spawn, execFileSync } = require('child_process');
 const store = require('./store');
 const fslock = require('./fslock');
+const paths = require('./paths');
+const { windowsRunner } = require('./shell');
 const memory = require('./memory');
 const park = require('./park');
 
@@ -186,7 +188,8 @@ function list() {
 // parked jobs, so both go through the two readers below instead of list().
 //
 // Records are only ever written by an atomic rename (fslock.writeJson), so a change shows in the file's mtime and
-// size, and in the folder's mtime. A reader keeps what it parsed per file and re-reads a file only when it changed.
+// size, and in the folder's mtime. Windows can reuse timestamps across several atomic replacements.
+// There, stat records on each scan and compare the file id too. Unchanged records still cost no parses.
 
 // The fields the tray app uses; the heavy ones (report, checks, commands, history, violations, the request) are left out.
 const LIGHT_KEYS = ['id', 'provider', 'ownerLeader', 'state', 'account', 'title', 'project', 'cwd', 'createdAt', 'finishedAt', 'parkedAt', 'wakeAt', 'wakes', 'pid',
@@ -210,7 +213,7 @@ function listLight({ now = Date.now() } = {}) {
   if (lightCache.dir !== d) Object.assign(lightCache, { dir: d, dirMtime: -1, at: 0, files: new Map() });
   let dirMtime;
   try { dirMtime = fs.statSync(d).mtimeMs; } catch { lightCache.files.clear(); return []; }
-  if (dirMtime !== lightCache.dirMtime || now - lightCache.at >= LIGHT_RESCAN_MS) {
+  if (process.platform === 'win32' || dirMtime !== lightCache.dirMtime || now - lightCache.at >= LIGHT_RESCAN_MS) {
     let names = [];
     try { names = fs.readdirSync(d).filter((n) => n.endsWith('.json')); } catch { names = []; }
     const seen = new Set();
@@ -221,9 +224,9 @@ function listLight({ now = Date.now() } = {}) {
       let st;
       try { st = fs.statSync(path.join(d, n)); } catch { continue; }
       const had = lightCache.files.get(id);
-      if (had && had.mtimeMs === st.mtimeMs && had.size === st.size) continue;
+      if (had && had.ino === st.ino && had.mtimeMs === st.mtimeMs && had.size === st.size) continue;
       const rec = read(id);
-      if (rec) lightCache.files.set(id, { mtimeMs: st.mtimeMs, size: st.size, rec: lightOf(rec) });
+      if (rec) lightCache.files.set(id, { ino: st.ino, mtimeMs: st.mtimeMs, size: st.size, rec: lightOf(rec) });
     }
     for (const id of lightCache.files.keys()) if (!seen.has(id)) lightCache.files.delete(id);
     lightCache.dirMtime = dirMtime;
@@ -259,7 +262,7 @@ function scanStates({ now = Date.now() } = {}) {
   if (stateCache.dir !== d) Object.assign(stateCache, { dir: d, dirMtime: -1, at: 0, files: new Map(), list: [] });
   let dirMtime;
   try { dirMtime = fs.statSync(d).mtimeMs; } catch { stateCache.files.clear(); stateCache.list = []; return []; }
-  if (dirMtime === stateCache.dirMtime && now - stateCache.at < LIGHT_RESCAN_MS) return stateCache.list;
+  if (process.platform !== 'win32' && dirMtime === stateCache.dirMtime && now - stateCache.at < LIGHT_RESCAN_MS) return stateCache.list;
   let names = [];
   try { names = fs.readdirSync(d).filter((n) => n.endsWith('.json')); } catch { names = []; }
   const out = [];
@@ -272,11 +275,11 @@ function scanStates({ now = Date.now() } = {}) {
     let st;
     try { st = fs.statSync(f); } catch { continue; }
     let had = stateCache.files.get(id);
-    if (!had || had.mtimeMs !== st.mtimeMs || had.size !== st.size) {
+    if (!had || had.ino !== st.ino || had.mtimeMs !== st.mtimeMs || had.size !== st.size) {
       let state = peekState(f);
       if (state === null) { const rec = read(id); state = rec ? String(rec.state || '') : null; }
       if (state === null) continue;
-      had = { id, mtimeMs: st.mtimeMs, size: st.size, state, rec: null };
+      had = { id, ino: st.ino, mtimeMs: st.mtimeMs, size: st.size, state, rec: null };
       stateCache.files.set(id, had);
     }
     out.push(had);
@@ -699,8 +702,10 @@ function reviveOne(job, env = process.env, { by = '', resumedAt = 0 } = {}) {
       if (runnerAlive(cur)) {
         const fresh = Math.max(Number(cur.runnerStartedAt) || 0, Number(cur.handedOverAt) || 0, Number(cur.revivedAt) || 0, Number(resumedAt) || 0);
         if (!(late > overdueGraceMs() && now - fresh > overdueGraceMs())) return null;
-        try { process.kill(cur.pid, 'SIGKILL'); } catch { /* gone meanwhile */ }
-        why = `its runner (pid ${cur.pid}) was alive but had not woken it ${Math.round(late / 60000)} min after the wake time; killed and replaced`;
+        const ours = !paths.windows || windowsRunner(cur.pid, cur.id);
+        if (ours) { try { process.kill(cur.pid, 'SIGKILL'); } catch { /* gone meanwhile */ } }
+        why = ours ? `its runner (pid ${cur.pid}) was alive but had not woken it ${Math.round(late / 60000)} min after the wake time; killed and replaced`
+          : `the overdue runner's identity could not be confirmed. Started a replacement without killing pid ${cur.pid}`;
       } else {
         why = cur.pid ? `its runner (pid ${cur.pid}) was gone` : 'it had no runner';
       }
@@ -770,7 +775,7 @@ function planPark(cur, merged, out, now = Date.now()) {
   // run ids: the park line's runs:, the relay-summary run_ids, and what the project's run_id_pattern finds in the report
   const pattern = config && config.watchProbe ? config.watchProbe.runIdPattern : null;
   const ids = [...(merged.relaySummary && Array.isArray(merged.relaySummary.run_ids) ? merged.relaySummary.run_ids : []), ...probeMod.idsFromText(out.text, pattern)];
-  const r = probeMod.resolve({ park: out.park, config, summaryRunIds: ids, cwd: merged.cwd });
+  const r = probeMod.resolve({ park: out.park, config, summaryRunIds: ids, job: merged });
   // watch: project without any run id: nothing to probe; said in the note and as a Needs action item
   const noRunIds = !!(r.off && /needs run ids/.test(r.why || '') && out.park.watch && /^(project|default)$/i.test(String(out.park.watch).trim()));
   const spec = r.probe || null;
@@ -872,7 +877,7 @@ function wakeNow(ids, { by = '', env = process.env } = {}) {
         if (cur.state !== 'parked') { res = { id, ok: false, why: FINISHED.has(cur.state) ? `already ${cur.state}` : 'not parked: it is running or being checked right now' }; return null; }
         const now = Date.now();
         let replaced = '';
-        if (runnerAlive(cur)) {
+        if (runnerAlive(cur) && (!paths.windows || windowsRunner(cur.pid, cur.id))) {
           try { process.kill(cur.pid, 'SIGKILL'); replaced = ` (its sleeping runner, pid ${cur.pid}, replaced)`; } catch { /* gone meanwhile */ }
         }
         const child = spawnRunner(cur.id, env);
@@ -1111,7 +1116,7 @@ function poll({ job_ids: ids, cwd, detail = 'brief' } = {}) {
   } else {
     if (!cwd || !path.isAbsolute(cwd)) return { text: 'Give job_ids, or cwd (an absolute project folder) to list that project\'s recent jobs.', isError: true };
     const here = path.resolve(cwd);
-    jobs = listLight().filter((j) => j.cwd === here).sort((a, b) => b.createdAt - a.createdAt).slice(0, LIST_LIMIT).map((j) => ({ id: j.id, job: read(j.id) })).filter((x) => x.job);
+    jobs = listLight().filter((j) => j.cwd && paths.same(j.cwd, here)).sort((a, b) => b.createdAt - a.createdAt).slice(0, LIST_LIMIT).map((j) => ({ id: j.id, job: read(j.id) })).filter((x) => x.job);
     if (!jobs.length) return { text: `No background jobs in ${here}.` };
   }
   const runs = memory.listRuns();

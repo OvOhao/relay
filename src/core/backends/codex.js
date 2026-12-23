@@ -47,6 +47,7 @@ const path = require('path');
 const crypto = require('crypto');
 const { spawn: spawnProc, spawnSync } = require('child_process');
 const store = require('../store');
+const paths = require('../paths');
 const { cleanEnv, killTree } = require('../claude');
 const { checkSpawnSize } = require('../spawn-size');
 
@@ -67,6 +68,7 @@ const NET_TEXT = { off: 'off', on: 'on (asked for)', local: 'loopback only' };
 // folder the /usr/bin/git shim runs from.
 let systemReadCache = null;
 function systemReads() {
+  if (paths.windows) return [];
   if (systemReadCache) return systemReadCache;
   const out = ['/System/Library/OpenSSL', '/private/etc', '/private/var/db/timezone', '/usr/share', '/Library/Developer/CommandLineTools'];
   try {
@@ -85,7 +87,7 @@ function extraWritable(p, kind) {
   const h = os.homedir();
   if (inside(h, p)) return false;
   for (const s of [store.home(), path.join(h, '.codex'), path.join(h, '.ssh'), path.join(h, '.claude'), path.join(h, '.config'), path.join(h, 'Library'), path.join(h, '.aws'), path.join(h, '.gnupg')]) if (inside(p, s) || inside(s, p)) return false;
-  if (kind === 'tmp') return /^relay-codex-/.test(path.basename(p)) && [os.tmpdir(), '/tmp', '/private/tmp'].some((t) => inside(p, t) || inside(p, real(t)));
+  if (kind === 'tmp') return /^relay-codex-/.test(path.basename(p)) && (paths.windows ? [os.tmpdir()] : [os.tmpdir(), '/tmp', '/private/tmp']).some((t) => inside(p, t) || inside(p, real(t)));
   return p.split(path.sep).some((seg) => /\.git$/.test(seg)) && ['HEAD', 'objects'].some((n) => fs.existsSync(path.join(p, n)));
 }
 // PATH for a write job's commands: the PATH Codex gets, without the folders under home the sandbox cannot read (a
@@ -224,7 +226,7 @@ function insideTmp(dir) {
   if (!dir) return false;
   const real = (p) => { try { return fs.realpathSync(p); } catch { return path.resolve(p); } };
   const d = real(dir);
-  return [os.tmpdir(), '/tmp'].map(real).some((t) => d === t || d.startsWith(t + path.sep));
+  return (paths.windows ? [os.tmpdir()] : [os.tmpdir(), '/tmp']).map(real).some(t => inside(d, t));
 }
 function loginGuard(args, opts) {
   if (!isLoginCmd(args)) return;
@@ -263,7 +265,7 @@ function env(acct, extra = {}) {
 const prepare = () => {}; // nothing to sync: Relay never writes into a Codex home
 
 // ---- the read-deny profile ----
-const inside = (p, root) => { const a = path.resolve(p); const r = path.resolve(root); return a === r || a.startsWith(r + path.sep); };
+const { within: inside } = paths;
 
 // Folders under $HOME that hold the Codex program itself: it re-executes itself inside the sandbox, so they must stay
 // readable even though $HOME is denied. Only program folders: never $HOME itself, ~/.codex, or Relay's folder.
@@ -301,8 +303,10 @@ function unsafeCwd(cwd) {
 // `hidePaths`: absolute paths inside the job folder the job may not read (hide_paths), denied after the folder itself.
 // `sandbox` (a write job): `write` folders writable, then `readOnly` paths (protected) back to read under them; only
 // paths inside the job folder are ever made writable.
-function profileEntries(cwd, hidePaths = [], sandbox = null, recoveryPaths = []) {
+function profileEntries(cwd, hidePaths = [], sandbox = null, recoveryPaths = [], platform = paths) {
+  const { api: path, within: inside } = platform;
   const h = os.homedir();
+  const relayHome = path.resolve(store.home());
   const e = { ':minimal': 'read' };
   if (sandbox?.sealed) {
     // Re-exec needs the actual binary. An install prefix or a bin folder can also hold user data.
@@ -314,7 +318,7 @@ function profileEntries(cwd, hidePaths = [], sandbox = null, recoveryPaths = [])
     for (const p of systemReads()) e[p] = 'read';
   }
   e[h] = 'deny';
-  e[path.resolve(store.home())] = 'deny'; // Relay's own folder, also when RELAY_HOME is outside home
+  e[relayHome] = 'deny'; // Relay's own folder, also when RELAY_HOME is outside home
   if (!sandbox?.sealed) for (const p of programPaths()) e[p] = 'read';
   if (cwd) e[path.resolve(cwd)] = 'read'; // the job folder, also on resume (no -C there)
   if (cwd && writeMode(sandbox)) {
@@ -329,7 +333,14 @@ function profileEntries(cwd, hidePaths = [], sandbox = null, recoveryPaths = [])
   // nothing in it writable. The rest of home stays denied.
   if (sshMode(sandbox)) e[path.join(h, '.ssh')] = 'read';
   if (!sandbox?.sealed) for (const p of recoveryPaths) e[path.resolve(p)] = 'read';
-  for (const p of hidePaths || []) e[path.resolve(p)] = 'deny';
+  // compactDenies expands Windows 8.3 aliases. Use the profile's native spelling
+  // of each parent for its denies too, even when the hidden file doesn't exist yet.
+  const roots = platform.windows ? [cwd, relayHome, h].filter(Boolean) : [];
+  for (const p of hidePaths || []) {
+    const abs = path.resolve(p);
+    const root = roots.find(r => inside(abs, r));
+    e[root ? path.resolve(root, platform.relative(root, abs)) : abs] = 'deny';
+  }
   return e;
 }
 
@@ -337,8 +348,8 @@ const tomlStr = (s) => JSON.stringify(String(s)); // a JSON string is a valid TO
 // codex-cli 0.177.3 accepts key=value, not a config file path. Named profiles live under CODEX_HOME
 // and exec resume has no --profile. Keep one complete table below Linux's usual 128 KiB per-argument limit.
 const PROFILE_MAX_BYTES = 120 * 1024;
-function profileArgs(cwd, hidePaths = [], sandbox = null, recoveryPaths = []) {
-  const entries = Object.entries(profileEntries(cwd, hidePaths, sandbox, recoveryPaths));
+function profileArgs(cwd, hidePaths = [], sandbox = null, recoveryPaths = [], platform = paths) {
+  const entries = Object.entries(profileEntries(cwd, hidePaths, sandbox, recoveryPaths, platform));
   const fsTable = entries.map(([p, a]) => `${tomlStr(p)}=${tomlStr(a)}`).join(',');
   const name = profileName(sandbox);
   // State the network explicitly for write jobs and sealed jobs (always off).
@@ -688,8 +699,14 @@ const PROBE_FAIL = {
   30: 'a direct connection to the internet worked although the job\'s network is off or loopback only (pass network: true to allow it, or check the Codex CLI version)',
 };
 
-async function preflight(acct, { cwd, sandbox = null, sealed = false } = {}) {
+async function preflight(acct, { cwd, sandbox = null, sealed = false } = {}, platform = process.platform) {
   const bad = (text) => ({ ok: false, code: 'codex_sandbox_unsafe', text: `Codex sandbox check failed, job refused (nothing was started): ${text}` });
+  // The probe verifies POSIX filesystem and network restrictions. Git Bash
+  // cannot verify those for a native Codex process. A test CLI simulates the
+  // whole sandbox subcommand, including its success marker and failure codes.
+  if (platform === 'win32' && !(underTestRun() && process.env.RELAY_CODEX_CMD && codexCmd()[0] === process.execPath && insideTmp(acct.configDir))) {
+    return bad('Relay cannot verify the Codex sandbox on native Windows. Run this job on macOS or Linux.');
+  }
   if (!cwd || !path.isAbsolute(cwd)) return bad('no absolute job folder');
   const unsafe = unsafeCwd(cwd);
   if (unsafe) return bad(`the job folder ${cwd} cannot be used for a Codex job: ${unsafe}.`);
@@ -766,7 +783,8 @@ function verifyRun(acct, sid, { start = null, sinceTurns = 0, sandbox = null, se
   const nm = netMode(sandbox);
   const inRoots = (p) => !!p && roots.some((r) => inside(real(p), r));
   const h = path.resolve(os.homedir());
-  const sealedReads = sealed && profileEntries(real(cwd), [], { sealed: true });
+  const sealedReads = sealed && Object.entries(profileEntries(real(cwd), [], { sealed: true }))
+    .filter(([p, access]) => path.isAbsolute(p) && access === 'read').map(([p]) => p);
   const problems = [];
   turns.forEach((t, i) => {
     if (i < sinceTurns) return;
@@ -778,16 +796,16 @@ function verifyRun(acct, sid, { start = null, sinceTurns = 0, sandbox = null, se
       for (const entry of entries.filter(x => x.access === 'read')) {
         if (entry.path?.type === 'special' && entry.path.value?.kind === 'minimal') continue;
         const p = entry.path?.type === 'path' && entry.path.path;
-        if (p && sealedReads[real(p)] === 'read') continue;
+        if (p && sealedReads.some(allowed => paths.same(allowed, real(p)))) continue;
         // Codex adds its own short-lived executable helper directory to each turn.
-        if (p && /^arg0-[^/]+\/codex-arg0[\w-]+$/.test(path.relative(path.join(acct.configDir, 'tmp'), p).split(path.sep).join('/'))) continue;
+        if (p && /^arg0-[^/]+\/codex-arg0[\w-]+$/.test(paths.relative(path.join(acct.configDir, 'tmp'), p))) continue;
         problems.push(`turn ${i + 1}: unexpected read permission ${p || entry.path?.value?.kind}`);
       }
     }
-    if (!entries.some((x) => x.access === 'deny' && x.path?.type === 'path' && path.resolve(x.path.path) === h)) problems.push(`turn ${i + 1}: home is not denied`);
+    if (!entries.some((x) => x.access === 'deny' && x.path?.type === 'path' && paths.same(x.path.path, h))) problems.push(`turn ${i + 1}: home is not denied`);
     // ~/.ssh readable only for a write job that was given ssh
     const sshDir = path.join(h, '.ssh');
-    if (!sshMode(sandbox) && entries.some((x) => x.access !== 'deny' && x.path?.type === 'path' && path.resolve(x.path.path) === sshDir)) problems.push(`turn ${i + 1}: ~/.ssh readable`);
+    if (!sshMode(sandbox) && entries.some((x) => x.access !== 'deny' && x.path?.type === 'path' && paths.same(x.path.path, sshDir))) problems.push(`turn ${i + 1}: ~/.ssh readable`);
     const writes = entries.filter((x) => x.access === 'write' && !(write && x.path?.type === 'path' && inRoots(x.path.path)));
     if (writes.length) problems.push(`turn ${i + 1}: writable ${writes.map((x) => x.path?.path || x.path?.value?.kind).join(', ')}`);
     const mode = t.sandbox_policy?.type;

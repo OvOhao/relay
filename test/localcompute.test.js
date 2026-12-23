@@ -250,7 +250,9 @@ test('a worker run records its job id and model client pid; a project with local
   fs.mkdirSync(path.join(s.cwd, '.relay'));
   fs.writeFileSync(path.join(s.cwd, '.relay', 'project.json'), JSON.stringify({ local_compute: {} }));
   await runWorker({ task: 'Fix the typo in the README', cwd: s.cwd });
-  assert.match(runs().at(-1).appendSystem, /Run experiments and heavy computation on servers, not on this machine; Relay flags sustained local compute\./);
+  assert.match(runs().at(-1).appendSystem, process.platform === 'win32'
+    ? /Run experiments and heavy computation on servers\. Relay cannot monitor local compute on Windows\./
+    : /Run experiments and heavy computation on servers, not on this machine; Relay flags sustained local compute\./);
   s.memory.writeRun = writeRun;
 });
 

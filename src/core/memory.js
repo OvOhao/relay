@@ -12,10 +12,11 @@ const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
 const store = require('./store');
+const paths = require('./paths');
 const fslock = require('./fslock');
 
 function projectDir(cwd) {
-  const abs = path.resolve(cwd);
+  const abs = paths.expand(path.resolve(cwd));
   const key = crypto.createHash('sha1').update(abs.toLowerCase()).digest('hex').slice(0, 10);
   const slug = path.basename(abs).toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'project';
   return path.join(store.home(), 'projects', `${slug}-${key}`);
@@ -87,17 +88,23 @@ function recentRuns(limit = 6) {
   const root = path.join(store.home(), 'projects');
   let dirs = [];
   try { dirs = fs.readdirSync(root); } catch { return []; }
-  const stats = new Map();
-  for (const d of dirs) { try { const st = fs.statSync(path.join(root, d, 'ledger.jsonl')); stats.set(d, st); } catch { /* no ledger */ } }
-  const sig = `${root}|${[...stats].map(([d, st]) => `${d}:${st.size}:${st.mtimeMs}`).join('|')}`;
-  if (sig === recentCache.sig && limit === recentCache.limit) return recentCache.out.map((r) => ({ ...r }));
-  const out = [];
+  const ledgers = [];
   for (const d of dirs) {
+    try {
+      const { size, mtimeMs } = fs.statSync(path.join(root, d, 'ledger.jsonl'));
+      ledgers.push({ d, size, mtimeMs });
+    } catch { /* no ledger */ }
+  }
+  const sig = `${root}|${ledgers.map(({ d, size, mtimeMs }) => `${d}:${size}:${mtimeMs}`).join('|')}`;
+  if (sig === recentCache.sig && limit === recentCache.limit) return recentCache.out.map((r) => ({ ...r }));
+  // The stable timestamp sort below preserves this order for ties. Later lines
+  // win within a ledger. Across projects we only know the last write to each file.
+  ledgers.sort((a, b) => b.mtimeMs - a.mtimeMs || a.d.localeCompare(b.d));
+  const out = [];
+  for (const { d, size } of ledgers) {
     let text = '';
     try {
       const f = path.join(root, d, 'ledger.jsonl');
-      if (!stats.has(d)) continue;
-      const size = stats.get(d).size;
       const n = Math.min(size, 64 * 1024);
       const buf = Buffer.alloc(n);
       const fd = fs.openSync(f, 'r');
@@ -116,7 +123,7 @@ function recentRuns(limit = 6) {
         ...(Array.isArray(e.flags) && e.flags.length ? { flags: e.flags } : {}), ...(e.jobId ? { jobId: String(e.jobId) } : {}),
       });
     }
-    out.push(...runs.slice(-limit));
+    out.push(...runs.slice(-limit).reverse());
   }
   const top = out.sort((a, b) => b.at - a.at).slice(0, limit);
   Object.assign(recentCache, { sig, limit, out: top });
@@ -368,7 +375,7 @@ function listRuns({ includeQueued = true } = {}) {
 // clash when one's scope contains the other's; a job without scopes reserves the whole project folder. Each holder is a
 // file in <project>/locks/, created and checked under one file lock so two jobs never both decide they are clear.
 const locksDir = (cwd) => path.join(projectDir(cwd), 'locks');
-const norm = (p) => path.resolve(p).replace(/[\\/]+$/, '');
+const norm = (p) => paths.key(p).replace(/[\\/]+$/, '');
 function overlaps(a, b) {
   const x = norm(a).toLowerCase();
   const y = norm(b).toLowerCase();

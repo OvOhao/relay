@@ -15,7 +15,7 @@ function fixture(t, thread = 'example') {
   const previous = process.env.RELAY_HOME;
   process.env.RELAY_HOME = root;
   t.after(() => { if (previous === undefined) delete process.env.RELAY_HOME; else process.env.RELAY_HOME = previous; });
-  t.after(() => fs.rmSync(root, { recursive: true }));
+  t.after(() => fs.promises.rm(root, { recursive: true, force: true, maxRetries: 10 }));
   return { root, id: jobs.newId(), cwd: path.join(root, 'checkout'), request: { thread, task: 'Finish the parser' }, ownerLeader: 'claude' };
 }
 const block = u => '```relay-task-update\n' + JSON.stringify(u) + '\n```';
@@ -269,6 +269,19 @@ test('an outstanding flag brings an old completed thread back until acknowledged
   job.acks = [{ at: Date.now(), flags: job.flags }];
   require('../src/core/fslock').writeJson(jobs.jobFile(j.id), job);
   assert.doesNotMatch(docs.overview('claude', null, later).text, /需要处理|example/);
+});
+
+test('overdue wakes keep the digest label and give the panel a translatable flag', t => {
+  const j = fixture(t);
+  const now = Date.now();
+  const job = { ...j, state: 'parked', wakeAt: now - jobs.overdueGraceMs() - 1000 };
+  require('../src/core/fslock').writeJson(jobs.jobFile(j.id), job);
+  docs.event(job, 'parked');
+  assert.match(docs.overview('claude', null, now).text, /需要处理\n- example .*唤醒逾期/);
+  const records = new Map([[j.id, job]]);
+  const [card] = docs.panelThreads('claude', records, now);
+  assert.deepEqual([card.status, card.flags], ['action', ['wake_overdue']]);
+  assert.deepEqual(docs.panelThreads('claude', records, job.wakeAt)[0].flags, []);
 });
 
 test('card status prioritizes attention, decisions, worker state and local calendar completion', () => {

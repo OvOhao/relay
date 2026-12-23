@@ -29,6 +29,23 @@ test('recentRuns: newest first across projects, limited, with project names', ()
   assert.equal(memory.recentRuns(2).length, 2, 'limit');
 });
 
+test('recentRuns: equal timestamps use the later ledger line and the more recently written project first', () => {
+  const { root, memory } = sandbox();
+  const a = path.join(root, 'alpha');
+  const z = path.join(root, 'zeta');
+  memory.appendLedger(a, { at: 1000, title: 'first' });
+  memory.appendLedger(z, { at: 1000, title: 'second' });
+  memory.appendLedger(z, { at: 1000, title: 'third' });
+  memory.appendLedger(z, { at: 1000, kind: 'ack' });
+  const modified = (dir, time) => fs.utimesSync(path.join(memory.projectDir(dir), 'ledger.jsonl'), time, time);
+  modified(a, 100);
+  modified(z, 200);
+  assert.deepEqual(memory.recentRuns().map(e => e.title), ['third', 'second', 'first']);
+  assert.equal(memory.recentRuns(1)[0].title, 'third');
+  modified(a, 200); // no timing information left between projects
+  assert.deepEqual(memory.recentRuns().map(e => e.title), ['first', 'third', 'second']);
+});
+
 test('recentRuns: an old entry without a project takes it from the folder; bad lines are skipped', () => {
   const { memory } = sandbox();
   const dir = path.join(process.env.RELAY_HOME, 'projects', 'old-proj-0123456789');

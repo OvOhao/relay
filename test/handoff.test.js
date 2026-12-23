@@ -349,7 +349,12 @@ test('the stop hook only fires once Relay has written its stop file', (t) => {
   const { stopHook, buildArgs } = require(`${SRC}/core/backends/claude`);
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "relay stop '"));
   const f = path.join(dir, 'stop');
-  const run = () => require('child_process').execFileSync('/bin/sh', ['-c', stopHook(f).hooks[0].command], { encoding: 'utf8' });
+  const hook = stopHook(f).hooks[0];
+  if (process.platform === 'win32') {
+    assert.equal(hook.shell, 'bash');
+    assert.equal(hook.onFailure, 'block');
+  }
+  const run = () => require('child_process').execFileSync(require('../src/core/shell').shellPath(), ['-c', hook.command], { encoding: 'utf8' });
   assert.equal(run(), '');
   assert.ok(!fs.existsSync(`${f}.fired`));
   fs.writeFileSync(f, '');
@@ -369,9 +374,9 @@ test('the stop hook only fires once Relay has written its stop file', (t) => {
   t.after(note.cleanup);
   const nt = JSON.parse(fs.readFileSync(noteArgs[noteArgs.indexOf('--settings') + 1]));
   assert.equal(nt.hooks.PreToolUse.length, 2);
-  const deny = JSON.parse(require('child_process').execFileSync('/bin/sh', ['-c', nt.hooks.PreToolUse[0].hooks[0].command], { encoding: 'utf8' }));
+  const deny = JSON.parse(require('child_process').execFileSync(require('../src/core/shell').shellPath(), ['-c', nt.hooks.PreToolUse[0].hooks[0].command], { encoding: 'utf8' }));
   assert.equal(deny.hookSpecificOutput.permissionDecision, 'deny');
-  fs.rmSync(dir, { recursive: true, force: true });
+  fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10 });
 });
 
 test('a continuation bounds long notes and tasks and preserves full task access', async () => {
@@ -396,7 +401,7 @@ test('a continuation bounds long notes and tasks and preserves full task access'
   // the section left out is kept in full on disk, and the continuation may read it
   const full = note.match(/Full handoff note \(some sections are left out below\): (.+)/)[1];
   assert.match(fs.readFileSync(full, 'utf8'), /oversized section/);
-  assert.ok(fresh.allowedTools.some((r) => r.includes(full)), 'readable by the new session');
+  assert.ok(fresh.allowedTools.includes('Read(/' + require('../src/core/paths').claudePath(full) + ')'), 'readable by the new session');
   assert.ok(out.meta.handoffMetrics.intervals[0].calls > 0);
 });
 

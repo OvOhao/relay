@@ -5,6 +5,7 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const { spawn } = require('child_process');
+const { killTree } = require('./shell');
 const store = require('./store');
 const { checkSpawnSize } = require('./spawn-size');
 
@@ -137,17 +138,6 @@ function authStatus(acct, timeoutMs = 20000) {
       }
     });
   });
-}
-
-function killTree(child) {
-  if (!child || child.exitCode !== null) return;
-  if (process.platform === 'win32') {
-    spawn('taskkill', ['/pid', String(child.pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' });
-  } else if (child.relayGroup && child.pid) {
-    try { process.kill(-child.pid, 'SIGTERM'); } catch { child.kill('SIGTERM'); } // the whole group, or at least the run
-  } else {
-    child.kill('SIGTERM');
-  }
 }
 
 module.exports = { claudeCmd, accountEnv, cleanEnv, spawnClaude, authStatus, killTree, bundledClaudes };

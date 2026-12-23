@@ -204,6 +204,7 @@ function fixes(rec, acct) {
 // Whether the account's Claude Code runs Bash in its sandbox (its settings.json sandbox.enabled; Relay's check job
 // passes no sandbox of its own).
 function sandboxedOf(acct) {
+  if (process.platform === 'win32') return false;
   try { const j = JSON.parse(fs.readFileSync(path.join(acct.configDir || '', 'settings.json'), 'utf8')); return !!(j && j.sandbox && j.sandbox.enabled); } catch { return false; }
 }
 

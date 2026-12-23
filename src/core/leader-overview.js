@@ -5,7 +5,7 @@ const fs = require('fs');
 const path = require('path');
 
 const day = 86400000;
-const labels = { running: '运行中', queued: '排队中', parked: '已暂停', failed: '失败', blocked: '受阻', partial: '部分完成', done: '已完成', waking: '唤醒中', handoff: '交接中', cancelled: '已取消' };
+const labels = { running: '运行中', queued: '排队中', parked: '已暂停', failed: '失败', blocked: '受阻', partial: '部分完成', done: '已完成', waking: '唤醒中', handoff: '交接中', cancelled: '已取消', wake_overdue: '唤醒逾期' };
 const segmenter = new Intl.Segmenter('zh', { granularity: 'word' });
 const wording = q => q.replace(/^\[user\]\s*/i, '');
 function tokens(q) {
@@ -66,6 +66,11 @@ function compact(s) {
   const word = /\w$/.test(cut) && /\w/.test(chars[69]) ? cut.replace(/\s+\S*$/, '') : cut;
   return ([...word].length >= 50 ? word : cut).trimEnd() + '…';
 }
+// The digest uses its own labels. The panel translates the key in the current language.
+function actionFlags(related, now, overdue = 'wake_overdue') {
+  const jobs = require('./jobs');
+  return [...new Set(related.flatMap(j => [...jobs.needsAction(j), ...(jobs.isOverdue(j, now) ? [overdue] : [])]))];
+}
 function render(rows, now, all = false) {
   const jobs = require('./jobs');
   const records = new Map(jobs.listLight().map(j => [j.id, j]));
@@ -76,7 +81,7 @@ function render(rows, now, all = false) {
     if (!projects.has(key)) projects.set(key, { action: [], active: [], done: [], older: [], questions: [] });
     const p = projects.get(key);
     const related = (r.jobs || []).map(id => records.get(id)).filter(Boolean);
-    const flags = [...new Set(related.flatMap(j => [...jobs.needsAction(j), ...(jobs.isOverdue(j, now) ? ['唤醒逾期'] : [])]))];
+    const flags = actionFlags(related, now, labels.wake_overdue);
     const end = Date.parse(r.stateAt || r.at);
     const recent = now - end <= day;
     const qs = (r.decisions || decisions(r.file, r.questions || [])).filter(g =>
@@ -148,10 +153,9 @@ function cardStatus(state, at, now, flagged, hasQuestions, next) {
   return null;
 }
 function panelCard(r, records, now) {
-  const jobs = require('./jobs');
   const related = (r.jobs || []).map(id => records.get(id)).filter(Boolean);
   const job = related.findLast(j => j.state === r.state) || related.at(-1) || {};
-  const flags = [...new Set(related.flatMap(j => [...jobs.needsAction(j), ...(jobs.isOverdue(j, now) ? ['唤醒逾期'] : [])]))];
+  const flags = actionFlags(related, now);
   const end = Date.parse(r.stateAt || r.at);
   // Same rule as the digest (render): a thread done more than 3 days ago keeps only the questions asked after it ended.
   const questions = (r.decisions || decisions(r.file, r.questions || [])).filter(g =>

@@ -11,6 +11,12 @@ folder also covers everything inside it (`ideas/alpha/runs` = `ideas/alpha/runs/
 A file Relay cannot read (bad JSON, a field of the wrong type, a path that leaves the project) refuses every job in that
 project with a message naming the file, until it is fixed: a broken rule is never silently ignored.
 
+**Native Windows.** Install Git for Windows for post checks, watch probes and Claude hooks. Set
+`CLAUDE_CODE_GIT_BASH_PATH` if Git Bash is in a custom location. Watch probes keep the command filter but have no
+macOS write sandbox. Isolated Claude jobs and jobs with `hide_paths` use file tools and timer-only wakes because Claude's Bash
+sandbox is unavailable. Sealed jobs keep their optional web tools. Relay refuses Codex workers when it cannot
+verify their sandbox. Relay uses `taskkill /T` for process trees and has no `caffeinate` or local CPU monitoring.
+
 ## Fields
 
 ### `rules_file`

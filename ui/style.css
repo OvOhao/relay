@@ -14,6 +14,7 @@
   --font: "Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei UI", system-ui, sans-serif;
   --ease: cubic-bezier(0.2, 0.8, 0.2, 1);
   --fast: 140ms;
+  --scrollbar: 8px;
 }
 @media (prefers-color-scheme: dark) {
   :root {
@@ -56,7 +57,7 @@ ul, ol { margin: 0; padding: 0; list-style: none; }
 .ic.xs { width: 12px; height: 12px; }
 
 /* scrollbars: thin, overlay-like, visible on hover */
-::-webkit-scrollbar { width: 8px; height: 8px; background: transparent; }
+::-webkit-scrollbar { width: var(--scrollbar); height: var(--scrollbar); background: transparent; }
 ::-webkit-scrollbar-track { background: transparent; }
 ::-webkit-scrollbar-thumb { background: transparent; border: 2px solid transparent; border-radius: 8px; background-clip: padding-box; }
 .scroll:hover::-webkit-scrollbar-thumb, dialog:hover::-webkit-scrollbar-thumb { background-color: var(--line-strong); }
@@ -95,7 +96,9 @@ ul, ol { margin: 0; padding: 0; list-style: none; }
 .view-settings { transform: translateX(100%); opacity: 0; visibility: hidden; transition-delay: 0s, 0s, 220ms; }
 .settings-open .view-settings { transform: none; opacity: 1; visibility: visible; transition-delay: 0s; }
 .settings-open .view-main { transform: translateX(-16%); opacity: 0; visibility: hidden; transition-delay: 0s, 0s, 220ms; }
-.scroll { flex: 1; min-height: 0; overflow-y: auto; overflow-x: hidden; padding: 0 12px 16px; scroll-padding: 12px; }
+/* Reserve the scrollbar inside the same 12px inset as the tabs, even on short pages. */
+.scroll { flex: 1; min-height: 0; overflow-y: auto; overflow-x: hidden; scrollbar-gutter: stable;
+  padding: 0 calc(12px - var(--scrollbar)) 16px 12px; scroll-padding: 12px; }
 .panel { display: flex; flex-direction: column; gap: 16px; padding-top: 2px; }
 
 /* ---------- controls ---------- */
@@ -299,7 +302,7 @@ ul, ol { margin: 0; padding: 0; list-style: none; }
 .job-who { display: flex; min-width: 0; margin-top: 2px; font-size: 12px; color: var(--ink-3); white-space: nowrap; }
 .job-who .who { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .job-who .model { flex: none; }
-.job-meta { margin-top: 2px; font-size: 12px; color: var(--kraft-ink); }
+.job-meta { margin-top: 2px; font-size: 12px; color: var(--kraft-ink); overflow-wrap: anywhere; }
 .job-meta b { font-weight: 600; }
 .job-live { display: flex; align-items: center; gap: 6px; margin-top: 7px; font-size: 12px; color: var(--ink-2); min-width: 0; }
 .job-live .ic { color: var(--clay-ink); }
@@ -320,8 +323,8 @@ ul, ol { margin: 0; padding: 0; list-style: none; }
 .recent-row.ok .ic { color: var(--olive-ink); }
 .recent-row.bad .ic { color: var(--fig-ink); }
 .recent-row.flagged .ic { color: var(--clay-ink); }
-.recent-title { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.recent-meta { flex: 0 1 auto; max-width: 42%; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 11.5px; color: var(--ink-3); }
+.recent-title { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.recent-meta { flex: 0 3 auto; max-width: 25%; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 11.5px; color: var(--ink-3); }
 .recent-row time { flex: none; font-size: 11.5px; color: var(--ink-3); white-space: nowrap; }
 
 /* ---------- setup ---------- */
@@ -350,6 +353,13 @@ ul, ol { margin: 0; padding: 0; list-style: none; }
 .page-head { flex: none; display: flex; align-items: center; gap: 6px; height: 40px; padding: 0 8px 4px; }
 .page-head h1 { font-size: 15px; font-weight: 600; }
 .view-settings .panel { padding-top: 4px; }
+.leader-row { flex-wrap: wrap; }
+.leader-row .row-text { flex: 1 1 110px; overflow-wrap: anywhere; }
+.leader-actions { display: flex; gap: 6px; }
+.leader-detail { overflow-wrap: anywhere; }
+.leader-detail pre { white-space: pre-wrap; }
+.card.row.leader-form { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; gap: 8px; }
+.leader-form input { min-width: 0; }
 .radio-row {
   width: 100%; display: flex; align-items: flex-start; gap: 10px; padding: 9px 12px; text-align: left;
   border: 0; background: transparent; transition: background-color var(--fast) var(--ease);
@@ -415,12 +425,12 @@ dialog.sheet::backdrop { background: var(--backdrop); animation: fade 160ms var(
 .sheet p { font-size: 12.5px; color: var(--ink-2); margin-bottom: 12px; }
 .sheet p.tip { margin: 6px 0 0; }
 .field-label { display: block; font-size: 12px; font-weight: 500; color: var(--ink-2); margin-bottom: 4px; }
-.sheet input[type="text"], .sheet input[type="email"] {
+:is(.sheet, .leader-form) input[type="text"], .sheet input[type="email"] {
   width: 100%; height: 32px; padding: 0 10px; border-radius: 6px; border: 1px solid var(--line-strong);
   background: var(--surface-2); color: inherit; font: 13px var(--font); outline: 0;
   transition: border-color var(--fast), box-shadow var(--fast);
 }
-.sheet input:focus { border-color: var(--clay); box-shadow: 0 0 0 1px var(--clay); background: var(--solid); }
+:is(.sheet, .leader-form) input:focus { border-color: var(--clay); box-shadow: 0 0 0 1px var(--clay); background: var(--solid); }
 .sheet-actions { display: flex; justify-content: flex-end; flex-wrap: wrap; gap: 8px; margin-top: 16px; }
 .sheet-actions .btn { min-width: 76px; }
 .check { display: flex; align-items: flex-start; gap: 8px; font-size: 12.5px; color: var(--ink-2); }
@@ -515,9 +525,9 @@ dialog.sheet::backdrop { background: var(--backdrop); animation: fade 160ms var(
 .sheet .field { margin-bottom: 8px; min-width: 0; }
 .sheet .form-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px 10px; margin: 4px 0 10px; }
 .sheet .form-grid .field { margin: 0; }
-.sheet select { width: 100%; height: 32px; padding: 0 6px; border-radius: 6px; border: 1px solid var(--line-strong);
+:is(.sheet, .leader-form) select { width: 100%; height: 32px; padding: 0 6px; border-radius: 6px; border: 1px solid var(--line-strong);
   background: var(--surface-2); color: inherit; font: 13px var(--font); outline: 0; }
-.sheet select:focus { border-color: var(--clay); box-shadow: 0 0 0 1px var(--clay); }
+:is(.sheet, .leader-form) select:focus { border-color: var(--clay); box-shadow: 0 0 0 1px var(--clay); }
 .sheet.dispatch textarea { font: 13px/1.45 var(--font); min-height: 110px; margin-bottom: 0; }
 .cwd-acts { display: flex; gap: 6px; margin-top: 6px; }
 .cwd-acts:empty { display: none; }

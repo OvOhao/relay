@@ -8,13 +8,14 @@ const assert = require('node:assert/strict');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
+const { claudePath } = require('../src/core/paths');
 const { spawn } = require('child_process');
 const FAKE_CLAUDE = path.join(__dirname, 'fake-claude.js');
 const FAKE_CODEX = path.join(__dirname, 'fake-codex.js');
 const SRC = path.join(__dirname, '..', 'src');
 
 function sandbox(plan = {}, accounts = [['lead', { desktop: true }], ['w1']]) {
-  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'relay-flow-test-')));
+  const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'relay-flow-test-')));
   Object.assign(process.env, {
     RELAY_HOME: path.join(root, 'home'),
     RELAY_HUB: path.join(root, 'hub'),
@@ -114,9 +115,9 @@ test('isolated_hide_paths: added to hide_paths of every isolated job (not others
   assert.equal(iso.ok, true, iso.text);
   const inv = s.last();
   assert.match(inv.prompt, /OFF-LIMITS for this job: reviews, portfolio\/\*\*, ideas\/\*\/decisions\.md/);
-  const abs = (rel) => `/${path.join(s.project, rel)}`;
+  const abs = (rel) => `/${claudePath(path.join(s.project, rel))}`;
   for (const rule of [`Read(${abs('portfolio/**')})`, `Read(${abs('ideas/*/decisions.md')})`]) assert.ok(inv.disallowedTools.includes(rule), rule);
-  assert.ok(inv.settings.sandbox.filesystem.denyRead.includes(path.join(s.project, 'ideas/gamma/decisions.md')));
+  assert.ok(inv.settings.sandbox.filesystem.denyRead.includes(claudePath(path.join(s.project, 'ideas/gamma/decisions.md'))));
   assert.deepEqual(iso.meta.hidePaths, ['reviews', 'portfolio/**', 'ideas/*/decisions.md']);
   // a breach on them is reported like any hidden path
   process.env.FAKE_TOOLS = JSON.stringify([{ name: 'Bash', input: { command: 'cat ideas/gamma/decisions.md' } }]);
@@ -197,7 +198,7 @@ test('post checks: more than 50 matching files is CHECKS_INCOMPLETE (not ok, not
 
 test('post checks run on a failed or cancelled job\'s attributed changes too, and flag it', async () => {
   const s = sandbox({ w1: ['crash', 'ok'] });
-  s.config({ post_checks: [{ name: 'lint', cmd: 'echo linting {changed_files}; exit 1', when: 'changed:src/**' }], protected_paths: ['runs/**'] });
+  s.config({ post_checks: [{ name: 'lint', cmd: `node -e "console.log('linting',...process.argv.slice(1)); process.exitCode=1" {changed_files}`, when: 'changed:src/**' }], protected_paths: ['runs/**'] });
   process.env.FAKE_WRITE = 'src/half.js';
   const failed = await workers().runWorker({ task: 'x', cwd: s.project, scope: ['src'] });
   assert.equal(failed.ok, false);
@@ -278,8 +279,8 @@ test('isolated Claude job: other sessions\' transcripts and subagent folders of 
   const r = await workers().runWorker({ task: 'review', cwd: s.project, readOnly: true, isolated: true });
   assert.equal(r.ok, true, r.text);
   const inv = s.last();
-  const acct = path.join(process.env.RELAY_HOME, 'accounts', 'w1', 'projects');
-  for (const rule of [`Read(/${acct}/*/*.jsonl)`, `Read(/${acct}/*/*/subagents)`, `Read(/${acct}/*/*/subagents/**)`, `Read(/${path.join(os.homedir(), '.claude', 'projects')}/*/*.jsonl)`]) {
+  const acct = claudePath(path.join(process.env.RELAY_HOME, 'accounts', 'w1', 'projects'));
+  for (const rule of [`Read(/${acct}/*/*.jsonl)`, `Read(/${acct}/*/*/subagents)`, `Read(/${acct}/*/*/subagents/**)`, `Read(/${claudePath(path.join(os.homedir(), '.claude', 'projects'))}/*/*.jsonl)`]) {
     assert.ok(inv.disallowedTools.includes(rule), rule);
   }
   assert.ok(!inv.disallowedTools.some((x) => /tool-results/.test(x) || x === `Read(/${acct}/**)`), 'the job\'s own large tool outputs stay readable');
@@ -294,7 +295,7 @@ test('isolated Claude job: other sessions\' transcripts and subagent folders of 
 
 test('isolated Codex job: the git root\'s .git (and a worktree\'s git folders) are denied in its profile; the job folder stays readable', () => {
   const codex = require(`${SRC}/core/backends/codex`);
-  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'relay-codex-git-')));
+  const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'relay-codex-git-')));
   const main = path.join(root, 'main');
   fs.mkdirSync(path.join(main, '.git', 'worktrees', 'wt'), { recursive: true });
   const wt = path.join(root, 'wt');
@@ -319,30 +320,30 @@ test('isolated Claude job: other sessions\' folders (tool-results...) that exist
   // a second account whose "projects" is a symlink to the first one's (as with ~/.claude/projects): real paths, once
   const w2 = path.join(process.env.RELAY_HOME, 'accounts', 'w2');
   fs.mkdirSync(w2, { recursive: true });
-  fs.symlinkSync(projects, path.join(w2, 'projects'));
+  fs.symlinkSync(projects, path.join(w2, 'projects'), 'junction');
   s.store.save([...s.store.load(), { ...s.store.newAccount('w2', w2, 'w2@x.com') }]);
   const r = await workers().runWorker({ task: 'review', cwd: s.project, readOnly: true, isolated: true, thread: 'iso', account: 'w1' });
   assert.equal(r.ok, true, r.text);
   const inv = s.last();
-  assert.ok(inv.disallowedTools.includes(`Read(/${path.join(own, 'sess-old')}/**)`), 'an existing session folder of its own project');
-  assert.ok(inv.disallowedTools.includes(`Read(/${other}/**)`), 'another project folder, whole');
-  assert.ok(!inv.disallowedTools.includes(`Read(/${own}/**)`), 'not its own project folder as a whole');
-  assert.ok(inv.allowedTools.includes(`Read(/${own}/*/tool-results/**)`), 'its own saved tool outputs: a Read allow rule (deny rules still win)');
+  assert.ok(inv.disallowedTools.includes(`Read(/${claudePath(path.join(own, 'sess-old'))}/**)`), 'an existing session folder of its own project');
+  assert.ok(inv.disallowedTools.includes(`Read(/${claudePath(other)}/**)`), 'another project folder, whole');
+  assert.ok(!inv.disallowedTools.includes(`Read(/${claudePath(own)}/**)`), 'not its own project folder as a whole');
+  assert.ok(inv.allowedTools.includes(`Read(/${claudePath(own)}/*/tool-results/**)`), 'its own saved tool outputs: a Read allow rule (deny rules still win)');
   assert.equal(inv.disallowedTools.filter((x) => x.includes('sess-old')).length, 1, 'symlinked accounts: listed once (real path)');
   const deny = inv.settings.sandbox.filesystem.denyRead;
-  assert.ok(deny.includes(path.join(own, 'sess-old')) && deny.includes(other) && !deny.includes(own));
+  assert.ok(deny.includes(claudePath(path.join(own, 'sess-old'))) && deny.includes(claudePath(other)) && !deny.includes(claudePath(own)));
   // continuing the thread: the session it resumes stays readable
   const sid = require(`${SRC}/core/memory`).getThread(s.project, 'iso').sessionId;
   fs.mkdirSync(path.join(own, sid, 'tool-results'), { recursive: true });
   await workers().runWorker({ task: 'more', cwd: s.project, readOnly: true, isolated: true, thread: 'iso', account: 'w1' });
   assert.ok(s.last().resume === sid);
   assert.ok(!s.last().disallowedTools.some((x) => x.includes(sid)), 'its own resumed session folder is not denied');
-  assert.ok(s.last().disallowedTools.includes(`Read(/${path.join(own, 'sess-old')}/**)`));
+  assert.ok(s.last().disallowedTools.includes(`Read(/${claudePath(path.join(own, 'sess-old'))}/**)`));
 });
 
 test('3,000 sibling projects keep isolated Claude and Codex commands small, without hiding new tool results', async (t) => {
   const s = sandbox({ w1: ['ok'], cx: ['ok'] }, [['w1'], ['w2'], ['w3'], ['alias'], ['cx', { provider: 'codex' }]]);
-  t.after(() => fs.rmSync(s.root, { recursive: true, force: true }));
+  t.after(() => fs.promises.rm(s.root, { recursive: true, force: true, maxRetries: 10 }));
   const roots = ['w1', 'w2', 'w3'].map(n => path.join(s.store.get(n).configDir, 'projects'));
   const name = require('../src/core/sessions').projectFolderName(s.project);
   const others = [];
@@ -372,9 +373,9 @@ test('3,000 sibling projects keep isolated Claude and Codex commands small, with
   const { matchPath } = P();
   for (const patterns of [sandboxPaths, readPaths]) {
     assert.ok(patterns.length < 100, patterns.length + ' denies');
-    assert.equal(patterns.filter(p => p.endsWith('/*/memory') && p.startsWith(roots[0])).length, 1);
-    assert.ok(!patterns.some(p => p.startsWith(alias)), 'shared projects root listed only by real path');
-    const blocked = file => patterns.some(pattern => matchPath(pattern, file));
+    assert.equal(patterns.filter(p => p.endsWith('/*/memory') && p.startsWith(claudePath(roots[0]))).length, 1);
+    assert.ok(!patterns.some(p => p.startsWith(claudePath(alias))), 'shared projects root listed only by real path');
+    const blocked = file => patterns.some(pattern => matchPath(pattern, claudePath(file)));
     for (const sibling of others) assert.ok(blocked(path.join(sibling, 'old', 'tool-results', 'x')), sibling);
     for (const rel of ['memory/MEMORY.md', 'old.jsonl', 'old/tool-results/x', 'new/subagents/agent.jsonl']) {
       assert.ok(blocked(path.join(own, rel)), rel);
@@ -387,13 +388,13 @@ test('3,000 sibling projects keep isolated Claude and Codex commands small, with
   assert.ok(size(exec.args) < 20000);
   const profile = exec.args.find(a => a.startsWith('permissions='));
   assert.ok(profile.includes(`${JSON.stringify(process.env.RELAY_HOME)}="deny"`));
-  assert.ok(!profile.includes(roots[0]));
+  assert.ok(!profile.includes(JSON.stringify(roots[0]).slice(1, -1)));
   t.diagnostic(`argv bytes: Claude ${size(inv.args)}, Codex ${size(exec.args)}. Claude settings: ${Buffer.byteLength(JSON.stringify(inv.settings))} bytes.`);
 });
 
 test('isolation keeps both cwd spellings and resumed sessions, even above the old 1,500-session limit', t => {
   const s = sandbox();
-  t.after(() => fs.rmSync(s.root, { recursive: true, force: true }));
+  t.after(() => fs.promises.rm(s.root, { recursive: true, force: true, maxRetries: 10 }));
   const cwd = path.join(s.root, 'link');
   const real = path.join(s.project, 'long-'.repeat(42));
   fs.mkdirSync(real);
@@ -409,7 +410,7 @@ test('isolation keeps both cwd spellings and resumed sessions, even above the ol
   const iso = p.isolationDenies({ cwd, configDirs: [s.store.get('w1').configDir], ownSessions: ['resume'] });
   const denied = p.compactDenies(iso.abs, { keep: [cwd, ...iso.own] });
   assert.equal(denied.filter(d => d.startsWith(path.join(hashed, 'old-'))).length, 1501);
-  assert.equal(iso.rules.filter(r => r.includes(path.join(hashed, 'old-'))).length, 1501);
+  assert.equal(iso.rules.filter(r => r.includes(claudePath(path.join(hashed, 'old-')))).length, 1501);
   assert.ok(denied.includes(differentHash));
   for (const d of [linked, hashed]) {
     for (const session of ['resume', 'new']) {
@@ -422,9 +423,12 @@ test('isolation keeps both cwd spellings and resumed sessions, even above the ol
 test('isOwnProjectFolder follows Claude Code\'s folder names, also cut at 200 characters with a hash', () => {
   const p = P();
   assert.equal(p.ccProjectName('/Users/a b/x_y.z'), '-Users-a-b-x-y-z');
-  assert.equal(p.isOwnProjectFolder('-Users-a-b-x-y-z', '/Users/a b/x_y.z'), true);
-  assert.equal(p.isOwnProjectFolder('-Users-a-b-x-y-z-sub', '/Users/a b/x_y.z'), false);
-  const long = `/${'d'.repeat(250)}`;
-  assert.equal(p.isOwnProjectFolder(`-${'d'.repeat(199)}-abc123`, long), true);
-  assert.equal(p.isOwnProjectFolder(`-${'d'.repeat(199)}`, long), false);
+  const cwd = path.resolve('/Users/a b/x_y.z');
+  const name = process.platform === 'win32' ? cwd[0] + '--Users-a-b-x-y-z' : '-Users-a-b-x-y-z';
+  assert.equal(p.isOwnProjectFolder(name, cwd), true);
+  assert.equal(p.isOwnProjectFolder(name + '-sub', cwd), false);
+  const long = path.resolve('/' + 'd'.repeat(250));
+  const prefix = p.ccProjectName(long).slice(0, 200);
+  assert.equal(p.isOwnProjectFolder(prefix + '-abc123', long), true);
+  assert.equal(p.isOwnProjectFolder(prefix, long), false);
 });

@@ -38,6 +38,7 @@ test('park line: runs: and watch: segments (the watch command keeps its pipes); 
   // the worker instructions and the wake prompt teach the new segments
   assert.match(p.INSTRUCTIONS, /runs: <run ids> \| watch: <status command>/);
   assert.match(p.INSTRUCTIONS, /read-only/);
+  assert.match(p.INSTRUCTIONS, probe().sandboxed() ? /sandbox where files and databases are read-only/ : /no filesystem sandbox/);
   const wp = p.wakePrompt(3, { why: 'run r1 ended (running → done)', probeOut: '{"state":"done"}', lockFree: true });
   assert.match(wp, /Woken because: run r1 ended/);
   assert.match(wp, /"state":"done"/);
@@ -140,13 +141,13 @@ test('project watch_probe: checked when the config loads; resolves with run ids 
 test('running a probe: exit codes, a timeout, an output cap and a missing command; macOS denies writes inside the project', async () => {
   const { project } = home();
   const { run, OUTPUT_CAP } = probe();
-  const ok = await run({ cmd: 'echo hello; exit 3', timeoutSec: 10 }, { cwd: project });
+  const ok = await run({ cmd: `node -e "console.log('hello'); process.exitCode=3"`, timeoutSec: 10 }, { cwd: project });
   assert.equal(ok.exit, 3);
   assert.equal(ok.failed, null);
   assert.match(ok.out, /hello/);
-  const slow = await run({ cmd: 'sleep 5', timeoutSec: 0.3 }, { cwd: project });
+  const slow = await run({ cmd: 'node -e "setTimeout(() => {}, 5000)"', timeoutSec: 0.3 }, { cwd: project });
   assert.match(slow.failed, /timed out/);
-  const big = await run({ cmd: `head -c ${OUTPUT_CAP * 2} /dev/zero | tr '\\0' a`, timeoutSec: 10 }, { cwd: project });
+  const big = await run({ cmd: `node -e "process.stdout.write('a'.repeat(${OUTPUT_CAP * 2}))"`, timeoutSec: 10 }, { cwd: project });
   assert.match(big.failed, /output over/);
   const missing = await run({ cmd: 'no-such-command-relay-test', timeoutSec: 10 }, { cwd: project });
   assert.match(missing.failed, /could not run \(exit 127\)/);
@@ -314,7 +315,7 @@ test('probe failures: any non-zero exit fails; ssh / connection errors are trans
   assert.equal(errorLine('a\nb\n'), 'b', 'no error line: the last line');
   // a real run: the probe's exit code and output make the failure
   const { project } = home();
-  const r = await probe().run({ cmd: 'echo "attempt to write a readonly database" 1>&2; exit 1', timeoutSec: 10 }, { cwd: project });
+  const r = await probe().run({ cmd: `node -e "console.error('attempt to write a readonly database'); process.exitCode=1"`, timeoutSec: 10 }, { cwd: project });
   assert.equal(r.exit, 1);
   assert.equal(failureOf(r).kind, 'command');
 });

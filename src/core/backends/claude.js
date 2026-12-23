@@ -6,6 +6,8 @@
 const fs = require('fs');
 const path = require('path');
 const setup = require('../setup');
+const paths = require('../paths');
+const { bashHook, filesOnly: needsFileToolsOnly } = require('../shell');
 const workerContext = require('../worker-context');
 const { spawnClaude, accountEnv, killTree, authStatus } = require('../claude');
 const { looksLikeLimit, isJobAuthFailure, looksLikeContextLimit, looksLikeMissingSession, parseReset } = require('../parse');
@@ -23,12 +25,12 @@ const id = 'claude';
 // are in the settings schema bundled with Claude Code 2.1.323; ISOLATED_ENV sets the env switch for auto memory too.
 const ISOLATED_SETTINGS = { autoMemoryEnabled: false, includeGitInstructions: false };
 const ISOLATED_ENV = { CLAUDE_CODE_DISABLE_AUTO_MEMORY: '1' };
-function sandboxSettings(hidePaths, { isolated = false, sealed = false } = {}) {
+function sandboxSettings(hidePaths, { isolated = false, sealed = false } = {}, platform = paths) {
   return {
     ...(isolated || sealed ? ISOLATED_SETTINGS : {}),
     sandbox: {
-      enabled: true, failIfUnavailable: true, allowUnsandboxedCommands: false,
-      filesystem: { denyRead: require('../project').compactDenies(hidePaths, { max: Infinity }) }, // compacted with keep paths by the caller
+      enabled: !platform.windows, failIfUnavailable: true, allowUnsandboxedCommands: false,
+      filesystem: { denyRead: require('../project').compactDenies(hidePaths, { max: Infinity, platform }).map(platform.claudePath) }, // compacted with keep paths by the caller
       network: { allowedDomains: sealed ? [] : ['*'] },
     },
   };
@@ -42,7 +44,9 @@ function sandboxSettings(hidePaths, { isolated = false, sealed = false } = {}) {
 const shq = (s) => `'${String(s).replace(/'/g, `'\\''`)}'`;
 const STOP_JSON = JSON.stringify({ continue: false, stopReason: 'Relay: the session reached its context cap; the work continues in a new session.' });
 function stopHook(stopFile) {
-  return { matcher: '*', hooks: [{ type: 'command', command: `if [ -f ${shq(stopFile)} ]; then touch ${shq(`${stopFile}.fired`)}; printf '%s' ${shq(STOP_JSON)}; fi; exit 0` }] };
+  stopFile = paths.slash(stopFile);
+  const mark = paths.windows ? ': >' : 'touch'; // Bash builtin even when Git's usr/bin is off PATH
+  return { matcher: '*', hooks: [bashHook(`if [ -f ${shq(stopFile)} ]; then ${mark} ${shq(`${stopFile}.fired`)}; printf '%s' ${shq(STOP_JSON)}; fi; exit 0`)] };
 }
 
 // The handoff note turn (noTools): a PreToolUse hook refuses every tool call before it runs, in any permission mode.
@@ -50,16 +54,12 @@ function stopHook(stopFile) {
 // still matches: live probe (2.1.332, haiku), cache writes 142 tokens with the hook vs 24.5k with a narrower tool list.
 const NO_TOOLS_REASON = 'Relay handoff turn: tools are disabled. Write the handoff note only.';
 const NO_TOOLS_JSON = JSON.stringify({ hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: NO_TOOLS_REASON } });
-const noToolsHook = () => ({ matcher: '*', hooks: [{ type: 'command', command: `printf '%s' ${shq(NO_TOOLS_JSON)}; exit 0` }] });
+const noToolsHook = () => ({ matcher: '*', hooks: [bashHook(`printf '%s' ${shq(NO_TOOLS_JSON)}; exit 0`)] });
 
 // Claude Code's --settings accepts a regular JSON file up to 2 MiB. permissions.deny wins over allow,
 // including for Read rules (https://code.claude.com/docs/en/permissions). Unlike //absolute rules, /path
 // rules anchor at the settings file's directory. Preserve their original CLI anchor at the job's cwd.
 const SETTINGS_MAX_BYTES = 2 * 1024 * 1024;
-function fileRule(rule, cwd) {
-  return rule.replace(/^((?:Read|Edit|Write)\()\/(?!\/)/, (_, tool) => `${tool}/${path.resolve(cwd || '.').split(path.sep).join('/')}/`);
-}
-
 // --restricted ignores user and repository settings (including permissions.allow and hooks).
 // Claude exempts some of its own files from the working-directory check. The hook narrows
 // that exception to this session's saved outputs, even if another session starts concurrently.
@@ -71,7 +71,7 @@ function sealedSettings(cwd, configDir, sid, web) {
   const root = real(path.join(real(path.resolve(configDir || setup.hubDir())), 'projects'));
   const results = require('../sessions').folderNames(cwd).map(name => path.join(root, name, sid, 'tool-results'));
   const guard = path.join(__dirname, '..', '..', 'sealed-read.js');
-  const command = `ELECTRON_RUN_AS_NODE=1 ${[process.execPath, guard, ...(web ? ['--web'] : []), cwd, ...results].map(shq).join(' ')} || exit 2`;
+  const command = `ELECTRON_RUN_AS_NODE=1 ${[process.execPath, guard, ...(web ? ['--web'] : []), cwd, ...results].map(paths.slash).map(shq).join(' ')} || exit 2`;
   // Bare WebFetch grants the tool without adding domains to the shell sandbox.
   // Keep it a direct tool even on versions that offer a web-fetch subagent.
   const denyWeb = web ? ['Agent(web-fetch)', ...require('../../sealed-read').denyDomains] : WEB_TOOLS;
@@ -83,11 +83,12 @@ function sealedSettings(cwd, configDir, sid, web) {
       allow: [...results.map(dir => require('../project').absRule('Read', path.join(dir, '**'))), ...(web ? WEB_TOOLS : [])],
       deny: ['Bash', 'PowerShell', ...denyWeb, 'mcp__*', 'Edit', 'Write', 'MultiEdit', 'NotebookEdit'],
     },
-    hooks: { PreToolUse: [{ matcher: '*', hooks: [{ type: 'command', command }] }] },
+    hooks: { PreToolUse: [{ matcher: '*', hooks: [bashHook(command)] }] },
   };
 }
 
-function buildArgs({ context = {}, cwd, stopFile, noTools = false, sessionId, model, effort, permissionMode, allowedTools = [], deniedTools = [], appendSystemPrompt = '', extraArgs = [], hidePaths = [], isolated = false, sealed = false, web = false } = {}) {
+function buildArgs({ context = {}, cwd, stopFile, noTools = false, sessionId, model, effort, permissionMode, allowedTools = [], deniedTools = [], appendSystemPrompt = '', extraArgs = [], hidePaths = [], isolated = false, sealed = false, web = false } = {}, platform = paths) {
+  const { fileRule } = platform;
   const args = ['-p', '--output-format', 'stream-json', '--verbose'];
   let settings = { ...context.settings };
   if (sealed) {
@@ -99,6 +100,18 @@ function buildArgs({ context = {}, cwd, stopFile, noTools = false, sessionId, mo
     allowedTools = [];
     extraArgs = [];
     appendSystemPrompt = '';
+  }
+  // Native Windows cannot enforce Claude's Bash sandbox. Restrict the
+  // actual tool list as well as denying shells, subagents and MCP. Sealed
+  // runs already have a narrower list and their own deny-only read hook.
+  const filesOnly = !sealed && needsFileToolsOnly({ isolated, hidePaths }, platform.windows);
+  if (filesOnly) {
+    args.push('--tools', 'Read,Grep,Glob,Edit,Write,NotebookEdit', '--disable-slash-commands');
+    deniedTools = [...deniedTools, 'Bash', 'PowerShell', 'Agent', 'mcp__*'];
+    const conflict = extraArgs.find(arg => /^--(?:tools|mcp-config|settings|agents?|plugin-dir|permission-mode|dangerously-skip-permissions)(?:=|$)/.test(arg));
+    if (conflict || permissionMode === 'bypassPermissions') {
+      throw Error(`Windows file isolation cannot be combined with ${conflict?.split('=')[0] || 'bypassPermissions'}. Check Relay's permission mode and Extra args.`);
+    }
   }
   if (permissionMode) args.push('--permission-mode', permissionMode);
   if (model) args.push('--model', model);
@@ -113,7 +126,7 @@ function buildArgs({ context = {}, cwd, stopFile, noTools = false, sessionId, mo
     settings.permissions = { ...settings.permissions, deny: [...new Set([...(settings.permissions?.deny || []), ...deniedTools.map(r => fileRule(r, cwd))])] };
   }
   if (appendSystemPrompt) args.push('--append-system-prompt', appendSystemPrompt); // a task preset's background
-  if (hidePaths?.length || isolated || sealed) Object.assign(settings, sandboxSettings(hidePaths || [], { isolated, sealed }));
+  if (hidePaths?.length || isolated || sealed) Object.assign(settings, sandboxSettings(hidePaths || [], { isolated, sealed }, platform));
   if (noTools) settings.hooks = { ...settings.hooks, PreToolUse: [noToolsHook(), ...(settings.hooks?.PreToolUse || [])] };
   if (stopFile) settings.hooks = { ...settings.hooks, PostToolUse: [...(settings.hooks?.PostToolUse || []), stopHook(stopFile)] };
   if (Object.keys(settings).length) {
@@ -125,7 +138,7 @@ function buildArgs({ context = {}, cwd, stopFile, noTools = false, sessionId, mo
     if (size > SETTINGS_MAX_BYTES) throw new Error(`Claude --settings exceeds the 2 MiB limit (${size} bytes). Refusing to drop worker permissions.`);
     args.push('--settings', workerContext.writeContextFile(context, 'settings.json', json));
   }
-  if (sealed) {
+  if (sealed || filesOnly) {
     const empty = workerContext.writeContextFile(context, 'sealed-servers.json', JSON.stringify({ mcpServers: {} }));
     args.push('--strict-mcp-config', '--mcp-config', empty);
   } else if (context?.mcpFile) {

@@ -19,7 +19,7 @@ const cache = entries => fs.writeFileSync(path.join(store.home(), 'usage.json'),
 
 function sandbox(t, names) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'relay-usage-refresh-'));
-  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  t.after(() => fs.promises.rm(root, { recursive: true, force: true, maxRetries: 10 }));
   Object.assign(process.env, {
     RELAY_HOME: path.join(root, 'home'), RELAY_HUB: path.join(root, 'hub'), RELAY_DESKTOP_DIR: path.join(root, 'desktop'),
     RELAY_LOCAL_COMPUTE: 'off', RELAY_CLAUDE_CMD: JSON.stringify([process.execPath, path.join(__dirname, 'fake-claude.js')]),

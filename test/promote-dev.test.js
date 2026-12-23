@@ -16,8 +16,8 @@ test('promote-dev passes the TAP reporter to npm test, never through NODE_OPTION
 });
 
 test('promotion retries an exact TAP name and refuses persistent and unattributed failures', t => {
-  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'promotion test ')));
-  t.after(() => fs.rmSync(root, { recursive: true }));
+  const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'promotion test ')));
+  t.after(() => fs.promises.rm(root, { recursive: true, force: true, maxRetries: 10 }));
   fs.mkdirSync(path.join(root, 'test'));
   const file = 'test/example.test.js';
   const name = 'load # (a+b)?';
@@ -48,16 +48,38 @@ test('promotion retries an exact TAP name and refuses persistent and unattribute
   assert.equal(fs.readFileSync(path.join(root, 'other-runs'), 'utf8'), '1');
 });
 
+test('promotion isolates a named test when its after hook fails during cleanup', () => {
+  const root = path.resolve(__dirname, '..');
+  const file = 'test/leaders.test.js';
+  const name = 'foreign jobs remain readable, require force for actions, and produce an audit record';
+  const tap = `TAP version 13
+not ok 173 - ${name}
+  ---
+  type: 'test'
+  location: '${path.join(root, file)}:39:1'
+  failureType: 'hookFailed'
+  error: 'ENOTEMPTY: directory not empty, rmdir'
+  code: 'ENOTEMPTY'
+  ...
+# fail 1
+# cancelled 0
+# duration_ms 27709.135
+`;
+  assert.deepEqual(failures(tap, root), [{ file, name, tapName: name, timeout: false }]);
+  assert.throws(() => failures(tap.replace(/^  location: .*$/m, ''), root), /Cannot isolate/);
+  assert.throws(() => failures(tap.replace(name, ''), root), /Cannot isolate/);
+  assert.throws(() => failures(tap.replace(name, file), root), /Cannot isolate file failure/);
+});
+
 test('worker guard kills only dev-worktree runners of this promotion once its run folder is gone', async t => {
-  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'promotion guard ')));
-  t.after(() => fs.rmSync(root, { recursive: true }));
+  const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'promotion guard ')));
   const dev = path.join(root, 'dev'), live = path.join(root, 'live'), run = path.join(root, 'run');
   for (const d of [dev, live, run]) fs.mkdirSync(d);
   const body = 'setInterval(() => {}, 1000);';
   for (const d of [dev, live]) fs.writeFileSync(path.join(d, 'job-runner.js'), body);
   fs.writeFileSync(path.join(dev, 'other.js'), body);
   const guard = require.resolve('../scripts/promote-worker-guard.cjs');
-  const env = { ...process.env, NODE_OPTIONS: `--require "${guard}"`, RELAY_PROMOTE_DEV: dev, RELAY_PROMOTE_RUN: run };
+  const env = { ...process.env, NODE_OPTIONS: `--require "${guard.split(path.sep).join('/')}"`, RELAY_PROMOTE_DEV: dev, RELAY_PROMOTE_RUN: run };
   delete env.NODE_TEST_CONTEXT;
   const { spawn } = require('node:child_process');
   const start = (file, cwd, e = env) => spawn(process.execPath, [file], { cwd, env: e, stdio: 'ignore' });
@@ -67,18 +89,26 @@ test('worker guard kills only dev-worktree runners of this promotion once its ru
   const noEnv = { ...env }; delete noEnv.RELAY_PROMOTE_RUN;
   const unrelated = start(path.join(dev, 'job-runner.js'), dev, noEnv);     // not started by this promotion
   const all = [devRunner, liveRunner, devOther, unrelated];
-  t.after(() => all.forEach(c => c.exitCode === null && c.signalCode === null && c.kill('SIGKILL')));
+  t.after(async () => {
+    // Windows holds each child's working directory open until the process exits.
+    await Promise.all(all.map(c => {
+      if (c.exitCode !== null || c.signalCode !== null) return;
+      return new Promise(resolve => { c.once('exit', resolve); c.kill('SIGKILL'); });
+    }));
+    await fs.promises.rm(root, { recursive: true, force: true, maxRetries: 10 });
+  });
   await new Promise(r => setTimeout(r, 700));
   assert.ok(all.every(c => c.exitCode === null && c.signalCode === null), 'all alive while the run folder exists');
   fs.rmdirSync(run);
   await new Promise(r => setTimeout(r, 1200));
-  assert.equal(devRunner.signalCode, 'SIGKILL');
+  if (process.platform === 'win32') assert.equal(devRunner.exitCode, 1);
+  else assert.equal(devRunner.signalCode, 'SIGKILL');
   assert.deepEqual([liveRunner, devOther, unrelated].map(c => c.exitCode ?? c.signalCode), [null, null, null]);
 });
 
 test('a timed-out test (reported as cancelled) is retryable; another cancellation is not', t => {
-  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'promotion timeout ')));
-  t.after(() => fs.rmSync(root, { recursive: true }));
+  const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'promotion timeout ')));
+  t.after(() => fs.promises.rm(root, { recursive: true, force: true, maxRetries: 10 }));
   fs.mkdirSync(path.join(root, 'test'));
   fs.writeFileSync(path.join(root, 'test/slow.test.js'), `require('node:test')('slow', { timeout: 50 }, () => new Promise(r => setTimeout(r, 500)));`);
   const env = childEnv();

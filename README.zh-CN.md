@@ -21,11 +21,24 @@
 
 <table>
 <tr>
-<td width="33%" align="center"><img src="docs/screenshots/overview.png" alt="概览：本窗口账号、正在运行的任务和最近的任务" width="100%"><br><sub><b>概览</b> · 本窗口、实时任务、最近完成</sub></td>
-<td width="33%" align="center"><img src="docs/screenshots/accounts.png" alt="账号：额度条、恢复时间、每个账号的模型" width="100%"><br><sub><b>账号</b> · 5 小时 / 本周额度，每个账号一个模型</sub></td>
-<td width="33%" align="center"><img src="docs/screenshots/overview-dark.png" alt="深色模式下的面板" width="100%"><br><sub><b>深色模式</b> · 跟随 macOS</sub></td>
+<td width="50%" align="center" valign="top"><img src="docs/screenshots/overview.png" alt="概览：领队账号的本周和 5 小时额度、两个正在运行的任务、一个等账号恢复的任务，以及最近的任务" width="100%"><br><sub><b>概览</b> · 本窗口、运行中和等待中的任务、最近完成</sub></td>
+<td width="50%" align="center" valign="top" rowspan="2"><img src="docs/screenshots/accounts.png" alt="账号：领队、三个 Claude worker 和一个 Codex worker，各有额度条；其中一个 worker 有挂起的任务，并被每周限流限制为一个任务；另一个到了 5 小时上限，有任务在排队" width="100%"><br><sub><b>账号</b> · 本周 / 5 小时额度；每个 worker 可设档位、任务上限、每周限流和模型</sub></td>
+</tr>
+<tr>
+<td width="50%" align="center" valign="top"><img src="docs/screenshots/tasks.png" alt="任务概览：每条工作线一张卡片，一个等你决定，两个正在运行，一个挂起到指定时间" width="100%"><br><sub><b>任务概览</b> · 哪些在运行或挂起，哪些等你决定</sub></td>
 </tr>
 </table>
+
+<details>
+<summary>深色模式和设置</summary>
+<br>
+<table>
+<tr>
+<td width="50%" align="center" valign="top"><img src="docs/screenshots/overview-dark.png" alt="深色模式下的概览页" width="100%"><br><sub><b>深色模式</b> · 跟随 macOS</sub></td>
+<td width="50%" align="center" valign="top"><img src="docs/screenshots/settings.png" alt="设置：领队、语言，以及接管期间允许 Claude 做什么" width="100%"><br><sub><b>设置</b> · 领队、语言、权限</sub></td>
+</tr>
+</table>
+</details>
 
 ## 为什么需要它
 

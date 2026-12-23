@@ -91,11 +91,12 @@ function folderFor(j, settings, folders) {
   if (j.request.readOnly || j.pendingWake) return null;
   const scopes = j.queueScopes !== undefined ? j.queueScopes : require('./workers').cleanScopes(j.cwd, j.request.scope, j.request.writePaths).scopes;
   if (!settings.folderLock && !scopes) return null;
-  if (!folders.has(j.cwd)) folders.set(j.cwd, [
+  const key = require('./paths').key(j.cwd);
+  if (!folders.has(key)) folders.set(key, [
     ...memory.liveScopeLocks(j.cwd, { legacy: !!settings.folderLock }),
     ...memory.queue(j.cwd).map(t => ({ ...t, waitingAt: t.at })),
   ]);
-  return { holders: folders.get(j.cwd), scopes };
+  return { holders: folders.get(key), scopes };
 }
 
 function dispatch(j, account, env, ownWake, folder) {

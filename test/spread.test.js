@@ -242,7 +242,7 @@ test('post checks: the worker\'s slot is free while Relay runs them; the job sho
   s.store.saveSettings({ jobsPerWorker: 1 });
   const project = path.join(s.root, 'project');
   fs.mkdirSync(path.join(project, '.relay'), { recursive: true });
-  fs.writeFileSync(path.join(project, '.relay', 'project.json'), JSON.stringify({ post_checks: [{ name: 'slow', cmd: 'sleep 2; echo checked' }] }));
+  fs.writeFileSync(path.join(project, '.relay', 'project.json'), JSON.stringify({ post_checks: [{ name: 'slow', cmd: `node -e "setTimeout(() => console.log('checked'), 2000)"` }] }));
   const memory = require(`${SRC}/core/memory`);
   const { activeRuns } = require(`${SRC}/core/engine`);
   const { runWorker } = require(`${SRC}/core/workers`);

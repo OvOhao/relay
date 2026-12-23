@@ -69,11 +69,15 @@ const T = require('./helpers/timing');
 const { until } = T; // condition waits with generous, scaled ceilings
 const jobsMod = () => require(`${SRC}/core/jobs`);
 const rec = (id) => jobsMod().read(id);
+const readFile = file => `node -e "process.stdout.write(require('fs').readFileSync('${file}'))"`;
+const statusProbe = readFile('status.json') + ' {run_ids}';
+const expandedProbe = readFile('status.json') + " 'r1'";
 const parkedNo = (id, n) => { const r = rec(id); return r && r.state === 'parked' && (r.wakes || 0) === n ? r : null; };
 
 test('a watch probe that flips wakes the job within one probe interval, long before the fallback timer', async () => {
   // park 120 min with a probe: fallback 360 min (72 s here); the worker's command is probed every 300 "s" (1 s here)
-  const s = sandbox({ w1: ['park:120', 'ok'] }, { tail: ' | watch: test -f done.flag && echo done || echo pending' });
+  const cmd = `node -e "console.log(require('fs').existsSync('done.flag')?'done':'pending')"`;
+  const s = sandbox({ w1: ['park:120', 'ok'] }, { tail: ' | watch: ' + cmd });
   const id = jobId((await toolCall('relay_start', { task: 'launch', cwd: s.project, title: 'Flip' })).text);
   const p = await until(() => { const r = parkedNo(id, 0); return r && r.probe && r.probe.last ? r : null; });
   assert.equal(p.parkMinutes, 360);
@@ -82,7 +86,7 @@ test('a watch probe that flips wakes the job within one probe interval, long bef
   assert.equal(p.probeLog[0].exit, 0);
   await until(() => (rec(id).probeLog || []).some((e) => e.decision === 'unchanged'));
   const poll = await toolCall('relay_poll', { detail: 'full', job_ids: [id] });
-  assert.match(poll.text, /Watch probe \(watching\): `test -f done\.flag && echo done \|\| echo pending`/);
+  assert.ok(poll.text.includes('Watch probe (watching): `' + cmd + '`'));
   assert.match(poll.text, /Park plan: woken by .*360 min; the worker asked for 120\): fallback timer 3× the estimate; watching/);
   const flipAt = Date.now();
   fs.writeFileSync(path.join(s.project, 'done.flag'), '');
@@ -100,8 +104,8 @@ test('a watch probe that flips wakes the job within one probe interval, long bef
   assert.match(fs.readFileSync(jobsMod().logFile(id), 'utf8'), /handing over to a fresh runner .*the watch probe saw a change: .*"done" count 0 → 1/);
 });
 
-test('a `test -f` probe exits 1 until the file appears: those exits are failures, but 1 → 0 before the limit still wakes the job', async () => {
-  const s = sandbox({ w1: ['park:120', 'ok'] }, { tail: ' | watch: test -f done.flag' });
+test('a file existence probe exits 1 until the file appears: those exits are failures, but 1 → 0 before the limit still wakes the job', async () => {
+  const s = sandbox({ w1: ['park:120', 'ok'] }, { tail: ` | watch: node -e "process.exitCode=require('fs').existsSync('done.flag')?0:1"` });
   const id = jobId((await toolCall('relay_start', { task: 'launch', cwd: s.project, title: 'TestF' })).text);
   const p = await until(() => { const r = parkedNo(id, 0); return r && (r.probeLog || []).length ? r : null; });
   assert.equal(p.probeLog[0].decision, 'failed', 'a non-zero exit is not a reading');
@@ -114,7 +118,7 @@ test('a `test -f` probe exits 1 until the file appears: those exits are failures
 });
 
 test('queued -> running -> done: the queue raises the fallback while queued, each start and end wakes the job, queue waits are kept', async () => {
-  const s = sandbox({ w1: ['park:20', 'park:20', 'ok'] }, { tail: ' | runs: r1 | watch: cat status.json' });
+  const s = sandbox({ w1: ['park:20', 'park:20', 'ok'] }, { tail: ' | runs: r1 | watch: ' + readFile('status.json') });
   const status = (st) => fs.writeFileSync(path.join(s.project, 'status.json'), JSON.stringify({ runs: [{ id: 'r1', state: st, updated: Date.now() }] }));
   status('queued');
   // this project's earlier queue waits: q75 of 90 min
@@ -290,12 +294,12 @@ test('an old parked job without a probe still wakes on its timer (why: timer) an
 test('a worker\'s own watch command that reads no run states is replaced by the project probe after 2 readings; the next wake says so and may run it', async () => {
   const s = sandbox({ w1: ['park:120', 'ok'] }, { tail: ' | runs: r1 | watch: echo still-going' });
   fs.mkdirSync(path.join(s.project, '.relay'), { recursive: true });
-  fs.writeFileSync(path.join(s.project, '.relay', 'project.json'), JSON.stringify({ watch_probe: { cmd: 'cat status.json # {run_ids}', interval_sec: 300 } }));
+  fs.writeFileSync(path.join(s.project, '.relay', 'project.json'), JSON.stringify({ watch_probe: { cmd: statusProbe, interval_sec: 300 } }));
   const status = (st) => fs.writeFileSync(path.join(s.project, 'status.json'), JSON.stringify([{ id: 'r1', state: st }]));
   status('queued');
   const id = jobId((await toolCall('relay_start', { task: 'watch r1', cwd: s.project, title: 'Switch', read_only: true })).text);
   const sw = await until(() => { const r = rec(id); return r && r.probe && r.probe.source === 'project' && r.probe.last ? r : null; });
-  assert.equal(sw.probe.cmd, "cat status.json # 'r1'");
+  assert.equal(sw.probe.cmd, expandedProbe);
   assert.equal(sw.probeSwitch.from, 'echo still-going');
   assert.match(sw.probeSwitch.why, /2 readings of the worker's watch command found no run states/);
   assert.deepEqual(sw.probeLog.map((e) => e.decision).slice(0, 3), ['baseline', 'switched to the project probe', 'baseline']);
@@ -307,8 +311,8 @@ test('a worker\'s own watch command that reads no run states is replaced by the 
   const wakeInv = s.invocations()[1];
   assert.match(wakeInv.prompt, /Relay replaced your watch command \(`echo still-going`\) with the project's probe/);
   assert.match(wakeInv.prompt, /Run states read by the watch probe at .*\n- r1: running/);
-  assert.ok(wakeInv.allowedTools.includes("Bash(cat status.json # 'r1')"), 'the read-only check may run the project probe exactly');
-  assert.match(wakeInv.prompt, /you may run exactly: `cat status\.json # 'r1'`/);
+  assert.ok(wakeInv.allowedTools.includes(`Bash(${expandedProbe})`), 'the read-only check may run the project probe exactly');
+  assert.ok(wakeInv.prompt.includes('you may run exactly: `' + expandedProbe + '`'));
   // the worker instructions of a project with a probe ask for watch: project
   assert.match(s.invocations()[0].prompt, /This project has its own status probe/);
 });
@@ -316,7 +320,7 @@ test('a worker\'s own watch command that reads no run states is replaced by the 
 test('watch: project with no run ids anywhere: the job parks on the timer and shows "parked without run ids — probe cannot watch"', async () => {
   const s = sandbox({ w1: ['park:120'] }, { tail: ' | watch: project' });
   fs.mkdirSync(path.join(s.project, '.relay'), { recursive: true });
-  fs.writeFileSync(path.join(s.project, '.relay', 'project.json'), JSON.stringify({ watch_probe: { cmd: 'cat status.json # {run_ids}' } }));
+  fs.writeFileSync(path.join(s.project, '.relay', 'project.json'), JSON.stringify({ watch_probe: { cmd: statusProbe } }));
   const id = jobId((await toolCall('relay_start', { task: 'launch', cwd: s.project, title: 'NoIds' })).text);
   const p = await until(() => parkedNo(id, 0));
   assert.equal(p.probe, null);
@@ -328,7 +332,7 @@ test('watch: project with no run ids anywhere: the job parks on the timer and sh
 });
 
 test('a legacy custom probe printing a PBS qstat table still wakes the job when a job goes from Q to R', async () => {
-  const s = sandbox({ w1: ['park:120', 'ok'] }, { tail: ' | watch: cat qstat.txt' });
+  const s = sandbox({ w1: ['park:120', 'ok'] }, { tail: ' | watch: ' + readFile('qstat.txt') });
   const table = (st) => fs.writeFileSync(path.join(s.project, 'qstat.txt'), `Job id            Name             User              Time Use S Queue\n----------------  ---------------- ----------------  -------- - -----\n4242.srv          train            u1                0        ${st} gpu\n`);
   table('Q');
   const id = jobId((await toolCall('relay_start', { task: 'submit', cwd: s.project, title: 'PBS' })).text);
@@ -352,7 +356,7 @@ test('after a promotion with new output readers, a parked probe\'s first reading
   fs.writeFileSync(jobs.jobFile(id), JSON.stringify({
     id, state: 'parked', request: { task: 't', cwd: s.project, thread: '' }, cwd: s.project, project: 'project', title: 'Legacy', provider: 'claude',
     createdAt: Date.now() - 3600e3, pid: null, log: jobs.logFile(id), wakes: 0, wakeAt: Date.now() + 60000, parkedAt: Date.now() - 1000, sessionId: 'sess-l', account: 'w1', report: 'launched',
-    probe: { cmd: 'grep -H . runs/r7/exit_code', source: 'worker', runIds: [], status: 'active', intervalMs: 300, timeoutMs: 60000, timerAt: Date.now() + 60000, count: 1, failures: 0, queuedSince: {},
+    probe: { cmd: `node -e "const p='runs/r7/exit_code';console.log(p+':'+require('fs').readFileSync(p,'utf8').trim())"`, source: 'worker', runIds: [], status: 'active', intervalMs: 300, timeoutMs: 60000, timerAt: Date.now() + 60000, count: 1, failures: 0, queuedSince: {},
       last: { at: Date.now() - 1000, exit: 0, sig: { exit: 0, states: { '#done': '0' }, ends: {} }, counts: { queued: 0, running: 0, ended: 0, other: 0 }, out: 'runs/r7/exit_code:0' } },
   }));
   jobs.reviveParked(process.env);
@@ -365,9 +369,9 @@ test('after a promotion with new output readers, a parked probe\'s first reading
 });
 
 test('a worker command that fails the same way every run (a write refused in the read-only sandbox) switches to the project probe after 3; the next wake tells the worker why', async () => {
-  const s = sandbox({ w1: ['park:120', 'ok'] }, { tail: ' | runs: r1 | watch: echo "sqlite3.OperationalError: attempt to write a readonly database" 1>&2; exit 1' });
+  const s = sandbox({ w1: ['park:120', 'ok'] }, { tail: ` | runs: r1 | watch: node -e "console.error('sqlite3.OperationalError: attempt to write a readonly database'); process.exitCode=1"` });
   fs.mkdirSync(path.join(s.project, '.relay'), { recursive: true });
-  fs.writeFileSync(path.join(s.project, '.relay', 'project.json'), JSON.stringify({ watch_probe: { cmd: 'cat status.json # {run_ids}', interval_sec: 300 } }));
+  fs.writeFileSync(path.join(s.project, '.relay', 'project.json'), JSON.stringify({ watch_probe: { cmd: statusProbe, interval_sec: 300 } }));
   const status = (st) => fs.writeFileSync(path.join(s.project, 'status.json'), JSON.stringify([{ id: 'r1', state: st }]));
   status('queued');
   const id = jobId((await toolCall('relay_start', { task: 'watch r1', cwd: s.project, title: 'ReadOnly', read_only: true })).text);
@@ -382,15 +386,16 @@ test('a worker command that fails the same way every run (a write refused in the
   assert.match(done.wakeLog[0].why, /run r1 started \(queued → running\)/);
   assert.match(done.wakeLog[0].probeSwitch.why, /failed 3 times in a row/);
   const prompt = s.invocations()[1].prompt;
-  assert.match(prompt, /Relay replaced your watch command .* with the project's probe \(`cat status\.json # 'r1'`\): the watch command failed 3 times/);
-  assert.match(prompt, /Your watch command \(`echo .*`\) failed (in the read-only probe sandbox|when Relay ran it as a watch probe): sqlite3\.OperationalError: attempt to write a readonly database; use `watch: project` or a read-only command\./);
+  assert.match(prompt, /Relay replaced your watch command .* with the project's probe/);
+  assert.ok(prompt.includes("with the project's probe (`" + expandedProbe + "`): the watch command failed 3 times"));
+  assert.match(prompt, /Your watch command \(`node -e .*`\) failed (in the read-only probe sandbox|when Relay ran it as a watch probe): sqlite3\.OperationalError: attempt to write a readonly database; use `watch: project` or a read-only command\./);
 });
 
 test('ssh connection failures retry with backoff and do not switch at once; after 30 min of them the project probe takes over', async () => {
   // minute = 200 ms: retries after 200, 400, 800 ms...; the 30-minute limit is 6 s
-  const s = sandbox({ w1: ['park:120', 'ok'] }, { tail: ' | runs: r1 | watch: echo "Connection timed out during banner exchange" 1>&2; exit 255' });
+  const s = sandbox({ w1: ['park:120', 'ok'] }, { tail: ` | runs: r1 | watch: node -e "console.error('Connection timed out during banner exchange'); process.exitCode=255"` });
   fs.mkdirSync(path.join(s.project, '.relay'), { recursive: true });
-  fs.writeFileSync(path.join(s.project, '.relay', 'project.json'), JSON.stringify({ watch_probe: { cmd: 'cat status.json # {run_ids}', interval_sec: 300 } }));
+  fs.writeFileSync(path.join(s.project, '.relay', 'project.json'), JSON.stringify({ watch_probe: { cmd: statusProbe, interval_sec: 300 } }));
   fs.writeFileSync(path.join(s.project, 'status.json'), JSON.stringify([{ id: 'r1', state: 'running' }]));
   const id = jobId((await toolCall('relay_start', { task: 'watch r1', cwd: s.project, title: 'Ssh' })).text);
   const early = await until(() => { const r = rec(id); return r && r.probe && (r.probe.transient || 0) >= 4 ? r : null; });
@@ -408,7 +413,7 @@ test('ssh connection failures retry with backoff and do not switch at once; afte
 
 test('without a project probe, lasting connection failures make the probe blind: the timer wakes the job, the probe keeps retrying and a working reading clears it', async () => {
   // minute = 100 ms: the 30-minute limit is 3 s; park 120 min: timer 12 s, fallback 36 s
-  const s = sandbox({ w1: ['park:120'] }, { minuteMs: 100, tail: ' | watch: cat net.txt; test ! -f down' });
+  const s = sandbox({ w1: ['park:120'] }, { minuteMs: 100, tail: ` | watch: node -e "const fs=require('fs');process.stdout.write(fs.readFileSync('net.txt'));process.exitCode=fs.existsSync('down')?1:0"` });
   fs.writeFileSync(path.join(s.project, 'net.txt'), 'ssh: connect to host h port 22: Connection timed out\n');
   fs.writeFileSync(path.join(s.project, 'down'), '');
   const id = jobId((await toolCall('relay_start', { task: 'watch', cwd: s.project, title: 'Blind' })).text);
@@ -427,13 +432,13 @@ test('without a project probe, lasting connection failures make the probe blind:
 });
 
 test('a watch command that read exit 0 and then fails (a job that left the queue) wakes the job at once', async () => {
-  const s = sandbox({ w1: ['park:120', 'ok'] }, { tail: ' | watch: cat st.txt' });
+  const s = sandbox({ w1: ['park:120', 'ok'] }, { tail: ` | watch: node -e "const fs=require('fs');if(fs.existsSync('st.txt'))console.log(fs.readFileSync('st.txt','utf8'));else{console.error('missing st.txt');process.exitCode=1}"` });
   fs.writeFileSync(path.join(s.project, 'st.txt'), '4242 R\n');
   const id = jobId((await toolCall('relay_start', { task: 'launch', cwd: s.project, title: 'Gone' })).text);
   await until(() => { const r = parkedNo(id, 0); return r && r.probe && r.probe.last ? r : null; });
   fs.unlinkSync(path.join(s.project, 'st.txt'));
   const done = await until(() => (['done', 'failed'].includes(rec(id).state) ? rec(id) : null));
   assert.equal(done.wakeLog[0].trigger, 'probe');
-  assert.match(done.wakeLog[0].why, /^probe exit code 0 → 1 \(the watch command now fails: cat: st\.txt: No such file or directory\)$/);
+  assert.match(done.wakeLog[0].why, /^probe exit code 0 → 1 \(the watch command now fails: missing st\.txt\)$/);
   assert.doesNotMatch(s.invocations()[1].prompt, /Your watch command/, 'a probe wake already says what changed');
 });

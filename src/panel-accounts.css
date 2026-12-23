@@ -10,8 +10,10 @@
 .u-models { margin: 4px 0 0 46px; font-size: 11px; color: var(--ink-3); overflow-wrap: anywhere; }
 .usage .u-models { grid-column: 1 / -1; margin: 0; }
 .usage .u-reset { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
-.status.job-counts { white-space: normal; }
-.acct-ctl .weekly-pacing { display: inline-flex; align-items: center; gap: 8px; }
+.status.job-counts { display: grid; grid-template-columns: auto minmax(0, 1fr); row-gap: 2px; }
+.status.job-counts .badge { grid-column: 2; justify-self: start; }
+/* A label stays on the same line as its switch. */
+.acct-ctl :is(.weekly-pacing, .ctl-pair) { display: inline-flex; align-items: center; gap: 8px; }
 .aj.run time { flex: none; margin-left: auto; }
 .aj.parked .ic { color: var(--kraft-ink); }
 .aj.queued .ic { color: var(--ink-3); }

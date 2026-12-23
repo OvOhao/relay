@@ -7,11 +7,13 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 
+const { claudePath } = require('../src/core/paths');
+const { shellPath } = require('../src/core/shell');
 const FAKE = path.join(__dirname, 'fake-claude.js');
 const SRC = path.join(__dirname, '..', 'src');
 
 function sandbox(plan, accounts) {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'relay-test-'));
+  const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'relay-test-')));
   Object.assign(process.env, {
     RELAY_HOME: path.join(root, 'home'),
     RELAY_HUB: path.join(root, 'hub'),
@@ -94,7 +96,7 @@ test('Claude writes large permission lists privately beside MCP settings and pre
   assert.ok(Buffer.byteLength(JSON.stringify(args)) < 4096);
   const settings = JSON.parse(fs.readFileSync(file));
   assert.ok(settings.hooks.PostToolUse.length);
-  const base = '/' + s.project.split(path.sep).join('/');
+  const base = '/' + claudePath(s.project);
   assert.deepEqual(settings.permissions, {
     ask: ['Bash'], allow: [...allowedTools, `Edit(${base}/src/**)`], deny: ['WebFetch', ...deniedTools, `Read(${base}/secret)`],
   });
@@ -147,7 +149,7 @@ test('sealed Claude uses only local file tools and its own outputs, including on
     assert.deepEqual(call.settings.sandbox.network.allowedDomains, []);
     assert.ok(call.allowedTools.length && call.allowedTools.every(rule => rule.startsWith('Read(') && rule.endsWith('/' + first.sessionId + '/tool-results/**)')));
     for (const tool of ['WebFetch', 'WebSearch', 'Bash', 'PowerShell', 'Edit', 'Write', 'mcp__*', 'Read(./forbidden)']) assert.ok(call.disallowedTools.includes(tool), tool);
-    for (const name of ['private', 'hidden', '.git']) assert.ok(call.disallowedTools.includes('Read(/' + cwd + '/' + name + ')'), name);
+    for (const name of ['private', 'hidden', '.git']) assert.ok(call.disallowedTools.includes('Read(/' + claudePath(cwd) + '/' + name + ')'), name);
     assert.ok(!fs.existsSync(path.dirname(call.settingsFile)));
   }
   const settings = calls[0].settings;
@@ -168,7 +170,7 @@ test('sealed Claude uses only local file tools and its own outputs, including on
   fs.mkdirSync(other, { recursive: true });
   fs.writeFileSync(path.join(other, 'data'), 'Other session');
   for (const [file_path, expected] of [[saved, 0], [path.join(other, 'data'), 2]]) {
-    const result = require('child_process').spawnSync('/bin/sh', ['-c', command], {
+    const result = require('child_process').spawnSync(shellPath(), ['-c', command], {
       cwd, input: JSON.stringify({ tool_name: 'Read', tool_input: { file_path } }), encoding: 'utf8',
     });
     assert.equal(result.status, expected, file_path + ' ' + result.stderr);
@@ -189,7 +191,7 @@ test('sealed web adds only Claude search and fetch, keeps the file guard and res
   }
   const calls = s.invocations();
   assert.ok(calls[1].resume && calls[2].resume);
-  const hook = (call, tool_name, tool_input) => require('node:child_process').spawnSync('/bin/sh',
+  const hook = (call, tool_name, tool_input) => require('node:child_process').spawnSync(shellPath(),
     ['-c', call.settings.hooks.PreToolUse[0].hooks[0].command], { cwd, input: JSON.stringify({ tool_name, tool_input }) }).status;
   for (const call of calls.slice(0, 2)) {
     assert.ok(call.strictMcp && call.args.includes('--restricted'));
@@ -200,7 +202,7 @@ test('sealed web adds only Claude search and fetch, keeps the file guard and res
     assert.equal(call.settings.permissions.blockReadsOutsideWorkingDirectories, true);
     assert.deepEqual(call.allowedTools.filter(rule => !rule.endsWith('/tool-results/**)')), ['WebSearch', 'WebFetch']);
     for (const rule of ['Agent(web-fetch)', 'Bash', 'PowerShell', 'mcp__*', 'Edit', 'Write', 'WebFetch(domain:localhost)',
-      'WebFetch(domain:*.local)', 'WebFetch(domain:blocked.example)', 'Read(/' + cwd + '/private)']) assert.ok(call.disallowedTools.includes(rule), rule);
+      'WebFetch(domain:*.local)', 'WebFetch(domain:blocked.example)', 'Read(/' + claudePath(cwd) + '/private)']) assert.ok(call.disallowedTools.includes(rule), rule);
     assert.ok(!call.disallowedTools.includes('WebFetch') && !call.disallowedTools.includes('WebSearch'));
     assert.match(call.prompt, /WebSearch and WebFetch for public sources/);
     assert.doesNotMatch(call.prompt, /Do not use external sources|HTTP\(S\) works|watch:/);

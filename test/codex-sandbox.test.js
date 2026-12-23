@@ -15,7 +15,7 @@ const FAKE_CODEX = path.join(__dirname, 'fake-codex.js');
 const SRC = path.join(__dirname, '..', 'src');
 
 function sandbox(plan = {}) {
-  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'relay-cxsb-test-')));
+  const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'relay-cxsb-test-')));
   Object.assign(process.env, {
     RELAY_HOME: path.join(root, 'home'), RELAY_HUB: path.join(root, 'hub'), FAKE_STATE: path.join(root, 'state'), FAKE_PLAN: JSON.stringify(plan),
     RELAY_CLAUDE_CMD: JSON.stringify([process.execPath, FAKE_CLAUDE]), RELAY_CODEX_CMD: JSON.stringify([process.execPath, FAKE_CODEX]), RELAY_TICK: '0.05', RELAY_SLACK: '0',
@@ -95,7 +95,7 @@ const readPaper = `cat paper.tex
 [ "$(grep résumé paper.tex)" = résumé ]
 [ "$(wc -l < paper.tex)" -eq 2 ]`;
 
-test('the sealed shell environment can run the system read tools by name', { skip: process.platform === 'win32' }, () => {
+test('the sealed shell environment can run the system read tools by name', { skip: process.platform === 'win32' && 'The POSIX system read tools are absent from the sealed Windows PATH' }, () => {
   const { root } = sandbox();
   fs.writeFileSync(path.join(root, 'paper.tex'), paper);
   const shell = process.platform === 'darwin' ? '/bin/zsh' : '/bin/sh';
@@ -124,7 +124,8 @@ test('the profile: git dirs outside the job folder writable (hooks and config re
   assert.deepEqual(shellPolicy(a), [`shell_environment_policy.set={GIT_CONFIG_GLOBAL="/dev/null",TMPDIR=${JSON.stringify(tmp)},PATH=${JSON.stringify(codex.sandboxPath())}}`]);
   // PATH without folders under home the sandbox cannot read (the readable program folders stay)
   const h = os.homedir();
-  assert.equal(codex.sandboxPath([path.join(h, '.bun', 'bin'), '/usr/bin', path.join(h, 'x'), '/bin'].join(path.delimiter)), ['/usr/bin', '/bin'].join(path.delimiter));
+  const systemBins = process.platform === 'win32' ? [path.join(process.env.SystemRoot, 'System32'), process.env.SystemRoot] : ['/usr/bin', '/bin'];
+  assert.equal(codex.sandboxPath([path.join(h, '.bun', 'bin'), systemBins[0], path.join(h, 'x'), systemBins[1]].join(path.delimiter)), systemBins.join(path.delimiter));
   // off and on: no proxy, the plain network key
   const off = codex.buildArgs({ model: 'gpt-x', permissionMode: 'default', cwd: wt, sandbox: { ...sb, network: 'off' } });
   assert.ok(perms(off).endsWith(',network={enabled=false}}}') && !off.includes('network_proxy'));
@@ -299,7 +300,8 @@ const realCodex = (() => {
   if (process.platform !== 'darwin') return null;
   try { const p = execFileSync('/bin/sh', ['-c', 'command -v codex'], { encoding: 'utf8' }).trim(); return p || null; } catch { return null; }
 })();
-test('live: the sealed Codex sandbox reads the paper but refuses outside files, home and shell networking', { skip: !realCodex }, (t) => {
+const noLiveSandbox = process.platform !== 'darwin' ? 'These live probes need the macOS Codex sandbox' : !realCodex && 'the Codex CLI is not installed';
+test('live: the sealed Codex sandbox reads the paper but refuses outside files, home and shell networking', { skip: noLiveSandbox }, (t) => {
   const { root, store } = sandbox();
   const cwd = path.join(root, 'review');
   fs.mkdirSync(cwd);
@@ -325,7 +327,7 @@ if nc -nvz -G 2 127.0.0.1 1; then exit 12; fi`;
 });
 
 const nodeReadable = realCodex && ['/usr/local/', '/opt/homebrew/', '/usr/bin/'].some((p) => process.execPath.startsWith(p));
-test('live: the real codex sandbox with Relay\'s write profile: git commit in a linked worktree, loopback listener, no way out, rm -rf, OpenSSL', { skip: !realCodex ? 'the Codex CLI is not installed' : !nodeReadable ? `node (${process.execPath}) is not in a folder the sandbox reads` : false, timeout: 120000 }, () => {
+test('live: the real codex sandbox with Relay\'s write profile: git commit in a linked worktree, loopback listener, no way out, rm -rf, OpenSSL', { skip: noLiveSandbox || (!nodeReadable ? `node (${process.execPath}) is not in a folder the sandbox reads` : false), timeout: 120000 }, () => {
   const s = sandbox();
   delete process.env.RELAY_CODEX_CMD; // the real CLI
   try {

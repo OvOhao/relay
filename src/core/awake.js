@@ -20,7 +20,7 @@ function settings() {
 // Starts caffeinate for this process; returns { pid, args, stop() } or null (setting off, not macOS, cannot start).
 // untilMs: an end time (-t), or null for "until stop() or this process exits".
 function hold({ untilMs = null, pid = process.pid } = {}) {
-  if (!settings().on) return null;
+  if (process.platform === 'win32' || !settings().on) return null;
   const bin = process.env.RELAY_CAFFEINATE || (process.platform === 'darwin' ? '/usr/bin/caffeinate' : '');
   if (!bin) return null;
   const args = ['-i', '-s', '-w', String(pid)];

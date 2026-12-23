@@ -13,7 +13,7 @@ const wait = JSON.stringify({ name: 'relay_wait', args: { job_ids: ['test-job'],
 
 function start(t, script) {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'relay-epipe-'));
-  t.after(() => fs.rmSync(home, { recursive: true }));
+  t.after(() => fs.promises.rm(home, { recursive: true, force: true, maxRetries: 10 }));
   const child = spawn(process.execPath, script ? ['-e', script, call] : [call], {
     env: { ...process.env, RELAY_HOME: home, RELAY_TAKEOVER: '1', RELAY_TEST: '1' },
     timeout: 3000, killSignal: 'SIGKILL', // a spinning child must not outlive the test

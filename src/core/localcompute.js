@@ -76,8 +76,11 @@ const argv0 = (cmd) => path.basename(String(cmd || '').trim().split(/\s+/)[0] ||
 const isInterp = (cmd) => INTERP.test(argv0(cmd));
 const systemDaemon = (p) => process.platform === 'darwin' && p.ppid === 1 && /^\/(?:System|usr\/libexec)\//.test(p.cmd);
 const isRelay = (cmd) => String(cmd || '').includes(RELAY_ROOT);
-const inside = (p, root) => { const a = path.resolve(p); const r = path.resolve(root); return a === r || a.startsWith(r + path.sep); };
-const mentions = (cmd, root) => { const r = path.resolve(root); return String(cmd || '').split(/\s+/).some((t) => t === r || t.startsWith(r + path.sep)); };
+const { within: inside } = require('./paths');
+const mentions = (cmd, root) => (String(cmd || '').match(/"[^"]*"|[^\s]+/g) || []).some(token => {
+  const p = token.replace(/^"|"$/g, '');
+  return path.isAbsolute(p) && inside(p, root);
+});
 
 // ---- configuration ----
 // .relay/project.json `local_compute`: { max_cores, window_sec, action } (core/project.js checks it).
@@ -350,7 +353,9 @@ function cachedConfig(ttlMs = 5 * 60 * 1000) {
 }
 
 // The line added to every Claude worker's instructions in a project that sets local_compute.
-const PROMPT_LINE = 'Run experiments and heavy computation on servers, not on this machine; Relay flags sustained local compute.';
+const PROMPT_LINE = process.platform === 'win32'
+  ? 'Run experiments and heavy computation on servers. Relay cannot monitor local compute on Windows.'
+  : 'Run experiments and heavy computation on servers, not on this machine; Relay flags sustained local compute.';
 
 module.exports = {
   FLAG, ORPHANS, DEFAULTS, INTERVAL_MS, BURST_PROCS, BURST_CPU, PROMPT_LINE,

@@ -154,7 +154,7 @@ process.stdin.on('end', async () => {
       let denied = '';
       if (!process.env.FAKE_HANDOFF_TOOL_RUNS) {
         for (const h of (settings?.hooks?.PreToolUse || []).flatMap((m) => m.hooks || [])) {
-          const o = require('child_process').execFileSync('/bin/sh', ['-c', h.command], { encoding: 'utf8' }).trim();
+          const o = require('child_process').execFileSync(require('../src/core/shell').shellPath(), ['-c', h.command], { encoding: 'utf8' }).trim();
           try { const d = JSON.parse(o).hookSpecificOutput; if (d && d.permissionDecision === 'deny') denied = d.permissionDecisionReason; } catch { /* not JSON */ }
         }
       }
@@ -219,7 +219,7 @@ process.stdin.on('end', async () => {
     out({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'check', is_error: true, content: 'Exit code 7' }] } });
     let stop = false;
     for (const h of hooks) {
-      const o = require('child_process').execFileSync('/bin/sh', ['-c', h.command], { encoding: 'utf8' }).trim();
+      const o = require('child_process').execFileSync(require('../src/core/shell').shellPath(), ['-c', h.command], { encoding: 'utf8' }).trim();
       try { if (o && JSON.parse(o).continue === false) stop = true; } catch { /* not JSON */ }
     }
     if (stop) { out({ type: 'result', subtype: 'success', is_error: false, result: '', stop_reason: 'tool_use', terminal_reason: 'hook_stopped', duration_ms: 5, num_turns: 2 }); return; }

@@ -17,6 +17,10 @@ const RETRY_MINUTES = 5;
 const minuteMs = () => Number(process.env.RELAY_PARK_MINUTE_MS || 60000);
 
 // The worker-side protocol, as written into every worker prompt (all providers).
+const TIMER_ONLY = 'For a timed wake, end your report with RELAY_PARK: <minutes> | <what to check>. Watch commands are disabled because Windows cannot enforce this job’s file restrictions on a probe.';
+const probeGuard = require('./probe').sandboxed()
+  ? 'Relay refuses such commands, and runs it in a sandbox where files and databases are read-only'
+  : 'Relay filters commands but has no filesystem sandbox for probes';
 const INSTRUCTIONS = [
   '- Long-running work (an experiment or training run on a server, a long build or download): you do not have to sit and watch it.',
   '  Once you have launched it AND verified it is actually running, and nothing else useful remains until it finishes, you may park this job:',
@@ -24,7 +28,7 @@ const INSTRUCTIONS = [
   '  then end your reply with this one final line and nothing after it:',
   '  RELAY_PARK: <minutes> | <what to check on wake> | runs: <run ids> | watch: <status command>',
   `  <minutes> is your estimate of the time until the work is done or worth checking (${MIN_MINUTES} to ${MAX_MINUTES}). Relay frees your account meanwhile and resumes this same session at that time with a scheduled check.`,
-  '  When you watch runs or jobs, add `runs:` (their ids, space-separated) and `watch:` with ONE cheap, read-only shell command that prints their status (e.g. a scheduler or run-status query; JSON with a state field per run is best). Relay runs it every few minutes WITHOUT waking you and resumes you as soon as a run starts or ends or its output changes; your minutes then only set a long fallback timer. `watch: project` uses this project\'s own status probe (when it has one; `runs:` fills in its run ids). The command must not write, delete, submit or cancel anything (Relay refuses such commands, and runs it in a sandbox where files and databases are read-only), and must exit 0 whenever it could read the status: a non-zero exit counts as a failed probe. Leave both out when there is nothing to watch.',
+  '  When you watch runs or jobs, add `runs:` (their ids, space-separated) and `watch:` with ONE cheap, read-only shell command that prints their status (e.g. a scheduler or run-status query; JSON with a state field per run is best). Relay runs it every few minutes WITHOUT waking you and resumes you as soon as a run starts or ends or its output changes; your minutes then only set a long fallback timer. `watch: project` uses this project\'s own status probe (when it has one; `runs:` fills in its run ids). The command must not write, delete, submit or cancel anything (' + probeGuard + '), and must exit 0 whenever it could read the status: a non-zero exit counts as a failed probe. Leave both out when there is nothing to watch.',
   '  Never park while work you could still do is pending, and never park without having verified the launched work is running.',
 ].join('\n');
 
@@ -38,7 +42,7 @@ const PROJECT_WATCH = '  This project has its own status probe. When you park to
 // watchProject: the project has a watch_probe; probeSwitch: Relay replaced the worker's own watch command with it;
 // allowCmds: commands the check may run although it is read-only (the project's probe for its run ids).
 // probeFail: why the worker's own watch command failed as a probe (core/probe.js steerLine), so it can fix its watch:.
-const wakePrompt = (n, { manual = false, why = '', probeOut = '', lockFree = false, scopeHeld = false, watchProject = false, probeSwitch = null, probeFail = '', allowCmds = [] } = {}) => [
+const wakePrompt = (n, { timerOnly = false, manual = false, why = '', probeOut = '', lockFree = false, scopeHeld = false, watchProject = false, probeSwitch = null, probeFail = '', allowCmds = [] } = {}) => [
   manual
     ? `Progress check requested by the user now (wake ${n} of the job), before the scheduled time. Check the status of what you launched.\nStart your reply with one line "Progress: <one or two sentences: where it stands, what is done, what is left>": Relay shows that line in a notification.`
     : `Scheduled check (wake ${n} of the job). Check the status of what you launched.`,
@@ -51,10 +55,10 @@ const wakePrompt = (n, { manual = false, why = '', probeOut = '', lockFree = fal
   ...(allowCmds.length ? [`To see live state you may run exactly: ${allowCmds.map((c) => `\`${c}\``).join(', ')} (and the project's health_checks); other commands may be refused in this read-only check.`] : []),
   'If it has finished: collect and verify the results and write the final report (ending with the relay-summary block, as before).',
   'If it will finish within about 15 minutes: stay and monitor until it finishes.',
-  watchProject
+  timerOnly ? TIMER_ONLY : watchProject
     ? 'Otherwise: report progress and park again with a new RELAY_PARK estimate, ending with `| runs: <run ids> | watch: project` while you still watch runs (no custom ssh / qstat watch command: the project has its own probe).'
     : 'Otherwise: report progress and park again with a new RELAY_PARK estimate (keep the runs: and watch: segments while you still watch runs).',
-  `(Park line format, as the very last line: RELAY_PARK: <minutes> | <what to check on wake> | runs: <run ids> | watch: <read-only status command>; minutes ${MIN_MINUTES} to ${MAX_MINUTES}; runs and watch are optional.)`,
+  timerOnly ? '' : `(Park line format, as the very last line: RELAY_PARK: <minutes> | <what to check on wake> | runs: <run ids> | watch: <read-only status command>; minutes ${MIN_MINUTES} to ${MAX_MINUTES}; runs and watch are optional.)`,
 ].join('\n');
 // The prompt that resumes a lock-free check once Relay holds the folder lock for it.
 const WRITE_GRANTED = 'Relay now holds the folder lock for this job, and you have write access. Continue: make the changes you need, then finish with the final report (ending with the relay-summary block) or park again as before.';
@@ -102,4 +106,4 @@ function stripParkLine(report) {
 
 const localTime = (ms) => new Date(ms).toLocaleString([], { weekday: 'short', month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
 
-module.exports = { PROJECT_WATCH, NEED_WRITE, WRITE_GRANTED, needsWrite, parseParkLine, stripParkLine, wakePrompt, INSTRUCTIONS, MIN_MINUTES, MAX_MINUTES, RETRY_MINUTES, maxWakes, minuteMs, localTime };
+module.exports = { TIMER_ONLY, PROJECT_WATCH, NEED_WRITE, WRITE_GRANTED, needsWrite, parseParkLine, stripParkLine, wakePrompt, INSTRUCTIONS, MIN_MINUTES, MAX_MINUTES, RETRY_MINUTES, maxWakes, minuteMs, localTime };

@@ -164,7 +164,7 @@ test('the panel draws nothing while hidden and runs no endless animation', () =>
   assert.match(hide, /es\.close\(\)/);
   assert.match(hide, /clearTimeout\(pollTimer\)/);
   assert.match(hide, /clearInterval\(tickTimer\)/);
-  assert.match(ui, /function schedule\(\) \{\n {2}if \(!SHOWN\) \{ S\.dirty = true; return; \}/);
+  assert.match(ui, /function schedule\(\) \{\r?\n {2}if \(!SHOWN\) \{ S\.dirty = true; return; \}/);
   assert.match(ui, /window\.relayShown = /);
   // only the small spinner (shown during a sign-in, a reading or a pending check) may loop
   const loops = css.split('\n').filter((l) => /infinite/.test(l));

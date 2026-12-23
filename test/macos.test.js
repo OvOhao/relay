@@ -27,7 +27,7 @@ function sandbox() {
   return root;
 }
 
-test('the desktop app\'s Claude Code is found inside its macOS app bundle, newest version first', { skip: !posix }, () => {
+test('the desktop app\'s Claude Code is found inside its macOS app bundle, newest version first', { skip: !posix && 'Windows does not use macOS application bundles' }, () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'relay-bundle-'));
   const make = (v, build, rel) => {
     const p = path.join(root, v, build, rel);
@@ -49,7 +49,7 @@ test('the desktop app\'s Claude Code is found inside its macOS app bundle, newes
   }
 });
 
-test('open at login is a LaunchAgent that starts Relay hidden, packaged or from source', { skip: !posix }, () => {
+test('open at login is a LaunchAgent that starts Relay hidden, packaged or from source', { skip: !posix && 'LaunchAgents are unavailable on Windows' }, () => {
   const root = sandbox();
   process.env.RELAY_LAUNCH_AGENTS_DIR = path.join(root, 'LaunchAgents');
   try {
@@ -87,7 +87,7 @@ test('Remove Relay also removes the open-at-login agent', async () => {
   }
 });
 
-test('PATH for an app opened from Finder: the login shell first, then what was there, then the install folders, no repeats', { skip: !posix }, () => {
+test('PATH for an app opened from Finder: the login shell first, then what was there, then the install folders, no repeats', { skip: !posix && 'Windows has no Finder login shell' }, () => {
   const { mergePath, standardDirs } = require(`${SRC}/core/platform`);
   const merged = mergePath('/a:/b', '/usr/bin:/b:/c', standardDirs()).split(':');
   assert.deepEqual(merged.slice(0, 4), ['/a', '/b', '/usr/bin', '/c']);
@@ -139,7 +139,7 @@ test('the sh hook\'s raw headers (spaces, a stray %) are accepted, not turned in
   }
 });
 
-test('stopping a run stops what it started too (its own process group)', { skip: !posix }, async () => {
+test('stopping a run stops what it started too (process group or Windows taskkill)', async () => {
   const root = sandbox();
   const pidFile = path.join(root, 'grandchild.pid');
   process.env.RELAY_CLAUDE_CMD = JSON.stringify([process.execPath, path.join(__dirname, 'helpers', 'grandchild.js')]);

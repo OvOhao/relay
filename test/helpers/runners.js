@@ -7,7 +7,8 @@ const path = require('path');
 const { execFileSync } = require('child_process');
 
 function isRunnerOf(pid, id) {
-  if (process.platform === 'win32') return true;
+  if (pid === process.pid || pid === process.ppid) return false;
+  if (process.platform === 'win32') return require('../../src/core/shell').windowsRunner(pid, id);
   try {
     const cmd = execFileSync('ps', ['-p', String(pid), '-o', 'command='], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] });
     return cmd.includes('job-runner') && cmd.includes(id);
@@ -22,7 +23,7 @@ function killRunners(home) {
   for (const name of names) {
     let rec = null;
     try { rec = JSON.parse(fs.readFileSync(path.join(dir, name), 'utf8')); } catch { continue; }
-    if (!rec || !rec.pid || !isRunnerOf(rec.pid, rec.id)) continue;
+    if (!rec || !rec.pid || ['done', 'failed', 'cancelled'].includes(rec.state) || !isRunnerOf(rec.pid, rec.id)) continue;
     try { process.kill(rec.pid, 'SIGKILL'); n++; } catch { /* gone */ }
   }
   return n;

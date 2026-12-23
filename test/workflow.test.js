@@ -10,6 +10,7 @@ const WAIT_SEC = require('./helpers/timing').sec(90); // relay_wait's ceiling: i
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
+const { claudePath } = require('../src/core/paths');
 const { spawn } = require('child_process');
 
 const FAKE_CLAUDE = path.join(__dirname, 'fake-claude.js');
@@ -17,7 +18,7 @@ const FAKE_CODEX = path.join(__dirname, 'fake-codex.js');
 const SRC = path.join(__dirname, '..', 'src');
 
 function sandbox(plan = {}, accounts = [['lead', { desktop: true }], ['w1']]) {
-  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'relay-flow-test-')));
+  const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'relay-flow-test-')));
   Object.assign(process.env, {
     RELAY_HOME: path.join(root, 'home'),
     RELAY_HUB: path.join(root, 'hub'),
@@ -94,7 +95,7 @@ test('patterns: globs, folders cover their contents, nothing escapes cwd; expans
   s.write('ideas/beta/runs/r2/deep/x.bin');
   s.write('ideas/beta/plan.md');
   s.write('.gitignore', 'runs/\n');
-  const got = p.expandPattern(s.project, 'ideas/*/runs/**').map((f) => path.relative(s.project, f)).sort();
+  const got = p.expandPattern(s.project, 'ideas/*/runs/**').map((f) => path.relative(s.project, f).split(path.sep).join('/')).sort();
   assert.deepEqual(got, ['ideas/alpha/runs/r1/out.json', 'ideas/beta/runs/r2/deep/x.bin']);
   assert.equal(p.ideaOf('ideas/alpha/reviews/r.md'), 'alpha');
   assert.equal(p.ideaOf('notes/r.md'), '');
@@ -132,6 +133,19 @@ test('project config: found in cwd or a parent up to the git root (nearest wins)
 
 // ---- isolated jobs and hide_paths ----
 
+test('a hidden glob with no initial matches still restricts access to new files', async () => {
+  const s = sandbox({ w1: ['ok'] });
+  const result = await workers().runWorker({ task: 'review', cwd: s.project, hidePaths: ['private/*.md'] });
+  assert.ok(result.ok, result.text);
+  const inv = s.last();
+  assert.ok(inv.disallowedTools.includes(`Read(/${claudePath(s.project)}/private/*.md)`));
+  if (process.platform === 'win32') {
+    assert.equal(inv.settings.sandbox.enabled, false);
+    assert.ok(inv.disallowedTools.includes('Bash') && inv.disallowedTools.includes('PowerShell'));
+    assert.match(inv.prompt, /Only file tools are available/);
+  }
+});
+
 test('isolated: no ledger in the prompt, Read deny rules for hide_paths and Relay\'s records, threads stay isolated', async () => {
   const s = sandbox({ w1: ['ok'] });
   const memory = require(`${SRC}/core/memory`);
@@ -160,13 +174,13 @@ test('isolated: no ledger in the prompt, Read deny rules for hide_paths and Rela
   assert.equal(inv.memoryOffEnv, '1');
   assert.equal(inv.settings.autoMemoryEnabled, false);
   assert.equal(inv.settings.includeGitInstructions, false);
-  assert.ok(inv.disallowedTools.includes(`Read(/${path.join(s.project, '.git')}/**)`), inv.disallowedTools.join('\n'));
-  assert.ok(inv.disallowedTools.includes(`Read(/${path.join(process.env.RELAY_HOME, 'accounts', 'w1', 'projects', '*', 'memory', '**')})`), inv.disallowedTools.join('\n'));
-  assert.ok(inv.settings.sandbox.filesystem.denyRead.includes(path.join(s.project, '.git')));
-  assert.ok(inv.settings.sandbox.filesystem.denyRead.includes(path.dirname(memDir)));
-  const abs = (rel) => `/${path.join(s.project, rel)}`;
+  assert.ok(inv.disallowedTools.includes(`Read(/${claudePath(path.join(s.project, '.git'))}/**)`), inv.disallowedTools.join('\n'));
+  assert.ok(inv.disallowedTools.includes(`Read(/${claudePath(path.join(process.env.RELAY_HOME, 'accounts', 'w1', 'projects', '*', 'memory', '**'))})`), inv.disallowedTools.join('\n'));
+  assert.ok(inv.settings.sandbox.filesystem.denyRead.includes(claudePath(path.join(s.project, '.git'))));
+  assert.ok(inv.settings.sandbox.filesystem.denyRead.includes(claudePath(path.dirname(memDir))));
+  const abs = (rel) => `/${claudePath(path.join(s.project, rel))}`;
   for (const rule of [`Read(${abs('reviews/a.md')})`, `Read(${abs('reviews/a.md')}/**)`, `Read(${abs('ideas/*/reviews')})`, `Read(${abs('ideas/*/reviews')}/**)`,
-    `Read(/${path.join(process.env.RELAY_HOME, 'projects', '**')})`, `Read(/${path.join(process.env.RELAY_HOME, 'jobs', '**')})`]) {
+    `Read(/${claudePath(path.join(process.env.RELAY_HOME, 'projects', '**'))})`, `Read(/${claudePath(path.join(process.env.RELAY_HOME, 'jobs', '**'))})`]) {
     assert.ok(inv.disallowedTools.includes(rule), `${rule} in ${inv.disallowedTools}`);
   }
   // Read deny rules do not stop shell commands: the bash sandbox denies reading the same paths (globs expanded)
@@ -174,10 +188,17 @@ test('isolated: no ledger in the prompt, Read deny rules for hide_paths and Rela
   assert.equal(s.invocations()[0].settings.sandbox, undefined, 'no sandbox for a job without hidden paths');
   assert.deepEqual(Object.keys(s.invocations()[0].settings), ['hooks'], 'only Relay\'s turn-boundary stop hook');
   const sb = inv.settings && inv.settings.sandbox;
-  assert.ok(sb && sb.enabled && sb.failIfUnavailable && sb.allowUnsandboxedCommands === false, JSON.stringify(inv.settings));
+  assert.equal(sb.enabled, process.platform !== 'win32');
+  if (process.platform === 'win32') {
+    for (const tool of ['Bash', 'PowerShell', 'mcp__*', 'Agent']) assert.ok(inv.disallowedTools.includes(tool));
+    assert.equal(inv.args[inv.args.indexOf('--tools') + 1], 'Read,Grep,Glob,Edit,Write,NotebookEdit');
+    assert.ok(inv.strictMcp && !inv.mcpNames.length);
+    assert.match(inv.prompt, /Shell commands, subagents and MCP are disabled/);
+  }
+  assert.ok(sb.failIfUnavailable && sb.allowUnsandboxedCommands === false, JSON.stringify(inv.settings));
   assert.deepEqual(sb.network, { allowedDomains: ['*'] });
   for (const p of [path.join(s.project, 'reviews/a.md'), path.join(process.env.RELAY_HOME, 'projects'), path.join(process.env.RELAY_HOME, 'jobs')]) {
-    assert.ok(sb.filesystem.denyRead.includes(p), `${p} in ${sb.filesystem.denyRead}`);
+    assert.ok(sb.filesystem.denyRead.includes(claudePath(p)), `${p} in ${sb.filesystem.denyRead}`);
   }
   assert.match(r.text, /· isolated/);
   const entry = memory.readLedger(s.project).at(-1);
@@ -319,7 +340,7 @@ test('write_paths: default permission mode with Edit/Write allow rules; a change
   assert.equal(r.ok, true, r.text);
   const inv = s.last();
   assert.equal(inv.permissionMode, 'default');
-  const abs = `/${path.join(s.project, 'notes')}`;
+  const abs = `/${claudePath(path.join(s.project, 'notes'))}`;
   assert.deepEqual(inv.allowedTools.filter((r) => !r.includes('/tool-results/')), ['Bash(npm test)', `Edit(${abs})`, `Edit(${abs}/**)`, `Write(${abs})`, `Write(${abs}/**)`]);
   assert.ok(inv.allowedTools.some((r) => r.endsWith('/*/tool-results/**)')), 'its own saved tool outputs are readable');
   assert.match(inv.prompt, /You may create or change files ONLY under: notes/);
@@ -367,7 +388,7 @@ test('protected_paths: deny rules for writing jobs, a change fails the job (appe
   const ok = await workers().runWorker({ task: 'analyse', cwd: s.project });
   assert.equal(ok.ok, true, ok.text);
   const inv = s.last();
-  const plan = `/${path.join(s.project, 'plans/*.frozen.md')}`;
+  const plan = `/${claudePath(path.join(s.project, 'plans/*.frozen.md'))}`;
   for (const rule of [`Edit(${plan})`, `Write(${plan})`]) assert.ok(inv.disallowedTools.includes(rule), rule);
   assert.ok(!inv.disallowedTools.some((r) => r.includes('runs')), 'append-only: no deny rule, checked afterwards');
   assert.match(inv.prompt, /never change, move or delete: plans\/\*\.frozen\.md, ideas\/\*\/runs\/\*\* \(new files may be added\)/);
@@ -428,7 +449,7 @@ test('post_checks: {each:} with {file} and {idea}, {changed_files}, when changed
     post_checks: [
       { name: 'audit numbers', cmd: '{each:ideas/*/reviews/*.md} echo audit {file} --idea {idea}' },
       { name: 'changed', cmd: 'echo CHANGED: {changed_files}' },
-      { name: 'freeze check', cmd: 'echo frozen-ok; exit 3', when: 'changed:plans/**' },
+      { name: 'freeze check', cmd: `node -e "console.log('frozen-ok'); process.exitCode=3"`, when: 'changed:plans/**' },
       { name: 'never', cmd: 'echo should-not-run', when: 'changed:nothing/**' },
       { name: 'per idea', cmd: '{each:ideas/**} echo verify {idea}' },
     ],
@@ -455,7 +476,7 @@ test('post_checks: {each:} with {file} and {idea}, {changed_files}, when changed
   assert.match(memory.ledgerText(s.project), /· CHECKS_FAILED/);
 
   // a check that runs too long is stopped and counts as failed
-  s.config({ post_checks: [{ name: 'slow', cmd: 'sleep 20', timeout_sec: 0.5 }] });
+  s.config({ post_checks: [{ name: 'slow', cmd: 'node -e "setTimeout(() => {}, 20000)"', timeout_sec: 0.5 }] });
   delete process.env.FAKE_WRITE;
   const t0 = Date.now();
   const slow = await workers().runWorker({ task: 'x', cwd: s.project, scope: ['notes'] });

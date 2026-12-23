@@ -11,8 +11,10 @@ const jobs = require('../src/core/jobs');
 const memory = require('../src/core/memory');
 
 test.beforeEach(t => {
-  process.env.RELAY_HOME = fs.mkdtempSync(path.join(os.tmpdir(), 'relay-leaders-'));
-  t.after(() => fs.rmSync(process.env.RELAY_HOME, { recursive: true }));
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'relay-leaders-'));
+  process.env.RELAY_HOME = home;
+  // Unlike rmSync, async rm rescans on retry if a detached prune or scheduler pass adds files.
+  t.after(() => fs.promises.rm(home, { recursive: true, force: true, maxRetries: 10 }));
   store.save([{ name: 'desktop', desktop: true }]);
   leaders.change({ name: 'ide', provider: 'google' });
 });

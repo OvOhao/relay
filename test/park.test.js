@@ -159,7 +159,7 @@ test('at most RELAY_MAX_WAKES scheduled checks, then the job fails with a clear 
   process.env.RELAY_MAX_WAKES = '2';
   // a post check that always runs (and fails): only the final segment runs it (earlier parks do not)
   fs.mkdirSync(path.join(s.project, '.relay'), { recursive: true });
-  fs.writeFileSync(path.join(s.project, '.relay', 'project.json'), JSON.stringify({ post_checks: [{ name: 'final check', cmd: 'echo FINAL-CHECK-RAN; exit 3' }] }));
+  fs.writeFileSync(path.join(s.project, '.relay', 'project.json'), JSON.stringify({ post_checks: [{ name: 'final check', cmd: `node -e "console.log('FINAL-CHECK-RAN'); process.exitCode=3"` }] }));
   const jobs = require(`${SRC}/core/jobs`);
   const id = jobId((await toolCall('relay_start', { task: 'x', cwd: s.project })).text);
   const w = await toolCall('relay_wait', { detail: 'full', job_ids: [id], timeout_sec: WAIT_SEC, include_parked: false });

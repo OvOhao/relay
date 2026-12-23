@@ -109,7 +109,7 @@ test('helpers: own area from scope / write_paths / output_file, own edit calls, 
     { name: 'NotebookEdit', input: { notebook_path: '/x/proj/n.ipynb' } }, { name: 'Edit', input: { file_path: '/x/proj/refused.js' }, error: true },
     { name: 'Bash', input: { command: 'touch /x/proj/sh.js' } },
   ], { cwd });
-  assert.deepEqual([...own].sort(), ['/x/proj/n.ipynb', '/x/proj/src/a.js', '/x/proj/src/b.js']);
+  assert.deepEqual([...own].sort(), ['n.ipynb', 'src/a.js', 'src/b.js'].map(f => path.resolve(cwd, f)));
   const { mine, others } = p.attributeChanges([{ abs: '/x/proj/src/a.js' }, { abs: '/x/proj/ideas/a/1' }, { abs: '/x/proj/ideas/b/2' }], { area, own });
   assert.deepEqual(mine.map((c) => c.abs), ['/x/proj/src/a.js', '/x/proj/ideas/a/1']);
   assert.deepEqual(others.map((c) => c.abs), ['/x/proj/ideas/b/2']);
@@ -117,7 +117,7 @@ test('helpers: own area from scope / write_paths / output_file, own edit calls, 
   // a worker reports paths under the real path of a symlinked cwd
   const real = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'relay-attr-link-')));
   const link = `${real}-link`;
-  fs.symlinkSync(real, link);
+  fs.symlinkSync(real, link, 'junction');
   assert.equal(p.cwdForm(link, path.join(real, 'a', 'b.js')), path.join(link, 'a', 'b.js'));
   fs.rmSync(link);
 });
@@ -305,7 +305,7 @@ test('a writing job without scope while other jobs write in the folder: post che
 test('post checks time cap (postChecksMaxSec): the check it cuts is stopped, the rest are not run, the job is CHECKS_INCOMPLETE', async () => {
   const s = sandbox();
   s.store.saveSettings({ postChecksMaxSec: 1.5 });
-  s.config({ post_checks: [{ name: 'quick', cmd: 'echo ok' }, { name: 'long', cmd: 'echo started; sleep 20' }, { name: 'after', cmd: 'echo never' }, { name: 'per idea', cmd: '{each:ideas/**} echo {idea}' }] });
+  s.config({ post_checks: [{ name: 'quick', cmd: 'echo ok' }, { name: 'long', cmd: "node -e \"console.log('started'); setTimeout(() => {}, 20000)\"" }, { name: 'after', cmd: 'echo never' }, { name: 'per idea', cmd: '{each:ideas/**} echo {idea}' }] });
   process.env.FAKE_WRITE = 'ideas/a/x.md';
   const t0 = Date.now();
   const r = await require(`${SRC}/core/workers`).runWorker({ task: 'x', cwd: s.project, scope: ['ideas/a'] });

@@ -42,7 +42,7 @@ function sandbox(plan, { minuteMs = 200, copy = false } = {}) {
   };
   const edit = (rel, from, to) => {
     const f = path.join(src, rel);
-    const s = fs.readFileSync(f, 'utf8');
+    const s = fs.readFileSync(f, 'utf8').replace(/\r\n/g, '\n');
     assert.ok(s.includes(from), `${rel} contains ${from}`);
     fs.writeFileSync(f, s.replace(from, to));
   };

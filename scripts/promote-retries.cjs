@@ -1,5 +1,5 @@
-// npm test writes Node's TAP reporter to the suite log. Only ordinary named
-// test failures with a complete summary are eligible for a retry.
+// npm test writes Node's TAP reporter to the suite log. Only failures tied to
+// a named top-level test in a complete run are eligible for a retry.
 const fs = require('node:fs');
 const path = require('node:path');
 const { spawnSync } = require('node:child_process');
@@ -13,12 +13,12 @@ function failures(tap, root) {
     const end = lines.indexOf('  ...', i + 1);
     const details = lines.slice(i + 1, end).join('\n');
     const location = /^  location: '(.+):\d+:\d+'$/m.exec(details)?.[1];
-    if (!name || end < 0 || !location || !/^  failureType: '(?:testCodeFailure|testTimeoutFailure)'$/m.test(details)
+    if (!name || end < 0 || !location || !/^  failureType: '(?:testCodeFailure|testTimeoutFailure|hookFailed)'$/m.test(details)
         || /^(?:not )?ok \d+/m.test(details) || lines[i + 1] !== '  ---') {
       throw Error('Cannot isolate ' + line);
     }
-    const file = path.relative(root, path.resolve(root, location));
-    if (!/^test\/[^/]+\.test\.js$/.test(file) || name === file || name === location) {
+    const file = path.relative(root, path.resolve(root, location)).split(path.sep).join('/');
+    if (!/^test\/[^/]+\.test\.js$/.test(file) || name.split(path.sep).join('/') === file || name === location) {
       throw Error('Cannot isolate file failure ' + line);
     }
     failed.push({ name: name.replace(/\\([\\#])/g, '$1'), tapName: name, file, timeout: /^  failureType: 'testTimeoutFailure'$/m.test(details) });

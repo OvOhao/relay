@@ -16,7 +16,9 @@ const T = {
     leader_pending: 'Start a new session in the Claude app and Relay will recognise which account this window uses.',
     activity: 'Activity', recent: 'Recent', idle: 'Nothing running. Keep working in Claude as usual.',
     stop: 'Stop', starting: 'Starting…', continuing_on: (x) => `Continuing on ${x}`, takeover_tag: 'Takeover',
-    waiting_until: (x) => `All accounts are recharging · continues ${x} ·`,
+    waiting_until: time => `All accounts are recharging · continues ${time}`,
+    waiting_account: (name, time) => `Waiting for ${name} · back ${time}`,
+    waiting_reset: time => `Waiting for quota · back ${time}`, waiting_worker: 'Waiting for a worker',
     finished: 'Finished', failed: 'Could not finish', stopped: 'Stopped', flagged: (f) => `Flagged: ${f} (resolve with relay_ack once checked)`,
     local_tag: 'Local compute',
     local_tip: (l) => `${l.flags.join(', ')}: this job ran heavy computation on this Mac${l.peakCores ? ` (up to ${l.peakCores} cores)` : ''}${l.orphans ? `; ${l.orphans} process${l.orphans === 1 ? '' : 'es'} still running after it ended` : ''}. Experiments belong on servers. Details in relay_poll; resolve with relay_ack.`,
@@ -62,6 +64,9 @@ const T = {
     model_custom_title: 'Choose a model', model_custom_sub: 'An alias (haiku, sonnet, opus, fable) or a full model id such as claude-haiku-5-5 or claude-fable-5-1. Leave empty for the account default.',
     model_label: 'Model',
     // settings
+    set_leaders: 'Leaders', leader_connected: 'Connected', leader_seen: time => `Last seen ${time}`, leader_unseen: 'Never connected',
+    leader_inbox: n => `Inbox (${n})`, inbox_for: name => `${name} inbox`, inbox_empty: 'Empty', jobs_for: name => `${name} jobs`,
+    leader_name: 'Leader name', leader_provider: 'Provider', leader_add: 'Add leader',
     set_lang: 'Language', set_perm: 'While taking over, Claude may',
     perm_auto: 'Decide like your own window (auto)', perm_auto_d: 'Claude Code’s auto mode: routine commands run, risky ones are refused. Works with the rules below.',
     perm_acceptEdits: 'Edit files', perm_acceptEdits_d: 'Changes files in the project. Shell commands are not run.',
@@ -140,7 +145,9 @@ const T = {
     leader_pending: '在 Claude App 里新开一个会话，Relay 就会认出这个窗口用的是哪个账号。',
     activity: '动态', recent: '最近', idle: '暂时没有任务，照常在 Claude 里工作就行。',
     stop: '停止', starting: '正在启动…', continuing_on: (x) => `正在 ${x} 上继续`, takeover_tag: '接管',
-    waiting_until: (x) => `所有账号都在恢复额度 · ${x} 自动继续 ·`,
+    waiting_until: time => `所有账号都在恢复额度 · ${time} 自动继续`,
+    waiting_account: (name, time) => `等待 ${name} · ${time} 恢复额度`,
+    waiting_reset: time => `等待额度恢复 · ${time} 自动继续`, waiting_worker: '等待空闲的 worker',
     finished: '已完成', failed: '未能完成', stopped: '已停止', flagged: (f) => `有标记：${f}（核查后用 relay_ack 标为已处理）`,
     local_tag: '本机计算',
     local_tip: (l) => `${l.flags.join('、')}：这个任务在本机跑了大量计算${l.peakCores ? `（最高 ${l.peakCores} 个核）` : ''}${l.orphans ? `；结束后还有 ${l.orphans} 个进程在跑` : ''}。实验应放在服务器上。详情见 relay_poll，核查后用 relay_ack 标为已处理。`,
@@ -183,6 +190,9 @@ const T = {
     model_haiku_d: '轻量，省额度', model_sonnet_d: '均衡', model_opus_d: '强，全面', model_fable_d: '能力最强，单独计周额度',
     model_custom_title: '选择模型', model_custom_sub: '填别名（haiku、sonnet、opus、fable）或完整模型 ID，比如 claude-haiku-5-5、claude-fable-5-1。留空表示账号默认。',
     model_label: '模型',
+    set_leaders: '领队', leader_connected: '已连接', leader_seen: time => `上次连接 ${time}`, leader_unseen: '尚未连接',
+    leader_inbox: n => `收件箱（${n}）`, inbox_for: name => `${name} 的收件箱`, inbox_empty: '暂无消息', jobs_for: name => `${name} 的任务`,
+    leader_name: '领队名称', leader_provider: '服务商', leader_add: '添加领队',
     set_lang: '语言', set_perm: '接管期间允许 Claude',
     perm_auto: '像你的窗口一样自动判断（auto）', perm_auto_d: '使用 Claude Code 的 auto 模式：常规命令直接执行，有风险的操作会被拒绝。可以和下面的规则一起用。',
     perm_acceptEdits: '修改文件', perm_acceptEdits_d: '可修改项目内的文件，不执行命令。',
@@ -592,6 +602,8 @@ function modelChip(a) {
 }
 
 const isCodex = (a) => a.provider === 'codex';
+// Starting a sign-in signs a healthy account out, so its card leaves these buttons to the ⋯ menu.
+const codexNeedsSignIn = (a) => a.status === 'login' || ['starting', 'waiting', 'failed', 'cancelled'].includes(a.codexLogin?.phase);
 function codexControls(a) {
   const login = a.codexLogin;
   const active = ['starting', 'waiting'].includes(login?.phase);
@@ -602,8 +614,10 @@ function codexControls(a) {
     modelChip(a),
     h('button', { class: 'chip-btn', type: 'button', 'data-act': 'effort', 'data-name': a.name, 'aria-haspopup': 'menu', 'aria-expanded': 'false', title: t('effort_tip') },
       h('span', {}, `${t('f_effort')} ${a.effort || t('effort_default')}`), icon('down', 'ic xs')),
-    button('codex-signin', 'signin_again', { disabled: active, class: a.status === 'login' ? 'btn sm primary' : 'btn sm' }),
-    active ? button('codex-cancel', 'cancel') : button('codex-device', 'codex_device'),
+    ...(codexNeedsSignIn(a) ? [
+      button('codex-signin', 'signin_again', { disabled: active, class: a.status === 'login' ? 'btn sm primary' : 'btn sm' }),
+      active ? button('codex-cancel', 'cancel') : button('codex-device', 'codex_device'),
+    ] : []),
     login ? h('span', { role: 'status', class: 'selectable' }, t('codex_' + login.phase), login.message ? ' · ' + login.message : '') : null,
   ];
 }
@@ -654,9 +668,8 @@ function workerControls(a) {
     h('span', { class: 'ctl-k' }, t('tier')), tierSeg(a), maxJobsCtl(a),
     a.desktop ? null : h('span', {}, t('worker_takes_jobs')),
     a.desktop ? null : switchBtn(a.acceptsJobs, 'takes-jobs', t('worker_takes_jobs'), a.name),
-    a.desktop || a.provider !== 'codex' ? null : h('span', { title: t('worker_takes_code_jobs_d') }, t('worker_takes_code_jobs')),
-    a.desktop || a.provider !== 'codex' ? null : switchBtn(a.acceptsWriteJobs !== false, 'takes-code-jobs', t('worker_takes_code_jobs'), a.name),
-    a.status === 'limited' ? h('span', {}, t('resets_at', fmtTime(a.blockedUntil))) : null,
+    a.desktop || a.provider !== 'codex' ? null : h('span', { class: 'ctl-pair', title: t('worker_takes_code_jobs_d') }, t('worker_takes_code_jobs'),
+      switchBtn(a.acceptsWriteJobs !== false, 'takes-code-jobs', t('worker_takes_code_jobs'), a.name)),
     a.status === 'login' ? null : h('button', { class: 'btn sm push', type: 'button', 'data-act': 'check-progress', 'data-name': a.name, title: t('check_progress_tip') }, icon('refresh', 'ic sm'), t('check_progress')));
 }
 function leaderSwitch(a) {
@@ -737,27 +750,45 @@ function workerLine(account, model) {
   if (!account) return h('div', { class: 'job-who' }, h('span', { class: 'who' }, t('starting')));
   return h('div', { class: 'job-who' }, h('span', { class: 'who selectable', title: labelOf(account) }, labelOf(account)), model ? h('span', { class: 'model', title: model }, `\u00a0· ${model}`) : null); // a flex item drops a plain leading space
 }
+function resetView(r) {
+  // A queued ticket can already have a reset while it still waits for its folder.
+  if (r.status !== 'waiting' || (r.folderPos && !r.pid)) return null;
+  // A worker that has already launched can carry its reset only in the ISO
+  // reason used by relay_poll and relay_status. Prefer the queue's numeric time.
+  const reason = r.waitingUntil && r.pinnedAccount ? '' : r.waitReason || r.lastLine;
+  const limit = reason && /^(?:Waiting for a worker: )?waiting for (.+?) — limited until (\d{4}-\d\d-\d\dT[\d:.]+Z)/.exec(reason);
+  const until = r.waitingUntil || (limit && Date.parse(limit[2]) / 1000);
+  if (!until) return null;
+  const time = fmtTime(until);
+  const name = r.pinnedAccount || limit?.[1];
+  if (name) return { text: t('waiting_account', name, time), until };
+  const all = S.accounts.length && S.accounts.every(a => a.status === 'limited');
+  return { text: t(all ? 'waiting_until' : 'waiting_reset', time), until };
+}
+function resetLine({ text, until }) {
+  return h('div', { class: 'job-meta' }, text, ' · ', h('b', { class: 'num', 'data-cd': until }, fmtCountdown(until)));
+}
 // A job's open LOCAL_HEAVY_COMPUTE / LOCAL_ORPHANS (the tray's sampler): a warning badge.
 const localTag = (l) => (l ? h('span', { class: 'badge warn', title: t('local_tip', l) }, t('local_tag')) : null);
 function runCard(r) {
   const waiting = r.status === 'waiting';
+  const reset = resetView(r);
   return h('article', { class: `card job ${waiting ? 'waiting' : ''}`, 'data-key': `r-${r.id}` },
     h('div', { class: 'job-top' }, h('span', { class: 'job-proj', title: r.cwd }, r.project), r.thread ? h('span', { class: 'tag', title: r.thread }, r.thread) : null,
       r.priority && r.priority !== 'normal' ? h('span', { class: `tag prio-${r.priority}`, title: t('prio')[r.priority] }, t('prio')[r.priority]) : null, localTag(r.local)),
     r.title ? h('div', { class: 'job-title selectable', title: r.title }, r.title) : null,
-    workerLine(r.account || r.ranOn, r.model || acctOf(r.account || r.ranOn)?.model || ''),
-    waiting && r.waitingUntil ? h('div', { class: 'job-meta' }, t('waiting_until', fmtTime(r.waitingUntil)), ' ', h('b', { class: 'num', 'data-cd': r.waitingUntil }, fmtCountdown(r.waitingUntil))) : null,
-    liveRow(r.lastLine),
+    waiting ? null : workerLine(r.account || r.ranOn, r.model || acctOf(r.account || r.ranOn)?.model || ''),
+    reset ? resetLine(reset) : liveRow(r.lastLine || (waiting && (r.waitReason || t('waiting_worker')))),
     h('div', { class: 'progress', 'aria-hidden': 'true' }));
 }
 function takeoverCard(j) {
   const waiting = j.status === 'waiting';
+  const reset = resetView(j);
   return h('article', { class: `card job ${waiting ? 'waiting' : ''}`, 'data-key': `j-${j.id}` },
     h('div', { class: 'job-top' }, h('span', { class: 'job-proj', title: j.cwd }, j.project), h('span', { class: 'tag accent' }, t('takeover_tag')),
       h('button', { class: 'btn sm quiet', type: 'button', 'data-act': 'stop', 'data-id': j.id }, icon('stop', 'ic sm'), t('stop'))),
-    waiting && j.waitingUntil
-      ? h('div', { class: 'job-meta' }, t('waiting_until', fmtTime(j.waitingUntil)), ' ', h('b', { class: 'num', 'data-cd': j.waitingUntil }, fmtCountdown(j.waitingUntil)))
-      : h('div', { class: 'job-who' }, h('span', { class: 'who' }, j.account ? t('continuing_on', labelOf(j.account)) : t('starting'))),
+    reset ? resetLine(reset)
+      : h('div', { class: 'job-who' }, h('span', { class: 'who' }, waiting ? t('waiting_worker') : j.account ? t('continuing_on', labelOf(j.account)) : t('starting'))),
     liveRow(j.lastLine),
     h('div', { class: 'progress', 'aria-hidden': 'true' }));
 }
@@ -773,15 +804,21 @@ function recentItems() {
   }));
   return [...takeovers, ...runs].sort((a, b) => b.at - a.at).slice(0, 5);
 }
-function recentRow(it) {
+function recentView(it) {
+  // Keep the account in the tooltip so a long email never crowds out the title.
   const who = it.account ? labelOf(it.account) : '';
-  const meta = [it.project, who].filter(Boolean).join(' · ');
+  const project = it.project === it.title ? '' : it.project;
   // flags Relay raised that the leader has not resolved yet (relay_ack clears them): a warning badge
   const flagged = it.flags && it.flags.length ? t('flagged', it.flags.join(', ')) : '';
-  return h('li', { class: `recent-row ${it.ok ? (flagged ? 'flagged' : 'ok') : 'bad'}`, 'data-key': it.key, title: `${it.title}\n${meta} · ${t(it.state)}${flagged ? `\n${flagged}` : ''}` },
+  const details = [project, who, t(it.state)].filter(Boolean).join(' · ');
+  return { project, flagged, tooltip: [it.title, details, flagged].filter(Boolean).join('\n') };
+}
+function recentRow(it) {
+  const { project, flagged, tooltip } = recentView(it);
+  return h('li', { class: `recent-row ${it.ok ? (flagged ? 'flagged' : 'ok') : 'bad'}`, 'data-key': it.key, title: tooltip },
     icon(it.ok && !flagged ? 'check' : 'alert', 'ic sm'), h('span', { class: 'sr' }, flagged ? `${t(it.state)}. ${flagged}` : t(it.state)),
     h('span', { class: 'recent-title' }, it.title),
-    meta ? h('span', { class: 'recent-meta' }, meta) : null,
+    project ? h('span', { class: 'recent-meta' }, project) : null,
     it.at ? h('time', { class: 'num', 'data-age': it.at, datetime: new Date(it.at).toISOString() }, fmtAge(it.at)) : null);
 }
 
@@ -860,9 +897,9 @@ const taskOpen = new Set();
 let taskFilter = '';
 const taskWords = {
   zh: { active: '进行中', running: '进行中', queued: '排队中', parked: '挂起', action: '需要处理', decision: '等你决定',
-    today: '今天完成', done: '已完成', earlier: '显示更早', doing: '现在在做', next: '下一步', resolve: '已解决', copy: '复制', pending: '待分配', wakes: '醒' },
+    today: '今天完成', done: '已完成', failed: '失败', cancelled: '已取消', earlier: '显示更早', doing: '现在在做', next: '下一步', resolve: '已解决', copy: '复制', pending: '待分配', wakes: '醒' },
   en: { active: 'In progress', running: 'Running', queued: 'Queued', parked: 'Parked', action: 'Needs attention', decision: 'Your decisions',
-    today: 'Completed today', done: 'Completed', earlier: 'Show earlier', doing: 'Working on', next: 'Next step', resolve: 'Resolve', copy: 'Copy', pending: 'Unassigned', wakes: 'wake' },
+    today: 'Completed today', done: 'Completed', failed: 'Failed', cancelled: 'Cancelled', earlier: 'Show earlier', doing: 'Working on', next: 'Next step', resolve: 'Resolve', copy: 'Copy', pending: 'Unassigned', wakes: 'wake' },
 };
 const tw = key => taskWords[LANG][key];
 function taskText(value) {
@@ -893,7 +930,7 @@ function threadCard(row) {
     ], 'thread-summary'),
     taskOpen.has(row.id) && h('div', { class: 'thread-detail selectable' },
       doing && h('p', {}, tw('doing') + ' · ' + doing), next && h('p', {}, tw('next') + ' · ' + next),
-      row.flags.map(f => h('p', {}, taskText(f))), row.questions.map(q => h('p', {}, q.id + ' · ' + taskText(q.text))),
+      row.flags.map(f => h('p', {}, f === 'wake_overdue' ? t(f) : taskText(f))), row.questions.map(q => h('p', {}, q.id + ' · ' + taskText(q.text))),
       row.log.map(l => h('small', {}, taskText(l))),
       row.jobs.map(id => h('div', {}, id, ' ', h('button', { class: 'btn sm', 'data-act': 'task-copy', 'data-id': id }, tw('copy')))),
       row.jobs.length > 0 && h('button', { class: 'btn sm', 'data-act': 'task-doc', 'data-owner': row.owner, 'data-id': row.jobs.at(-1) }, t('task_doc'))));
@@ -1001,6 +1038,30 @@ function ruleList(key, desc, none, addLabel) {
       : h('p', { class: 'rules-none' }, none),
     h('div', { class: 'rules-add' }, h('button', { class: 'btn sm', type: 'button', 'data-act': 'rule-add', 'data-list': key }, icon('plus', 'ic sm'), addLabel)));
 }
+function leaderSettings() {
+  const providers = { google: 'Google', openai: 'OpenAI', anthropic: 'Anthropic' };
+  const rows = (S.leaders || []).map(l => {
+    const seen = !l.lastSeen ? t('leader_unseen') : Date.now() - l.lastSeen < 65000
+      ? t('leader_connected') : t('leader_seen', fmtTime(l.lastSeen / 1000));
+    return h('div', { class: 'card row leader-row', 'data-key': `leader:${l.name}` },
+      h('div', { class: 'row-text' }, h('b', {}, l.name + ' · ' + (providers[l.provider] || l.provider)), h('small', {}, seen)),
+      h('div', { class: 'leader-actions' },
+        h('button', { class: 'btn sm', type: 'button', 'data-act': 'leader-inbox', 'data-name': l.name }, t('leader_inbox', l.unread)),
+        h('button', { class: 'btn sm', type: 'button', 'data-act': 'leader-jobs', 'data-name': l.name }, t('set_jobs')),
+        l.automatic ? null : h('button', { class: 'btn sm danger', type: 'button', 'data-act': 'leader-remove', 'data-name': l.name }, t('remove'))));
+  });
+  return [
+    rows,
+    S.inboxName ? h('div', { class: 'card leader-detail' }, h('b', {}, t('inbox_for', S.inboxName)), S.inboxMessages.length
+      ? S.inboxMessages.map(m => h('div', {}, m.from + ' · ' + m.subject, h('pre', {}, m.body))) : ' · ' + t('inbox_empty')) : null,
+    S.jobsName ? h('div', { class: 'card leader-detail' }, h('b', {}, t('jobs_for', S.jobsName)), (S.leaderJobs || []).filter(j => j.ownerLeader === S.jobsName)
+      .map(j => h('p', {}, [j.id, tw(j.state) || j.state, j.title].join(' · ')))) : null,
+    h('div', { class: 'card row leader-form', 'data-key': 'leader-add' },
+      h('input', { id: 'leader-name', type: 'text', placeholder: t('leader_name'), 'aria-label': t('leader_name') }),
+      h('select', { id: 'leader-provider', 'aria-label': t('leader_provider') }, Object.entries(providers).map(([value, label]) => h('option', { value }, label))),
+      h('button', { class: 'btn', type: 'button', 'data-act': 'leader-add' }, t('leader_add'))),
+  ];
+}
 const PERMS = ['auto', 'acceptEdits', 'bypassPermissions', 'plan'];
 function settingsView() {
   const lang = S.settings.language === 'zh' ? 'zh' : 'en';
@@ -1012,19 +1073,7 @@ function settingsView() {
       h('button', { class: 'icon-btn', type: 'button', 'data-act': 'back', 'aria-label': t('back'), title: t('back') }, icon('back')),
       h('h1', { id: 'set-h' }, t('settings'))),
     h('div', { class: 'scroll', id: 'settings-scroll' }, h('div', { class: 'panel' },
-      group('leaders', 'Leaders', (S.leaders || []).map(l => h('div', { class: 'card row' },
-        h('div', { class: 'row-text' }, h('b', {}, l.name + ' · ' + l.provider),
-          h('small', {}, l.lastSeen && Date.now() - l.lastSeen < 65000 ? 'Connected' : l.lastSeen ? 'Last seen ' + new Date(l.lastSeen).toLocaleString() : 'Never connected')),
-        h('button', { 'data-act': 'leader-inbox', 'data-name': l.name }, 'Inbox (' + l.unread + ')'),
-        h('button', { 'data-act': 'leader-jobs', 'data-name': l.name }, 'Jobs'),
-        l.automatic ? null : h('button', { 'data-act': 'leader-remove', 'data-name': l.name }, 'Remove'))),
-        S.inboxName ? h('div', { class: 'card' }, h('b', {}, S.inboxName + ' inbox'), S.inboxMessages.length ?
-          S.inboxMessages.map(m => h('p', {}, m.from + ' · ' + m.subject, h('pre', {}, m.body))) : ' · Empty') : null,
-        S.jobsName ? h('div', { class: 'card' }, h('b', {}, S.jobsName + ' jobs'), (S.leaderJobs || []).filter(j => j.ownerLeader === S.jobsName)
-          .map(j => h('p', {}, [j.id, j.state, j.title].join(' · ')))) : null,
-        h('div', { class: 'card row' }, h('input', { id: 'leader-name', placeholder: 'Leader name', 'aria-label': 'Leader name' }),
-          h('select', { id: 'leader-provider', 'aria-label': 'Provider' }, ['google', 'openai', 'anthropic'].map(p => h('option', { value: p }, p))),
-          h('button', { 'data-act': 'leader-add' }, 'Add leader'))),
+      group('leaders', t('set_leaders'), leaderSettings()),
       group('lang', t('set_lang'), h('div', { class: 'card row' },
         h('div', { class: 'seg wide', role: 'radiogroup', 'aria-labelledby': 'g-lang' }, langBtn('en', 'English'), langBtn('zh', '中文')))),
       group('perm', t('set_perm'), h('div', { class: 'card list', role: 'radiogroup', 'aria-labelledby': 'g-perm' }, PERMS.map((m) =>
@@ -1240,6 +1289,10 @@ function moreMenu(anchor, a) {
     a.desktop || codex ? null : { label: t('set_leader'), icon: 'monitor', run: guard(() => api('/api/accounts/desktop', { name: a.name })) },
     { label: t('refresh_usage'), icon: 'refresh', run: guard(() => { S.manual[a.name] = Date.now(); schedule(); return api('/api/usage/refresh', { name: a.name }); }) },
     codex ? null : { label: t('signin_again'), icon: 'login', run: guard(() => api('/api/accounts/login', { name: a.name })) },
+    ...(codex && !codexNeedsSignIn(a) ? [
+      { label: t('signin_again'), icon: 'login', run: guard(() => codexSignIn(a.name, false)) },
+      { label: t('codex_device'), icon: 'login', run: guard(() => codexSignIn(a.name, true)) },
+    ] : []),
     !a.worker || codex ? null : { label: t('check_health'), icon: 'check', run: guard(() => api('/api/health', { name: a.name })) },
     'sep',
     { label: t('remove'), icon: 'trash', danger: true, run: guard(() => removeAccount(a)) },

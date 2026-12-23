@@ -4,6 +4,7 @@
 const fs = require('fs');
 const path = require('path');
 const net = require('node:net');
+const paths = require('./core/paths');
 
 // Claude's domain rules match hostnames, not the IP addresses returned by DNS.
 const localSuffixes = ['localhost', 'local', 'localdomain', 'internal', 'lan', 'home', 'home.arpa', 'corp', 'intranet'];
@@ -53,7 +54,7 @@ function permitted({ tool_name: tool, tool_input: input }, cwd, outputs) {
   if (glob && (path.isAbsolute(glob) || glob.startsWith('~') || glob.includes('..'))) return false;
   const root = fs.realpathSync(cwd);
   const candidate = path.resolve(cwd, file);
-  const inside = (p, dir) => p === dir || p.startsWith(dir + path.sep);
+  const inside = paths.within;
   // Reject unrelated paths before even looking them up. Account projects can be symlinked.
   const bases = [cwd, root, ...outputs];
   if (process.env.CLAUDE_CONFIG_DIR) bases.push(...outputs.map(dir =>

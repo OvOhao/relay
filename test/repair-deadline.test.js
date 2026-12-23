@@ -81,7 +81,7 @@ const until = async (fn, ms = 20000) => {
   }
 };
 // a check that fails the first `failFor` times it runs, then passes (its counter lives outside the project folder)
-const flakyCheck = (counter, failFor, extra = 'echo BROKEN-LINE-42') => `n=$(cat ${JSON.stringify(counter)} 2>/dev/null || echo 0); n=$((n+1)); echo $n > ${JSON.stringify(counter)}; if [ $n -le ${failFor} ]; then ${extra}; exit 1; fi; echo fine`;
+const flakyCheck = (counter, failFor) => `node -e "const fs=require('fs'), p=process.argv[1]; const n=fs.existsSync(p)?Number(fs.readFileSync(p))+1:1; fs.writeFileSync(p,String(n)); if(n<=${failFor}){console.error('BROKEN-LINE-42');process.exitCode=1}else console.log('fine')" "${counter.split(path.sep).join('/')}"`;
 
 // ---- A: post_checks_repair ----
 
@@ -118,7 +118,7 @@ test('post_checks_repair: a failing check gets one repair turn in the same sessi
 
 test('post_checks_repair: still failing after the repair: CHECKS_FAILED; long outputs reach the worker cut to 4,000 characters', async () => {
   const s = sandbox({ w1: ['ok', 'ok'] });
-  s.config({ post_checks_repair: 1, post_checks: [{ name: 'a', cmd: 'for i in $(seq 1 400); do echo "line $i of a long failing output xxxxxxxxxxxxxxxx"; done; exit 2' }, { name: 'b', cmd: 'echo b-broken; exit 3' }] });
+  s.config({ post_checks_repair: 1, post_checks: [{ name: 'a', cmd: `node -e "for(let i=1;i<=400;i++) console.log('line '+i+' of a long failing output xxxxxxxxxxxxxxxx'); process.exitCode=2"` }, { name: 'b', cmd: `node -e "console.log('b-broken'); process.exitCode=3"` }] });
   process.env.FAKE_WRITE = 'notes.txt';
   const r = await workers().runWorker({ task: 'write notes', cwd: s.project });
   assert.equal(r.ok, true);
@@ -373,7 +373,7 @@ test('the panel: a "Takes code jobs" switch on Codex worker cards only, its API 
   const ctx = { h: (tag, attrs, ...kids) => ({ tag, attrs, kids }), t: (key) => key, tierSeg: () => null, maxJobsCtl: () => null, icon: () => null, fmtTime: String };
   vm.runInNewContext(src.slice(src.indexOf('function switchBtn('), src.indexOf('\n}', src.indexOf('function switchBtn(')) + 2), ctx);
   vm.runInNewContext(src.slice(src.indexOf('function workerControls('), src.indexOf('function leaderSwitch(')), ctx);
-  const codeSwitch = (a) => ctx.workerControls(a).kids.find((k) => k?.attrs?.['data-act'] === 'takes-code-jobs');
+  const codeSwitch = (a) => ctx.workerControls(a).kids.flatMap((k) => [k, ...(k?.kids || [])]).find((k) => k?.attrs?.['data-act'] === 'takes-code-jobs');
   const off = codeSwitch({ worker: true, name: 'cx1', provider: 'codex', acceptsJobs: true, acceptsWriteJobs: false });
   assert.equal(off.attrs.role, 'switch');
   assert.equal(off.attrs['aria-checked'], 'false');

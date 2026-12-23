@@ -69,7 +69,7 @@ test('a git failure is retried, logged with its reason, and a walk on one side i
   const logs = [];
   const once = await p.compareSnapshots(r.root, null, before, { log: (m) => logs.push(m) });
   assert.equal(once.unverifiable, '');
-  assert.deepEqual(once.changes.map((c) => [path.relative(r.root, c.abs), c.kind]), [['src/a.py', 'changed']]);
+  assert.deepEqual(once.changes.map((c) => [path.relative(r.root, c.abs).split(path.sep).join('/'), c.kind]), [['src/a.py', 'changed']]);
   assert.match(logs[0], /git ls-files failed in .*: exit 128: simulated git ls-files failure \(test\) \(\d+\.\d s\)/);
 
   // after: git fails twice (walk), then once more when retaken in git mode: UNVERIFIABLE, no changes listed
@@ -82,7 +82,7 @@ test('a git failure is retried, logged with its reason, and a walk on one side i
   r.fail(2);
   const retaken = await p.compareSnapshots(r.root, null, before, { log: () => {} });
   assert.equal(retaken.unverifiable, '');
-  assert.deepEqual(retaken.changes.map((c) => path.relative(r.root, c.abs)), ['src/a.py'], 'no .venv / .pytest_cache "added"');
+  assert.deepEqual(retaken.changes.map((c) => path.relative(r.root, c.abs).split(path.sep).join('/')), ['src/a.py'], 'no .venv / .pytest_cache "added"');
 
   // before made by the walk (git failed then), after by git: the after side is retaken as a walk, and compared
   r.fail(2);
@@ -92,7 +92,7 @@ test('a git failure is retried, logged with its reason, and a walk on one side i
   r.w('ideas/i1/plan.md', 'edited');
   const mixed = await p.compareSnapshots(r.root, null, walkBefore, { log: () => {} });
   assert.equal(mixed.unverifiable, '');
-  assert.deepEqual(mixed.changes.map((c) => path.relative(r.root, c.abs)), ['ideas/i1/plan.md']);
+  assert.deepEqual(mixed.changes.map((c) => path.relative(r.root, c.abs).split(path.sep).join('/')), ['ideas/i1/plan.md']);
 
   // a truncated before list can never be compared
   const truncated = await p.snapshot(r.root, null, { walkOnly: true });

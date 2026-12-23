@@ -318,7 +318,7 @@ test('a pause stops new jobs only: a run already on the account keeps it for its
   fresh._unreserve();
 });
 
-test('a limited worker card shows the reset alongside its accessible takes-jobs switch', () => {
+test('a limited worker card has an accessible takes-jobs switch and leaves the reset time to the status line and usage bar', () => {
   const src = fs.readFileSync(path.join(__dirname, '..', 'ui', 'app.js'), 'utf8');
   const ctx = {
     h: (tag, attrs, ...kids) => ({ tag, attrs, kids }), t: (key, value) => value || key,
@@ -331,7 +331,7 @@ test('a limited worker card shows the reset alongside its accessible takes-jobs 
   assert.equal(toggle.attrs.role, 'switch');
   assert.equal(String(toggle.attrs['aria-checked']), 'false');
   assert.equal(toggle.attrs['data-name'], 'worker');
-  assert.ok(card.kids.some(k => k?.kids?.includes('12345')));
+  assert.ok(!JSON.stringify(card).includes('12345'), 'not repeated beside the switches');
 });
 
 test('Codex workers share four reservations across accounts', () => {
