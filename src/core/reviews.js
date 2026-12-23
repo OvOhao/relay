@@ -119,6 +119,8 @@ function changes(loop, before, after) {
 }
 async function start(args, owner) {
   if (typeof args.cwd !== 'string' || !path.isAbsolute(args.cwd) || !nonempty(args.title) || !Object.hasOwn(template.roles, args.kind)) throw Error('Provide cwd, title and a supported kind.');
+  const paper = args.kind === 'paper';
+  if (paper && Object.hasOwn(args, 'self_review')) throw Error('Paper reviews do not accept self_review. The author keeps their self-review to themselves.');
   const cwd = fs.realpathSync(args.cwd);
   const id = args.loop_id ?? digest(cwd).slice(0, 12) + '-' + crypto.randomBytes(12).toString('hex');
   let loop, round, task;
@@ -141,13 +143,13 @@ async function start(args, owner) {
     if (prev) sections.push('First classify every earlier point as resolved / partly / not resolved, using lines beginning with Previous point N: resolved / partly / not resolved, followed by the rationale. Then review changes and new issues. Base the revision plan for the next version on those checks and the remaining work.',
       'Previous review:\n' + read(artifact(id, prev.n, 'review')), 'Author responses:\n' + read(artifact(id, prev.n, 'response')), 'Unified diff:\n' + changes(loop, prev.docs, round.docs));
     sections.push(...round.docs.map(d => d.name + '\n' + read(path.join(directory(id), d.snapshot))));
-    task = template.prompt(args.kind, sections);
+    task = template.prompt(args.kind, sections, { revision: !!prev });
     loop.rounds.push(round);
     lock.writeJson(file(id), loop);
   });
   try {
     const r = await jobs.start({ task, cwd, preset: 'none', title: loop.title, thread: 'review-' + round.job, agent: 'claude', model: 'opus', effort: 'xhigh',
-      isolated: true, read_only: true, hide_paths: ['.relay-reviews'], output_file: publicPath(id, 'round-' + round.n + '-review.md'), overwrite: true },
+      isolated: true, read_only: true, ...(paper ? { sealed: true, web: true } : {}), hide_paths: ['.relay-reviews'], output_file: publicPath(id, 'round-' + round.n + '-review.md'), overwrite: true },
     { ownerLeader: owner, reviewRound: { id, n: round.n, job: round.job } });
     if (!r.job) throw Error(r.text);
   } catch (error) {

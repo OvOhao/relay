@@ -340,6 +340,85 @@ test('isolated Claude job: other sessions\' folders (tool-results...) that exist
   assert.ok(s.last().disallowedTools.includes(`Read(/${path.join(own, 'sess-old')}/**)`));
 });
 
+test('3,000 sibling projects keep isolated Claude and Codex commands small, without hiding new tool results', async (t) => {
+  const s = sandbox({ w1: ['ok'], cx: ['ok'] }, [['w1'], ['w2'], ['w3'], ['alias'], ['cx', { provider: 'codex' }]]);
+  t.after(() => fs.rmSync(s.root, { recursive: true, force: true }));
+  const roots = ['w1', 'w2', 'w3'].map(n => path.join(s.store.get(n).configDir, 'projects'));
+  const name = require('../src/core/sessions').projectFolderName(s.project);
+  const others = [];
+  for (const root of roots) {
+    for (let i = 0; i < 1000; i++) {
+      const sibling = path.join(root, i === 0 ? name.slice(0, -1) : i % 2 ? name + '-other-' + i : '-other-project-' + i);
+      fs.mkdirSync(path.join(sibling, 'memory'), { recursive: true });
+      others.push(sibling);
+    }
+  }
+  const alias = s.store.get('alias').configDir;
+  fs.mkdirSync(alias, { recursive: true });
+  fs.symlinkSync(roots[0], path.join(alias, 'projects'), 'junction');
+  const own = path.join(roots[0], name);
+  fs.mkdirSync(path.join(own, 'old', 'tool-results'), { recursive: true });
+  const job = { task: 'review', cwd: s.project, readOnly: true, isolated: true };
+  const run = await workers().runWorker({ ...job, account: 'w1' });
+  assert.ok(run.ok, run.text);
+  const inv = s.last();
+  const size = args => args.reduce((n, arg) => n + Buffer.byteLength(arg) + 1, 0);
+  assert.ok(size(inv.args) < 20000);
+  assert.ok(!inv.args.includes('--disallowedTools'));
+  assert.ok(path.isAbsolute(inv.settingsFile));
+  assert.ok(!fs.existsSync(path.dirname(inv.settingsFile)), 'settings directory cleaned on close');
+  const sandboxPaths = inv.settings.sandbox.filesystem.denyRead;
+  const readPaths = inv.settings.permissions.deny.filter(r => r.startsWith('Read(/')).map(r => r.slice(6, -1).replace(/\/\*\*$/, ''));
+  const { matchPath } = P();
+  for (const patterns of [sandboxPaths, readPaths]) {
+    assert.ok(patterns.length < 100, patterns.length + ' denies');
+    assert.equal(patterns.filter(p => p.endsWith('/*/memory') && p.startsWith(roots[0])).length, 1);
+    assert.ok(!patterns.some(p => p.startsWith(alias)), 'shared projects root listed only by real path');
+    const blocked = file => patterns.some(pattern => matchPath(pattern, file));
+    for (const sibling of others) assert.ok(blocked(path.join(sibling, 'old', 'tool-results', 'x')), sibling);
+    for (const rel of ['memory/MEMORY.md', 'old.jsonl', 'old/tool-results/x', 'new/subagents/agent.jsonl']) {
+      assert.ok(blocked(path.join(own, rel)), rel);
+    }
+    for (const root of roots) assert.ok(!blocked(path.join(root, name, 'new', 'tool-results', 'x')), root);
+  }
+  const cx = await workers().runWorker({ ...job, agent: 'codex', account: 'cx' });
+  assert.ok(cx.ok, cx.text);
+  const exec = s.invocations().find(i => i.kind === 'exec');
+  assert.ok(size(exec.args) < 20000);
+  const profile = exec.args.find(a => a.startsWith('permissions='));
+  assert.ok(profile.includes(`${JSON.stringify(process.env.RELAY_HOME)}="deny"`));
+  assert.ok(!profile.includes(roots[0]));
+  t.diagnostic(`argv bytes: Claude ${size(inv.args)}, Codex ${size(exec.args)}. Claude settings: ${Buffer.byteLength(JSON.stringify(inv.settings))} bytes.`);
+});
+
+test('isolation keeps both cwd spellings and resumed sessions, even above the old 1,500-session limit', t => {
+  const s = sandbox();
+  t.after(() => fs.rmSync(s.root, { recursive: true, force: true }));
+  const cwd = path.join(s.root, 'link');
+  const real = path.join(s.project, 'long-'.repeat(42));
+  fs.mkdirSync(real);
+  fs.symlinkSync(real, cwd, 'junction');
+  const projects = path.join(s.store.get('w1').configDir, 'projects');
+  const names = require('../src/core/sessions').folderNames(cwd);
+  assert.equal(names.length, 2);
+  const [linked, hashed] = names.map(n => path.join(projects, n));
+  const differentHash = hashed.slice(0, -1) + 'other';
+  for (const d of [linked, hashed, differentHash]) fs.mkdirSync(path.join(d, 'resume'), { recursive: true });
+  for (let i = 0; i < 1501; i++) fs.mkdirSync(path.join(hashed, 'old-' + i));
+  const p = P();
+  const iso = p.isolationDenies({ cwd, configDirs: [s.store.get('w1').configDir], ownSessions: ['resume'] });
+  const denied = p.compactDenies(iso.abs, { keep: [cwd, ...iso.own] });
+  assert.equal(denied.filter(d => d.startsWith(path.join(hashed, 'old-'))).length, 1501);
+  assert.equal(iso.rules.filter(r => r.includes(path.join(hashed, 'old-'))).length, 1501);
+  assert.ok(denied.includes(differentHash));
+  for (const d of [linked, hashed]) {
+    for (const session of ['resume', 'new']) {
+      const result = path.join(d, session, 'tool-results', 'x');
+      assert.ok(!denied.some(pattern => p.matchPath(pattern, result)), result);
+    }
+  }
+});
+
 test('isOwnProjectFolder follows Claude Code\'s folder names, also cut at 200 characters with a hash', () => {
   const p = P();
   assert.equal(p.ccProjectName('/Users/a b/x_y.z'), '-Users-a-b-x-y-z');

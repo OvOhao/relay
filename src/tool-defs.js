@@ -3,22 +3,24 @@
 // definitions again after Relay is updated (and tell the window they changed) without being restarted.
 
 const DETAIL = { type: 'string', enum: ['brief', 'full'], default: 'brief', description: 'Applies when collecting results (run, wait, poll). Brief returns the summary, actionable checks and report location. Full returns the detailed report.' };
+const EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent'];
 
 const workerSchema = {
   type: 'object',
   properties: {
     task: { type: 'string', description: 'Complete instructions: the goal, what "done" looks like, how to verify. Self-contained.' },
-    cwd: { type: 'string', description: 'Absolute path of the project folder the worker should work in (normally this session\'s working directory).' },
-    context: { type: 'string', description: 'Background from this conversation the worker needs: the user\'s goal in their words, decisions already made, constraints, relevant files, what has been tried.' },
+    cwd: { type: 'string', description: 'Absolute path of the worker’s project folder.' },
+    context: { type: 'string', description: 'Relevant background, decisions, constraints, files and prior attempts.' },
     thread: { type: 'string', description: 'Short kebab-case name for this line of work, e.g. "auth-refactor". Reuse it to continue; omit for a one-off.' },
     read_only: { type: 'boolean', description: 'True for investigation or review that must not change any file.' },
     account: { type: 'string', description: 'Worker name or email from relay_status.' },
+    account_fallback: { type: 'boolean', description: 'Run elsewhere if account cannot.' },
     model: { type: 'string', description: 'Worker model alias such as "fable", or a full model id.' },
     effort: {
-      type: 'string', enum: ['low', 'medium', 'high', 'xhigh', 'max'],
-      description: 'Optional reasoning effort for the worker (Claude Code\'s --effort). Omit to use the project\'s or account\'s own setting. Applies to this call only, also when continuing a thread.',
+      type: 'string', enum: EFFORTS,
+      description: 'Overrides the account’s reasoning effort for this job only. ultra and persistent require Codex.',
     },
-    title: { type: 'string', description: 'A 3-8 word label saying what this job is, shown in Relay\'s panel, e.g. "Build promo website". Max 60 characters.' },
+    title: { type: 'string', description: 'Panel label for this job, 3–8 words, up to 60 characters.' },
     agent: {
       type: 'string', enum: ['claude', 'codex'],
       description: 'Worker provider. Codex writes require scope or write_paths.',
@@ -32,8 +34,8 @@ const workerSchema = {
       description: 'Start this follow-up with the recorded report, changed paths, commands and checks.',
       properties: {
         task: { type: 'string' }, agent: { type: 'string', enum: ['claude', 'codex'] }, thread: { type: 'string' }, model: { type: 'string' },
-        effort: { type: 'string', enum: ['low', 'medium', 'high', 'xhigh', 'max'] }, title: { type: 'string' }, priority: { type: 'string', enum: ['high', 'normal', 'low'] },
-        account: { type: 'string' }, context: { type: 'string' }, read_only: { type: 'boolean' }, scope: { type: 'array', items: { type: 'string' } }, write_paths: { type: 'array', items: { type: 'string' } },
+        effort: { type: 'string', enum: EFFORTS }, title: { type: 'string' }, priority: { type: 'string', enum: ['high', 'normal', 'low'] },
+        account: { type: 'string' }, account_fallback: { type: 'boolean' }, context: { type: 'string' }, read_only: { type: 'boolean' }, scope: { type: 'array', items: { type: 'string' } }, write_paths: { type: 'array', items: { type: 'string' } },
         on: { type: 'string', enum: ['always', 'success'] },
       },
       required: ['task'],
@@ -50,6 +52,11 @@ const workerSchema = {
       type: 'boolean',
       description: 'Hide other worker results and project ledger. Use a separate thread.',
     },
+    sealed: {
+      type: 'boolean',
+      description: 'Read-only cwd files. No MCP or shell network.',
+    },
+    web: { type: 'boolean', description: 'Sealed jobs only. Enable public web tools.' },
     hide_paths: {
       type: 'array', items: { type: 'string' },
       description: 'Project-relative paths or globs the worker must not read.',
@@ -216,7 +223,9 @@ const taskSelector = { thread: { type: 'string' }, cwd: { type: 'string' }, job_
 TOOLS.push(
   { name: 'relay_task_doc', description: 'Read a task document; history: its archive.', inputSchema: { type: 'object', properties: { ...taskSelector, history: { type: 'boolean' } } } },
   { name: 'relay_task_note', description: 'Add a decision, a question ([user] …) or a goal to a task document.', inputSchema: { type: 'object', required: ['section', 'text'], properties: { ...taskSelector, section: { type: 'string', enum: ['decisions', 'open', 'goal'] }, text: { type: 'string' } } } },
-  { name: 'relay_overview', description: 'Your threads and open questions.', inputSchema: { type: 'object', properties: {} } },
+  { name: 'relay_overview', description: 'Your threads and open decisions; resolve decisions by id or thread (relay_help).', inputSchema: { type: 'object', properties: {
+    all: { type: 'boolean' }, resolve: { type: 'array', items: { type: 'string' } }, resolve_thread: { type: 'string' }, cwd: { type: 'string' }, note: { type: 'string' },
+  } } },
 );
 
 // relay_help: a tool with a new name, so a Claude session opened before an update sees it (sessions keep their first
@@ -229,10 +238,12 @@ TOOLS.push({
 });
 
 // How Relay chooses a worker (also in docs/handoff-and-priority.md).
-const WORKER_RULE = 'Which worker gets a job: each worker has its own cap of jobs at once from its weekly quota. Daily spare = ' +
-  '(100 - weekly % used) / days until its weekly reset (at least 0.25): 10 %/day or more -> 3 jobs, 5 to 10 -> 2, below 5 -> 1; ' +
-  'a week at 95% or more -> 0 (it takes one job only when every other ready worker is at its cap); usage unknown -> 2; never above ' +
-  'Settings > Jobs per worker (at most 3). Among the workers under their cap (which counts running jobs only) Relay takes the one with ' +
+const WORKER_RULE = 'Each worker has a maximum number of parallel jobs (maxJobs or Jobs per worker in Settings). ' +
+  'Weekly pacing is on by default. Daily spare = (100 - weekly % used) / days until reset (at least 0.25). ' +
+  'Below 10% per day the cap drops by one, with a minimum of one. Below 5% it drops to one. ' +
+  'At 95% weekly usage the worker takes one job only when all others are full. Unknown usage allows up to two. ' +
+  'Turn off Weekly pacing on the card or run relay weekly-pacing <name> off to use the full maximum until a provider limit. ' +
+  'All Codex accounts share four slots. Among the workers under their cap (which counts running jobs only) Relay takes the one with ' +
   'the fewest jobs in total, running + parked (a parked job holds no slot, but it wakes on that account and spends its quota), so every ' +
   'worker gets one before any gets a second; at the same load the lower tier first (each worker has a tier ' +
   '1, 2 or 3 in Relay\'s panel, 1 = most preferred and the default: with a and b at tier 1 and c at tier 2 jobs go a, b, c, a, b, c), ' +
@@ -241,8 +252,8 @@ const WORKER_RULE = 'Which worker gets a job: each worker has its own cap of job
   'Background jobs (relay_start, parked wakes, jobs started from the panel) wait for a free worker or their folder as long as it takes ' +
   '(Settings: backgroundMaxWaitMin), showing their place in line; only relay_run gives up with BUSY after 30 minutes. A thread continues on its own worker only while that ' +
   'worker is under its cap; a parked job wakes on its own worker only while that worker is under its cap and not 2 or more jobs ' +
-  '(running + parked) busier than the least loaded one it could use, otherwise its session is carried to that one; an explicit `account` is used up to 3 jobs whatever its cap, and the job waits when it is full. ' +
-  'relay_status shows each worker\'s tier, daily spare, cap and place in line.';
+  '(running + parked) busier than the least loaded one it could use, otherwise its session is carried to that one. ' +
+  'An explicit `account` can use its full maximum. relay_status shows each worker\'s tier, weekly pacing, maximum and place in line.';
 
 // Which agent for which work (also in docs/codex-pipeline.md).
 const ROUTING = 'Which agent for which work: Codex (agent "codex", its own usage) for writing and refactoring code, writing tests, running local unit tests and scripts, and launching server jobs through the project\'s own commands; give it scope or write_paths so it may change files (its sandbox then writes only there and in the repository\'s git data; network loopback only unless network: true). ' +
@@ -261,7 +272,7 @@ for (const tool of TOOLS.filter(t => ['relay_start', 'relay_run', 'relay_ack', '
 const string = { type: 'string' };
 const pointResponse = { type: 'object', properties: { point: { type: 'integer' }, decision: { enum: ['accept', 'partial', 'reject'] }, explanation: string, change: string }, required: ['point', 'decision', 'explanation'] };
 for (const [name, description, properties, required] of [
-  ['relay_review_start', 'Request an Opus review with suggestions and a revision plan. Self-review is optional.', { cwd: string, doc_paths: { type: 'array', items: string }, kind: { enum: ['idea', 'experiment', 'paper', 'other'] }, title: string, loop_id: string, self_review: string, focus: string }, ['cwd', 'doc_paths', 'kind', 'title']],
+  ['relay_review_start', 'Request an Opus review with suggestions and a revision plan. Paper rounds use sealed mode with public literature search and citations.', { cwd: string, doc_paths: { type: 'array', items: string }, kind: { enum: ['idea', 'experiment', 'paper', 'other'] }, title: string, loop_id: string, self_review: { ...string, description: 'Refused for paper.' }, focus: string }, ['cwd', 'doc_paths', 'kind', 'title']],
   ['relay_review_respond', 'Summarize what changed and why before continuing or closing. Replies to individual points are optional.', { loop_id: string, round: { type: 'integer' }, responses: { type: 'array', items: pointResponse }, summary: string, close: { type: 'boolean' } }, ['loop_id', 'round', 'summary']],
   ['relay_review_status', 'Show review rounds and next action.', { loop_id: string }, []],
 ]) TOOLS.push({ name, description, inputSchema: { type: 'object', properties, required, additionalProperties: false } });

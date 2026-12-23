@@ -138,7 +138,6 @@ if (process.argv.includes('--disconnect')) {
     // started hidden: the first time the window is opened plays the intro (the page draws its splash, then we show it)
     if (intro.onShow()) win.webContents.executeJavaScript('window.relayIntro && window.relayIntro()').catch(() => {}).finally(reveal);
     else reveal();
-    server?.refreshUsage({ maxAgeMs: 15000 }); // opening the panel shows fresh numbers, not the ones from when it was hidden
   }
 
   // macOS menu-bar click: open, or put away. Clicking the icon while the panel is open first takes the focus away
@@ -217,6 +216,7 @@ if (process.argv.includes('--disconnect')) {
     });
     win.on('close', (e) => { if (!quitting) { e.preventDefault(); win.hide(); } });
     // The page stops its timers, its event stream and all drawing while nobody can see it (see ui/app.js relayShown).
+    // Reconnecting /api/events on show checks the usage cache once.
     win.on('show', tellShown);
     win.on('hide', tellShown);
     win.on('minimize', tellShown);

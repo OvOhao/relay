@@ -5,8 +5,10 @@
 //   relay add [--email you@x.com] [--name acct-b] [--desktop]
 //   relay login <name>        sign in again
 //   relay list                accounts and their state
+//   relay account-effort <name> <level|default>   set or clear a worker's default reasoning effort
+//   relay weekly-pacing <name> on|off             reduce parallel jobs as weekly quota runs low (default on)
 //   relay desktop <name>      mark the account your Claude desktop app is signed in to
-//   relay remove <name>       (a Codex account's CODEX_HOME is left as it is)
+//   relay remove <name>       unregister only, keeping the folder and saved sign-in
 //   relay add-codex <name> <codexHome> --model <id>
 //                             register an existing Codex CLI login (CODEX_HOME=<codexHome> codex login) as a
 //                             worker for relay_run's agent "codex" (reviews, or code writing with scope / write_paths)
@@ -14,6 +16,7 @@
 //                             the most jobs that worker runs at once (accounts.json maxJobs); default = Settings' value
 //   relay connect | disconnect       wire Relay into Claude Code (hooks, tool, skill) or take it out again
 //   relay remove-all [--logins]      disconnect; with --logins also delete every saved sign-in, profile and note
+//   relay prune --dry-run            preview storage retention and bytes saved
 
 const path = require('path');
 const { spawn } = require('child_process');
@@ -22,7 +25,6 @@ const codexAccounts = require('./core/codex-accounts');
 const setup = require('./core/setup');
 const hook = require('./core/hook');
 const connect = require('./core/connect');
-const platform = require('./core/platform');
 const { spawnClaude, accountEnv, authStatus } = require('./core/claude');
 const { getBackend } = require('./core/backends');
 
@@ -60,6 +62,19 @@ function runLogin(acct) {
 
 async function main() {
   switch (cmd) {
+    case 'prune': {
+      if (rest.length !== 1 || rest[0] !== '--dry-run') throw Error('usage: relay prune --dry-run');
+      const retention = require('./core/retention');
+      console.log(retention.healthLine());
+      const result = retention.prune(Date.now(), {
+        dryRun: true,
+        onChange: ({ kind, file, bytes }) => console.log(`${kind === 'files' ? 'Remove' : 'Trim'} ${file} (${bytes} bytes saved)`),
+      });
+      const count = (n, label) => `${n} ${label}${n === 1 ? '' : 's'}`;
+      console.log(`Dry run · ${count(result.histories, 'archive')} to trim · ${count(result.jobs, 'job')} to summarize · ${count(result.files, 'file')} to remove · ${result.bytesFreed} bytes saved`);
+      if (result.errors) throw Error(`${count(result.errors, 'file')} could not be checked`);
+      break;
+    }
     case 'leader': {
       const leaders = require('./core/leaders');
       const [action, name, option, value] = rest;
@@ -118,6 +133,12 @@ async function main() {
       console.log(await codexAccounts.saveModel(codexAccounts.account(rest[0]), rest[1], rest[2] === '--other'));
       break;
     }
+    case 'account-effort': {
+      if (rest.length !== 2 || !rest[1].trim()) throw new Error('usage: relay account-effort <name> <level|default>');
+      const effort = store.setAccountEffort(rest[0], rest[1]);
+      console.log(`${rest[0]}: effort ${effort || 'default'}`);
+      break;
+    }
     case 'add-codex': {
       const args = rest.filter((a, i) => !a.startsWith('--') && rest[i - 1] !== '--model');
       const model = typeof flag('model') === 'string' ? flag('model') : '';
@@ -141,8 +162,15 @@ async function main() {
       const cache = usage.readCache();
       const used = usage.tokenLines(accounts, cache);
       for (const a of accounts) {
+        if (a.duplicateOf) {
+          console.log(`  ${a.name} (${a.email}) · duplicate of ${a.duplicateOf} · no new jobs · remove when idle with relay remove ${a.name}`);
+          continue;
+        }
         const state = a.needsLogin ? 'SIGN IN NEEDED' : a.blockedUntil > store.nowSec() ? `limited until ${fmt(a.blockedUntil)} (${a.blockedReason})` : 'ready';
-        console.log(`${a.desktop ? '★' : ' '} ${a.name.padEnd(12)} ${(a.provider || 'claude').padEnd(6)} ${(a.email || '-').padEnd(34)} ${(a.plan || '-').padEnd(6)} ${state}${a.provider === 'codex' ? ` model ${a.model || '(none)'}` : ''}${store.isWorker(a) ? ` · up to ${store.maxJobsOf(a)} at once${store.cleanMaxJobs(a.maxJobs) != null ? ' (own)' : ''}` : ''}`);
+        const effort = store.effortOf(a);
+        const model = a.provider === 'codex' ? ` model ${a.model || '(none)'}` : '';
+        const pacing = store.isWorker(a) && !store.weeklyPacing(a) ? ' · weekly pacing off' : '';
+        console.log(`${a.desktop ? '★' : ' '} ${a.name.padEnd(12)} ${(a.provider || 'claude').padEnd(6)} ${(a.email || '-').padEnd(34)} ${(a.plan || '-').padEnd(6)} ${state}${model}${effort ? ` · effort ${effort}` : ''}${store.isWorker(a) ? ` · up to ${store.maxJobsOf(a)} at once${store.cleanMaxJobs(a.maxJobs) != null ? ' (own)' : ''}` : ''}${pacing}`);
         console.log(`    ${usage.describe(cache[a.name], { provider: a.provider || 'claude' })}`);
         if (store.isWorker(a)) console.log(`    ${used.get(a.name)}`);
       }
@@ -161,6 +189,12 @@ async function main() {
       console.log(`${rest[0]} takes code jobs: ${rest[1]}${rest[1] === 'off' ? ' (read-only Codex jobs still go to it)' : ''}`);
       break;
     }
+    case 'weekly-pacing': {
+      if (rest.length !== 2 || !['on', 'off'].includes(rest[1])) throw new Error('usage: relay weekly-pacing <name> on|off');
+      store.setWeeklyPacing(rest[0], rest[1] === 'on');
+      console.log(`${rest[0]}: weekly pacing ${rest[1]}`);
+      break;
+    }
     case 'max-jobs': {
       if (!rest[0] || rest[1] == null) throw new Error(`usage: relay max-jobs <name> <1-${store.MAX_JOBS_PER_ACCOUNT}|default>`);
       const r = store.setMaxJobs(rest[0], rest[1]);
@@ -176,11 +210,8 @@ async function main() {
     case 'remove': {
       const acct = store.get(rest[0]);
       if (!acct) throw new Error(`no account named "${rest[0]}"`);
-      const own = acct.provider !== 'codex' && store.ownsConfigDir(acct.configDir); // a Codex home is never deleted
-      if (own) await platform.forgetLogin(acct); // macOS: the login lives in the Keychain, not in the folder
       store.remove(acct.name);
-      if (own) setup.removeConfigDir(acct.configDir);
-      console.log(`removed ${acct.name}${acct.provider === 'codex' ? ` (its Codex home ${acct.configDir} was left as it is)` : ''}`);
+      console.log(`removed ${acct.name} (kept ${acct.configDir} and its saved sign-in)`);
       break;
     }
     case 'connect': {
@@ -209,7 +240,7 @@ async function main() {
       break;
     }
     default:
-      console.log('relay leader add|list|remove|mcp-config | add | add-codex <name> <codexHome> --model <id> | codex-login <name> [--device-auth] [--force] | codex-model <name> <model> [--other] | login <name> | list | takes-jobs <name> on|off | takes-code-jobs <name> on|off | desktop <name> | remove <name> | connect | disconnect | remove-all | hook install|uninstall|status');
+      console.log('relay leader add|list|remove|mcp-config | add | add-codex <name> <codexHome> --model <id> | codex-login <name> [--device-auth] [--force] | codex-model <name> <model> [--other] | account-effort <name> <level|default> | login <name> | list | takes-jobs <name> on|off | weekly-pacing <name> on|off | takes-code-jobs <name> on|off | desktop <name> | remove <name> | connect | disconnect | remove-all | prune --dry-run | hook install|uninstall|status');
   }
 }
 

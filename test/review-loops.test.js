@@ -20,7 +20,8 @@ const review = [
 
 function setup(t) {
   const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'relay-review-')));
-  t.after(() => fs.rmSync(root, { recursive: true }));
+  // A detached prune pass started by relay_start may still be trimming task-doc history in this home.
+  t.after(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 10 }));
   Object.assign(process.env, { RELAY_HOME: path.join(root, 'home'), RELAY_HUB: path.join(root, 'hub'), RELAY_LEADER: 'ide',
     RELAY_CLAUDE_CMD: JSON.stringify([process.execPath, path.join(__dirname, 'fake-claude.js')]), FAKE_STATE: root,
     FAKE_REPORT: review });
@@ -40,6 +41,7 @@ test('three fresh review jobs accept partial and summary-only responses and pres
   const threads = new Set();
   for (let n = 1; n <= 3; n++) {
     fs.writeFileSync(path.join(cwd, 'draft.md'), 'Draft ' + n + '\n');
+    await assert.rejects(run('start', { ...args, self_review: 'Private notes' }), /self_review.*author keeps.*themselves/i);
     const started = await run('start', args);
     args.loop_id = started.loop_id;
     const id = started.rounds.at(-1).job_id;
@@ -51,8 +53,17 @@ test('three fresh review jobs accept partial and summary-only responses and pres
     const req = jobs.read(id).request;
     assert.deepEqual([req.model, req.effort, req.agent, req.isolated, req.readOnly], ['opus', 'xhigh', 'claude', true, true]);
     threads.add(req.thread);
-    assert.match(req.task, /paper-writing-principles/);
+    assert.equal(req.sealed, true);
+    assert.equal(req.web, true);
+    assert.match(req.task, /only the supplied paper and code.*public literature.*novelty, related work and baselines/);
+    assert.match(req.task, /every external claim.*title.*arXiv ID, DOI or URL/);
+    assert.match(req.task, /Search by topic and method terms.*Never put unpublished text.*search queries/);
+    assert.match(req.task, /Do not look online.*own data, supplementary files, repositories or run results.*Do not read server data/);
+    assert.match(req.task, /own results solely from the supplied paper and code.*not verifiable from the paper and code/);
+    assert.doesNotMatch(req.task, /paper-writing-principles|Author self-review/);
+    assert.equal(req.task.includes('responses only explain changes'), n > 1);
     if (n > 1) {
+      assert.match(req.task, /only in a response.*absent from the paper and code.*explicitly say.*does not count/);
       assert.match(req.task, /-Draft \d\n\+Draft \d/);
       assert.match(req.task, /Explain the baseline/);
       assert.match(req.task, /Revised comparison/);
@@ -67,6 +78,13 @@ test('three fresh review jobs accept partial and summary-only responses and pres
     assert.deepEqual([invocation.model, invocation.effort, invocation.resume, invocation.memoryOffEnv], ['opus', 'xhigh', null, '1']);
     for (const tool of ['Write', 'Edit', 'NotebookEdit']) assert.ok(invocation.disallowedTools.includes(tool));
     assert.match(invocation.prompt, /ISOLATED job/);
+    assert.match(invocation.prompt, /SEALED and READ-ONLY/);
+    assert.doesNotMatch(invocation.prompt, /Do not use external sources|Only Read, Glob and Grep/);
+    assert.equal(invocation.args[invocation.args.indexOf('--tools') + 1], 'Read,Grep,Glob,WebSearch,WebFetch');
+    assert.equal(invocation.strictMcp, true);
+    assert.deepEqual(invocation.mcpNames, []);
+    assert.ok(invocation.args.includes('--restricted'));
+    assert.ok(invocation.disallowedTools.some(rule => rule.includes('.relay-reviews')));
     await assert.rejects(run('start', args), /previous round|closed/);
     const response = { round: n, loop_id: args.loop_id, summary: 'Revised comparison.' };
     await assert.rejects(run('respond', { ...response, summary: ' ' }), /summary/);
@@ -117,8 +135,12 @@ test('an early response closes the loop and full leader status includes the inbo
   leaders.change({ name: 'desktop', provider: 'anthropic' });
   leaders.send('ide', { to: 'desktop', body: 'Requested review' });
   fs.writeFileSync(path.join(cwd, 'plan.md'), 'Compare treatments.');
-  const args = { cwd, doc_paths: ['plan.md'], kind: 'experiment', title: 'Treatment comparison' };
+  const args = { cwd, doc_paths: ['plan.md'], kind: 'experiment', title: 'Treatment comparison', self_review: 'Check sample sizes.' };
   const loop = await reviews.call('relay_review_start', args, 'ide');
+  const req = jobs.read(loop.rounds[0].job_id).request;
+  assert.ok(req.isolated && req.readOnly && !req.sealed && !req.web);
+  assert.match(req.task, /Author self-review: Check sample sizes/);
+  assert.doesNotMatch(req.task, /server data|not verifiable/);
   const status = spawnSync(process.execPath, [path.join(__dirname, '../src/tool-call.js')], {
     env: { ...process.env, RELAY_LEADER: 'desktop' }, input: JSON.stringify({ name: 'relay_status', args: { cwd } }) + '\n', encoding: 'utf8' });
   assert.equal(status.status, 0);
@@ -136,10 +158,13 @@ test('a round whose review is malformed is run again under the same number', asy
   const cwd = setup(t);
   process.env.FAKE_REPORT = review.replace('## 修改计划', 'Next steps');
   fs.writeFileSync(path.join(cwd, 'idea.md'), 'An idea.\n');
-  const args = { cwd, doc_paths: ['idea.md'], kind: 'paper', title: 'Idea check', self_review: 'Baseline is tentative.' };
+  const args = { cwd, doc_paths: ['idea.md'], kind: 'idea', title: 'Idea check', self_review: 'Baseline is tentative.' };
   const first = await reviews.call('relay_review_start', args, 'ide');
   await jobs.wait({ job_ids: [first.rounds[0].job_id], timeout_sec: 30 });
-  assert.match(jobs.read(first.rounds[0].job_id).request.task, /Author self-review: Baseline is tentative/);
+  const req = jobs.read(first.rounds[0].job_id).request;
+  assert.ok(req.isolated && req.readOnly && !req.sealed && !req.web);
+  assert.match(req.task, /Author self-review: Baseline is tentative/);
+  assert.doesNotMatch(req.task, /server data|not verifiable/);
   const stuck = await reviews.call('relay_review_status', { loop_id: first.loop_id }, 'ide');
   assert.equal(stuck.next, 'invalid review');
   process.env.FAKE_REPORT = review.replace('## 优化意见', 'Suggestions');

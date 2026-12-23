@@ -108,8 +108,16 @@ no worker runs more than **its maximum** at once (3 by default; one account may 
 below); and an account whose weekly quota is nearly used up, with its reset still
 days away, takes fewer jobs than one with quota to spare that resets soon.
 
-**Each worker's own cap.** At every pick, from the latest usage reading of the account's weekly row (Claude: the
-"Current week (all models)" row; Codex: its 7-day window):
+**Weekly pacing** is on by default for Claude and Codex workers. Switch it on or off beside **Takes jobs**
+on the account card, or run `relay weekly-pacing <name> on|off`. The panel sends
+`POST /api/accounts/weekly-pacing` with `{ "name": "<account>", "on": false }` to turn it off.
+Relay saves the boolean `weeklyPacing` in `accounts.json` and treats a missing field as on.
+The next scheduling pass applies the change to waiting jobs. Running jobs keep their slots.
+
+With pacing off, a ready worker can use its full maximum even at 95% weekly usage or with no reading.
+Provider limits still block the account until reset. Codex workers still share four slots across all accounts.
+`relay_status` shows `weekly pacing off`. With pacing on, the card shows the reduced cap whenever it is
+below the account's maximum. Relay calculates it at each pick from the latest weekly reading.
 
     daily spare = (100 − weekly % used) / max(days until the weekly reset, 0.25)
 
@@ -194,8 +202,8 @@ is ready, under its cap, and **not 2 or more jobs busier** (running + parked, th
 least loaded account the wake could use; otherwise the wake goes to the first account in the order above and its
 Claude session is copied and verified there. A Codex wake stays on its original account while it takes jobs.
 When that account is paused, the wake starts a fresh session on another Codex account using the parked report. An explicit `account` is used while it is ready
-and runs fewer than `jobsPerWorker` jobs, whatever its quota cap (the caller chose it); when it is full the job waits
-for a slot there (its ticket names that account). An explicit account that is limited or signed out is passed over.
+and runs fewer jobs than its own maximum (`maxJobs`, else `jobsPerWorker`), whatever its quota cap (the caller chose it); when it is full the job waits
+for a slot there (its ticket names that account). An explicit account matches by name first, then email. A background job waits for a matching worker and `relay_run` returns the wait reason. An explicit model rejection names the account and model. Set `account_fallback: true` on the job or step to allow it to try another worker.
 Codex workers follow the same rules among the Codex accounts.
 
 `relay_status` shows, per ready worker, its running and parked jobs, its cap and place, e.g. `1 running, 0 parked ·

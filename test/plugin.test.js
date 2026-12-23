@@ -39,17 +39,17 @@ test('the official /usage text becomes numbers and reset instants', () => {
   const { parseUsage, parseResetText } = require(`${ROOT_SRC}/core/usage`);
   const text = [
     'You are currently using your subscription', '',
-    'Current session: 2% used · resets Oct 8, 5pm (Australia/Sydney)',
-    'Current week (all models): 20% used · resets Oct 14, 4pm (Australia/Sydney)',
-    'Current week (Fable): 0% used · resets Oct 14, 4pm (Australia/Sydney)',
+    'Current session: 2% used · resets Oct 8, 5pm (Pacific/Guadalcanal)',
+    'Current week (all models): 20% used · resets Oct 14, 4pm (Pacific/Guadalcanal)',
+    'Current week (Fable): 0% used · resets Oct 14, 4pm (Pacific/Guadalcanal)',
   ].join('\n');
-  const now = Date.UTC(2026, 9, 8, 1, 0, 0); // 8 Oct 2026 01:00 UTC = 12:00 in Sydney (UTC+11)
+  const now = Date.UTC(2026, 9, 8, 1, 0, 0); // 8 Oct 2026 01:00 UTC = 12:00 in Guadalcanal (UTC+11)
   const u = parseUsage(text, now);
   assert.equal(u.session.pct, 2);
   assert.equal(u.week.pct, 20);
   assert.equal(u.others[0].label, 'Current week (Fable)');
-  assert.equal(u.session.resetsAt, Date.UTC(2026, 9, 8, 6, 0, 0) / 1000, '5pm Sydney (UTC+11) = 06:00 UTC');
-  assert.equal(u.week.resetsAt, Date.UTC(2026, 9, 14, 5, 0, 0) / 1000, '4pm Sydney on the 14th = 05:00 UTC');
+  assert.equal(u.session.resetsAt, Date.UTC(2026, 9, 8, 6, 0, 0) / 1000, '5pm Guadalcanal (UTC+11) = 06:00 UTC');
+  assert.equal(u.week.resetsAt, Date.UTC(2026, 9, 14, 5, 0, 0) / 1000, '4pm Guadalcanal on the 14th = 05:00 UTC');
   assert.equal(parseUsage('Unknown skill: usage'), null);
   assert.equal(parseResetText('3am (UTC)', Date.UTC(2026, 0, 1, 12, 0, 0)), Date.UTC(2026, 0, 2, 3, 0, 0) / 1000, 'time without a date rolls to tomorrow');
 });
@@ -162,7 +162,8 @@ test('MCP server speaks the protocol and exposes its tools', async () => {
     const { detail, ...workerParams } = list.result.tools[0].inputSchema.properties;
     assert.deepEqual(detail.enum, ['brief', 'full']);
     assert.deepEqual(list.result.tools[4].inputSchema.properties, workerParams);
-    assert.ok(JSON.stringify(list.result.tools).length < 20000);
+    // Every session pays for this list; raised from 20000 for relay_overview's resolve parameters.
+    assert.ok(JSON.stringify(list.result.tools).length < 20500);
     assert.match(require(`${ROOT_SRC}/tool-defs`).helpText(), /Long threads:/);
     assert.deepEqual(list.result.tools[0].inputSchema.required, ['cwd']);
     for (const t of list.result.tools) for (const k of ['anyOf', 'oneOf', 'allOf']) assert.equal(t.inputSchema[k], undefined, `${t.name}: top-level ${k}`);
@@ -261,16 +262,17 @@ test('worker model: a request\'s model wins, else the account\'s own default, el
   assert.equal(s.store.cleanModel('a b'), null);
 });
 
-test('worker effort: only when asked, per call (also when continuing a thread); unknown levels are refused', async () => {
+test('Claude effort: defaults are opt-in, explicit levels apply to one call, unknown levels are refused', async () => {
   const s = sandbox({ w1: ['ok', 'ok', 'ok'] }, [['lead', 'lead@x.com', { desktop: true }], ['w1', 'w1@x.com', { model: 'haiku' }]]);
   const { runWorker } = require(`${ROOT_SRC}/core/workers`);
   const a = await runWorker({ task: 'a', cwd: s.project, thread: 't' });
   assert.doesNotMatch(a.text, /effort/, 'no effort asked for, none reported');
+  s.store.setAccountEffort('w1', 'max');
   const b = await runWorker({ task: 'b', cwd: s.project, thread: 't', effort: ' XHigh ', model: 'opus' });
   assert.match(b.text, /model fake-model · effort xhigh · thread "t"/);
   await runWorker({ task: 'c', cwd: s.project, thread: 't' });
   const inv = s.invocations();
-  assert.deepEqual(inv.map((i) => i.effort), [null, 'xhigh', null], 'the level applies to the call that asked for it only');
+  assert.deepEqual(inv.map((i) => i.effort), [null, 'xhigh', 'max'], 'the level applies to the call that asked for it only');
   assert.deepEqual(inv.map((i) => i.model), ['haiku', 'opus', 'haiku']);
   assert.ok(inv[1].resume && inv[2].resume, 'the later calls continued the thread');
   const bad = await runWorker({ task: 'd', cwd: s.project, effort: 'high --dangerously-skip-permissions' });
@@ -328,7 +330,9 @@ test('relay_run lists title, model and effort in its schema', async () => {
     const props = (await m.call('tools/list', {})).result.tools[0].inputSchema.properties;
     assert.equal(props.title.type, 'string');
     assert.equal(props.model.type, 'string');
-    assert.deepEqual(props.effort.enum, ['low', 'medium', 'high', 'xhigh', 'max']);
+    const levels = require(`${ROOT_SRC}/core/store`).EFFORT_LEVELS;
+    assert.deepEqual(props.effort.enum, [...new Set([...levels.claude, ...levels.codex])]);
+    assert.deepEqual(props.then.properties.effort.enum, props.effort.enum);
     assert.match(props.title.description, /60 characters/);
   } finally {
     m.close();

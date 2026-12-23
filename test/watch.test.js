@@ -187,8 +187,8 @@ test('wakes without progress back off from the 2nd and put the job into Needs ac
   await toolCall('relay_cancel', { job_ids: [id] });
 });
 
-test('a watched wake starts without the folder lock and read-only; RELAY_NEED_WRITE waits for the lock and resumes with write access', async () => {
-  const s = sandbox({ w1: ['park:5', 'park:5', 'needwrite', 'ok'] }, { tail: ' | watch: test -f never.flag', settings: { permissionMode: 'auto' } });
+test('a scoped timer wake starts read-only on contention and a write request before the summary resumes the same job', async () => {
+  const s = sandbox({ w1: ['park:5', 'park:5', 'needwrite', 'park:5', 'needwrite', 'ok'] }, { settings: { permissionMode: 'auto' } });
   const memory = require(`${SRC}/core/memory`);
   const id = jobId((await toolCall('relay_start', { task: 'launch', cwd: s.project, title: 'Scoped', scope: ['src'] })).text);
   await until(() => parkedNo(id, 0));
@@ -207,7 +207,8 @@ test('a watched wake starts without the folder lock and read-only; RELAY_NEED_WR
   assert.match(inv1.prompt, /starts read-only and without the folder lock/);
   // the second wake asks to write: it waits for the folder, then the same session continues with write access
   const waiting = await until(() => { const r = jobsMod().view(rec(id)); return r.state === 'waiting for folder' ? r : null; });
-  assert.ok(waiting);
+  assert.equal(waiting.id, id);
+  assert.equal(s.invocations().length, 3, 'the write turn waits for lock release');
   await sleep(400);
   held.release();
   const done = await until(() => (rec(id).state === 'done' ? rec(id) : null));
@@ -219,6 +220,10 @@ test('a watched wake starts without the folder lock and read-only; RELAY_NEED_WR
   assert.equal(inv[3].resume, inv[2].resume || done.sessionId, 'the same session');
   assert.equal(inv[3].permissionMode, 'auto', 'write access: the Settings permission mode');
   assert.ok(!(inv[3].disallowedTools || []).includes('Edit'));
+  assert.match(inv[4].prompt, /Relay holds the scope lock/);
+  assert.equal(inv[5].prompt, require(`${SRC}/core/park`).WRITE_GRANTED);
+  assert.equal(inv[5].resume, inv[4].resume);
+  for (const key of ['permissionMode', 'allowedTools', 'disallowedTools']) assert.deepEqual(inv[4][key], inv[0][key], key);
 });
 
 test('a read-only job whose provider is at its limit at a wake: the check moves to another provider\'s worker (new session, handoff note)', async () => {

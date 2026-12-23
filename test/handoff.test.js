@@ -34,6 +34,9 @@ function sandbox(plan = {}, { minuteMs = 200 } = {}) {
   };
   return { root, project, store, invocations };
 }
+function addWorker(s) {
+  s.store.save([...s.store.load(), s.store.newAccount('w2', path.join(s.root, 'home', 'accounts', 'w2'))]);
+}
 const workers = () => require(`${SRC}/core/workers`);
 const memory = () => require(`${SRC}/core/memory`);
 
@@ -233,12 +236,14 @@ test('the context window is the session model\'s, not a larger one another model
 test('a tool round completes before a mid-run handoff at the absolute cap', async () => {
   for (const [tokens, isolated] of [[159999, false], [160000, false], [160001, true]]) {
     const s = sandbox({ w1: [tokens < 160000 ? 'tool-round' : 'tool-round:stop', 'ok'] });
+    addWorker(s);
     // a first run learns its window only from its result event: until then the contextWindow setting counts
     s.store.saveSettings({ contextWindow: 1000000 });
     Object.assign(process.env, { FAKE_TRANSCRIPTS: '1', FAKE_CONTEXT: String(tokens), FAKE_CONTEXT_START: '20000', FAKE_CONTEXT_WINDOW: '1000000' });
-    const out = await workers().runWorker({ task: 'check parser', cwd: s.project, thread: 'parser', isolated });
+    const out = await workers().runWorker({ task: 'check parser', cwd: s.project, thread: 'parser', isolated, account: 'w1', model: 'sonnet' });
     assert.ok(out.ok, out.text);
     const inv = s.invocations();
+    assert.ok(inv.every(i => i.account === 'w1' && i.model === 'sonnet'));
     // the stop is a PostToolUse hook, armed only at the cap: no --max-turns, no CLI restart below it
     assert.ok(inv.every(i => !(i.extra || []).includes('--max-turns')));
     assert.ok(inv[0].settings.hooks.PostToolUse.length, 'the stop hook is in the run\'s settings');
@@ -268,15 +273,25 @@ test('fresh wakes require both a large context and an expired idle interval', as
   for (const [tokens, idle, fresh] of [[80000, 61, false], [80001, 59, false], [80001, 61, true]]) {
     const s = sandbox({ w1: ['ok'] });
     Object.assign(process.env, { FAKE_TRANSCRIPTS: '1', FAKE_CONTEXT: String(tokens) });
+    addWorker(s);
     const task = 'launch the parser experiment';
-    const first = await workers().runWorker({ task, cwd: s.project, thread: 'p' });
+    const permissions = { scope: ['output'], writePaths: ['output/**'], hidePaths: ['secret'], isolated: true };
+    const first = await workers().runWorker({ ...permissions, task, cwd: s.project, thread: 'p', account: 'w1', model: 'sonnet' });
     const thread = memory().getThread(s.project, 'p');
-    const wake = { ...thread, context: { ...thread.context, at: Date.now() - idle * 60000 }, wokeAt: Date.now(),
+    const wake = { ...thread, watch: true, context: { ...thread.context, at: Date.now() - idle * 60000 }, wokeAt: Date.now(),
       jobId: 'parser', why: 'probe changed', report: 'Last result from the parser.', parkCheck: 'collect parser output', probeOut: 'parser: done' };
-    const out = await workers().runWorker({ task, cwd: s.project, wake });
+    const out = await workers().runWorker({ ...permissions, task, cwd: s.project, wake: { ...wake, account: 'w2' }, account: 'w1', model: 'sonnet' });
     assert.ok(out.ok, out.text);
     const inv = s.invocations();
     assert.equal(inv.length, 2);
+    assert.ok(inv.every(i => i.account === 'w1' && i.model === 'sonnet'));
+    assert.match(inv[1].prompt, /Relay holds the scope lock/);
+    assert.equal(inv[1].permissionMode, inv[0].permissionMode);
+    for (const rule of inv[0].allowedTools.filter(r => /^(Edit|Write)\(/.test(r))) assert.ok(inv[1].allowedTools.includes(rule), rule);
+    assert.ok(inv[1].allowedTools.some(r => r.startsWith('Write(') && r.includes('output')));
+    assert.ok(inv[1].disallowedTools.some(r => r.startsWith('Read(') && r.includes('secret')));
+    assert.ok(!inv[1].disallowedTools.includes('Write'));
+    assert.equal(out.meta.isolated, true);
     assert.equal(inv[1].resume, fresh ? null : first.sessionId);
     assert.equal(out.meta.wakeTiming.contextTokens, tokens);
     assert.equal(out.meta.wakeTiming.sessionMode, fresh ? 'fresh' : 'resumed');
@@ -302,15 +317,17 @@ test('a cold parked job keeps its recovery plan and wake mode in the job record'
   const s = sandbox({ w1: ['park:30', 'ok'] }, { minuteMs: 1000 });
   Object.assign(process.env, { FAKE_CONTEXT: '90000', FAKE_TRANSCRIPTS: '1' });
   const jobs = require(`${SRC}/core/jobs`);
-  const started = await toolCall('relay_start', { task: 'track parser run', cwd: s.project });
-  const id = started.text.match(/Started job ([a-z0-9-]+)/)[1];
-  const parked = await toolCall('relay_wait', { job_ids: [id], timeout_sec: WAIT_SEC });
+  addWorker(s);
+  const parked = await toolCall('relay_run', { task: 'track parser run', cwd: s.project, account: 'w1', model: 'sonnet' });
+  const id = parked.text.match(/Job ([a-z0-9-]+)/)[1];
   assert.match(parked.text, /PARKED/);
   let stillParked = false;
   const job = jobs.update(id, cur => { stillParked = cur.state === 'parked' && !cur.wakes; return { ...cur, context: { ...cur.context, at: Date.now() - 61 * 60000 } }; });
   assert.ok(stillParked, 'the context was aged before the wake started');
   const done = await toolCall('relay_wait', { job_ids: [id], timeout_sec: WAIT_SEC });
   assert.match(done.text, /DONE/, done.text);
+  assert.deepEqual([job.pinnedAccount, job.pinnedModel, job.fromRun], ['w1', 'sonnet', true]);
+  assert.ok(s.invocations().every(i => i.account === 'w1' && i.model === 'sonnet'));
   const [event] = jobs.read(id).wakeLog;
   assert.equal(event.sessionMode, 'fresh');
   assert.equal(event.contextTokens, 90000);
@@ -328,7 +345,7 @@ test('a fresh session that starts at the cap is not stopped again (no handoff lo
   assert.equal(memory().getThread(s.project, 'loop').handoffs, 1);
 });
 
-test('the stop hook only fires once Relay has written its stop file', () => {
+test('the stop hook only fires once Relay has written its stop file', (t) => {
   const { stopHook, buildArgs } = require(`${SRC}/core/backends/claude`);
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "relay stop '"));
   const f = path.join(dir, 'stop');
@@ -338,14 +355,19 @@ test('the stop hook only fires once Relay has written its stop file', () => {
   fs.writeFileSync(f, '');
   assert.equal(JSON.parse(run()).continue, false);
   assert.ok(fs.existsSync(`${f}.fired`));
-  const args = buildArgs({ stopFile: f, isolated: true, hidePaths: [] });
-  const settings = JSON.parse(args[args.indexOf('--settings') + 1]);
+  const context = {};
+  const args = buildArgs({ context, stopFile: f, isolated: true, hidePaths: [] });
+  t.after(context.cleanup);
+  const settings = JSON.parse(fs.readFileSync(args[args.indexOf('--settings') + 1]));
   assert.equal(settings.hooks.PostToolUse.length, 1);
   assert.equal(settings.autoMemoryEnabled, false, 'other settings are kept');
   assert.ok(!args.includes('--max-turns'));
   assert.ok(!buildArgs({}).includes('--settings'), 'no hook without a stop file');
   // noTools: a PreToolUse hook that denies every call, before the user's own PreToolUse hooks
-  const nt = JSON.parse((a => a[a.indexOf('--settings') + 1])(buildArgs({ noTools: true, context: { settings: { hooks: { PreToolUse: [{ matcher: 'Bash', hooks: [] }] } } } })));
+  const note = { settings: { hooks: { PreToolUse: [{ matcher: 'Bash', hooks: [] }] } } };
+  const noteArgs = buildArgs({ noTools: true, context: note });
+  t.after(note.cleanup);
+  const nt = JSON.parse(fs.readFileSync(noteArgs[noteArgs.indexOf('--settings') + 1]));
   assert.equal(nt.hooks.PreToolUse.length, 2);
   const deny = JSON.parse(require('child_process').execFileSync('/bin/sh', ['-c', nt.hooks.PreToolUse[0].hooks[0].command], { encoding: 'utf8' }));
   assert.equal(deny.hookSpecificOutput.permissionDecision, 'deny');
@@ -397,4 +419,58 @@ test('a handoff turn whose tool call ran anyway (not refused) uses the Relay fal
   const out = await workers().runWorker({ task: 'fix parser', cwd: s.project });
   assert.equal(out.meta.sessions[0].noteBy, 'relay');
   assert.doesNotMatch(s.invocations()[2].prompt, /FAKE HANDOFF NOTE/);
+});
+
+test('a handoff right after RELAY_NEED_WRITE was granted: the new session is told it holds the lock, not that it is read-only', async () => {
+  // seen in practice: the write turn hit the handoff cap, and the new session's prompt
+  // still said "read-only ... end with RELAY_NEED_WRITE", so it asked again and the job ended without writing
+  const s = sandbox({ w1: ['ok', 'needwrite', 'tool-round:stop', 'ok'] });
+  s.store.saveSettings({ jobsPerWorker: 0, folderLock: true, permissionMode: 'auto' });
+  const first = await workers().runWorker({ task: 'launch the parser run', cwd: s.project, thread: 'nw' });
+  assert.ok(first.ok, first.text);
+  Object.assign(process.env, { FAKE_CONTEXT: '170000', FAKE_CONTEXT_START: '20000', FAKE_CONTEXT_WINDOW: '1000000' });
+  const thread = memory().getThread(s.project, 'nw');
+  const wake = { ...thread, watch: true, wokeAt: Date.now(), jobId: 'nw', why: 'probe changed', report: 'Launched.', parkCheck: 'collect parser output' };
+  const out = await workers().runWorker({ task: 'launch the parser run', cwd: s.project, wake });
+  assert.ok(out.ok, out.text);
+  assert.deepEqual(s.invocations().map(i => i.behaviour), ['ok', 'needwrite', 'tool-round:stop', 'handoff', 'ok']);
+  const [, check, granted, , fresh] = s.invocations();
+  assert.match(check.prompt, /starts read-only/);
+  assert.ok(check.disallowedTools.includes('Edit'));
+  assert.equal(granted.prompt, require(`${SRC}/core/park`).WRITE_GRANTED);
+  assert.match(fresh.prompt, /Handoff from this thread's previous session/);
+  assert.doesNotMatch(fresh.prompt, /starts read-only|end your reply with the single line RELAY_NEED_WRITE/);
+  assert.match(fresh.prompt, /Relay holds the scope lock/);
+  assert.equal(fresh.permissionMode, 'auto');
+  assert.ok(!(fresh.disallowedTools || []).includes('Edit'));
+  assert.equal(out.meta.wakeTiming.needWrite, true);
+});
+
+test('thread continuation and pipeline steps retain explicit pins until overridden', async () => {
+  const s = sandbox();
+  addWorker(s);
+  const jobs = require(`${SRC}/core/jobs`);
+  async function start(args) {
+    const started = await toolCall('relay_start', { cwd: s.project, thread: 'parser', task: 'check parser', ...args });
+    const id = started.text.match(/Started job ([a-z0-9-]+)/)?.[1];
+    assert.ok(id, started.text);
+    const queued = jobs.read(id);
+    const continuation = jobs.workerRequest({ cwd: s.project, thread: 'parser' });
+    assert.deepEqual([continuation.account, continuation.model], [queued.pinnedAccount, queued.pinnedModel]);
+    const done = await toolCall('relay_wait', { job_ids: [id], timeout_sec: WAIT_SEC });
+    assert.match(done.text, /DONE/, done.text);
+    return jobs.read(id);
+  }
+  await start({ account: 'w2', model: 'sonnet' });
+  const parent = await start({ steps: [{ task: 'review' }, { task: 'verify', account: 'w1' }] });
+  const child = jobs.read(parent.followUp.id);
+  const last = jobs.read(child.followUp.id);
+  for (const [job, account] of [[parent, 'w2'], [child, 'w2'], [last, 'w1']]) {
+    assert.deepEqual([job.pinnedAccount, job.pinnedModel, job.account], [account, 'sonnet', account]);
+    const poll = await toolCall('relay_poll', { job_ids: [job.id] });
+    assert.ok(poll.text.includes('pinnedAccount ' + account) && poll.text.includes('pinnedModel sonnet'), poll.text);
+  }
+  await start({ account: 'w1' });
+  assert.deepEqual(s.invocations().map(i => [i.account, i.model]),
+    ['w2', 'w2', 'w2', 'w1', 'w1'].map(account => [account, 'sonnet']));
 });

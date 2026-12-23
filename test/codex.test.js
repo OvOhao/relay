@@ -50,6 +50,32 @@ function sandbox(plan, accounts) {
 const codexBackend = () => require(`${SRC}/core/backends`).getBackend('codex');
 const CX = { provider: 'codex' };
 
+test('account-effort sets, validates, lists and clears a Codex worker default', async () => {
+  const s = sandbox({}, [['cx1', { ...CX, model: 'gpt-6.3-astra' }]]);
+  const { runWorker, statusText } = require(`${SRC}/core/workers`);
+  const cli = (...args) => require('node:child_process').spawnSync(process.execPath,
+    [path.join(SRC, 'cli.js'), ...args], { encoding: 'utf8' });
+  const job = { task: 'review', cwd: s.project, agent: 'codex', readOnly: true };
+  assert.equal(cli('account-effort', 'cx1', ' XHigh ').status, 0);
+  assert.equal(cli('account-effort', 'cx1', 'turbo').status, 1);
+  assert.equal(cli('account-effort', 'missing', 'low').status, 1);
+  assert.equal(s.store.get('cx1').effort, 'xhigh');
+  assert.match(cli('list').stdout, /model gpt-6\.3-astra · effort xhigh/);
+  assert.match(statusText(), /model gpt-6\.3-astra · effort xhigh/);
+  assert.equal((await runWorker({ ...job, effort: 'turbo' })).code, 'bad_request');
+  assert.deepEqual(s.invocations(), []);
+
+  const first = await runWorker(job);
+  assert.ok(first.ok, first.text);
+  assert.match(first.text, /model gpt-6\.3-astra · effort xhigh/);
+  assert.equal(cli('account-effort', 'cx1', 'default').status, 0);
+  assert.doesNotMatch(cli('list').stdout, /effort/);
+  assert.doesNotMatch(statusText(), /effort/);
+  const cleared = await runWorker(job);
+  assert.ok(cleared.ok, cleared.text);
+  assert.deepEqual(s.execs().map(i => i.effort), ['"xhigh"', null]);
+});
+
 test('codex command line: model required, effort, preset text, read-only profile, resume in the job folder', () => {
   sandbox({}, []);
   const codex = codexBackend();
@@ -161,7 +187,7 @@ test('agent "codex" refuses a job that changes files without scope or write_path
 });
 
 test('a read-only codex job: preflight with the same profile, report, verified sandbox; then a resume', async () => {
-  const s = sandbox({ cx1: ['ok', 'ok'] }, [['lead', { desktop: true }], ['w1'], ['cx1', CX]]);
+  const s = sandbox({ cx1: ['ok', 'ok'] }, [['lead', { desktop: true }], ['w1'], ['cx1', { ...CX, effort: 'xhigh' }]]);
   const { runWorker, statusText } = require(`${SRC}/core/workers`);
   const memory = require(`${SRC}/core/memory`);
   const r = await runWorker({ task: 'review a.txt', cwd: s.project, agent: 'codex', readOnly: true, thread: 'audit', effort: 'medium', preset: 'security' });
@@ -180,7 +206,8 @@ test('a read-only codex job: preflight with the same profile, report, verified s
   assert.equal(prof(check.args), prof(run.args), 'the check used exactly the profile of the run');
   assert.ok(check.args.includes('-P') && check.args.includes('relay-review'));
   assert.equal(run.model, 'gpt-test', 'the account\'s model');
-  assert.equal(run.effort, '"medium"');
+  assert.equal(run.effort, '"medium"', 'explicit effort overrides the account for one call');
+  assert.match(r.text, /model gpt-test · effort medium/);
   assert.match(run.developer, /Security research/, 'the preset text as developer instructions');
   assert.equal(run.dashC, s.project);
   assert.equal(memory.getThread(s.project, 'audit').provider, 'codex');
@@ -195,9 +222,78 @@ test('a read-only codex job: preflight with the same profile, report, verified s
   assert.equal(second.resume, r.sessionId, 'the same Codex session');
   assert.equal(second.cwd, s.project, 'resume started in the original folder');
   assert.equal(second.model, 'gpt-test', 'model passed again');
+  assert.equal(second.effort, '"xhigh"', 'the resumed thread uses the account default');
   assert.equal(prof(second.args), prof(run.args), 'profile passed again');
   assert.equal(s.checks().length, 2, 'a preflight before the resume too');
   assert.equal(s.invocations().filter((i) => !i.kind).length, 0, 'no Claude worker ran');
+});
+
+test('sealed Codex keeps only minimal system support, the executable and cwd readable on start and resume', async () => {
+  const s = sandbox({}, [['cx1', CX]]);
+  const { runWorker } = require('../src/core/workers');
+  const cwd = s.project;
+  const req = { cwd, agent: 'codex', task: 'Review', sealed: true, thread: 'review', hidePaths: ['hidden'] };
+  const denied = await runWorker({ ...req, network: 'local' });
+  assert.equal(denied.code, 'bad_request');
+  const first = await runWorker(req);
+  assert.ok(first.ok, first.text);
+  const second = await runWorker(req);
+  assert.ok(second.ok, second.text);
+  assert.equal(s.execs()[1].resume, first.sessionId);
+  for (const { args } of [...s.checks(), ...s.execs()]) {
+    const profile = args.find(arg => arg.startsWith('permissions='));
+    const reads = [...profile.matchAll(/"([^"]+)"="read"/g)].map(m => m[1]);
+    assert.deepEqual(new Set(reads), new Set([':minimal', cwd, fs.realpathSync(process.execPath)]));
+    assert.ok(profile.includes(JSON.stringify(os.homedir()) + '="deny"'));
+    assert.ok(profile.includes('network={enabled=false}') && !profile.includes('="write"'));
+  }
+  for (const { args } of s.execs()) {
+    for (const flag of ['--ignore-user-config', 'mcp_servers={}', 'web_search="disabled"', 'sandbox_mode="read-only"', 'shell_environment_policy.inherit="none"']) assert.ok(args.includes(flag), flag);
+    assert.ok(args.some(arg => arg.includes(JSON.stringify(path.join(cwd, 'hidden')) + '="deny"')));
+  }
+  const external = path.join(s.root, 'old-transcript');
+  const resume = codexBackend().buildArgs({ ...req, model: 'gpt-test', sessionId: first.sessionId, recoveryPaths: [external] });
+  assert.ok(!resume.some(arg => arg.includes(external)));
+  const acct = s.store.get('cx1');
+  const file = codexBackend().findRollout(acct.configDir, first.sessionId);
+  const turns = fs.readFileSync(file, 'utf8').trim().split('\n').map(line => JSON.parse(line));
+  const turn = turns.find(item => item.type === 'turn_context');
+  turn.payload.file_system_sandbox_policy.entries.push({ path: { type: 'path', path: s.root }, access: 'read' });
+  fs.appendFileSync(file, JSON.stringify(turn) + '\n');
+  const checked = codexBackend().verifyRun(acct, first.sessionId, { sealed: true, cwd });
+  assert.equal(checked.status, 'violation');
+  assert.match(checked.text, /unexpected read permission/);
+});
+
+test('sealed Codex web uses hosted search while the shell remains read-only and offline on start and resume', async () => {
+  const s = sandbox({}, [['cx1', CX]]);
+  const { runWorker } = require('../src/core/workers');
+  const req = { cwd: s.project, task: 'Review', agent: 'codex', thread: 'web-review', web: true, sealed: true };
+  for (const bad of [{ network: true }, { network: 'local' }, { sealed: false, readOnly: true }]) {
+    assert.equal((await runWorker({ ...req, ...bad })).code, 'bad_request');
+  }
+  for (const web of [true, true, false]) {
+    const result = await runWorker({ ...req, web });
+    assert.ok(result.ok, result.text);
+    assert.equal(result.sandbox.status, 'ok');
+  }
+  const calls = s.execs();
+  assert.equal(calls.length, 3);
+  assert.ok(calls[1].resume && calls[2].resume);
+  for (const { args } of [...s.checks(), ...calls]) {
+    const profile = args.find(a => a.startsWith('permissions='));
+    assert.match(profile, /network=\{enabled=false\}/);
+    assert.doesNotMatch(profile, /="write"/);
+    assert.ok(!args.includes('network_proxy'));
+  }
+  for (const { args, prompt } of calls.slice(0, 2)) {
+    assert.deepEqual(args.filter(a => a.startsWith('web_search=')), ['web_search="live"']);
+    for (const flag of ['mcp_servers={}', 'sandbox_mode="read-only"', 'shell_environment_policy.inherit="none"', 'approval_policy="never"']) assert.ok(args.includes(flag), flag);
+    assert.match(prompt, /built-in web search.*Shell commands have no network access/);
+    assert.doesNotMatch(prompt, /Do not use external sources/);
+  }
+  assert.deepEqual(calls[2].args.filter(a => a.startsWith('web_search=')), ['web_search="disabled"']);
+  assert.match(calls[2].prompt, /Do not use external sources/);
 });
 
 test('a failed canary check refuses the job and starts nothing', async () => {
@@ -273,21 +369,30 @@ test('a run whose session starts without the profile is stopped at once, before 
   assert.match(r.text, /Stopped at the start: the session is not running under the required sandbox/);
 });
 
-test('codex failover: a limited Codex account hands over only to another Codex account, starting fresh there', async () => {
+test('codex failover: a named Codex account is held; with account_fallback a limited one hands over only to another Codex account, starting fresh there', async () => {
   const s = sandbox({ cx1: ['limit'], cx2: ['ok'], w1: ['ok'] }, [['lead', { desktop: true }], ['w1'], ['cx1', CX], ['cx2', CX]]);
   const { runWorker } = require(`${SRC}/core/workers`);
-  const r = await runWorker({ task: 'review', cwd: s.project, agent: 'codex', readOnly: true, account: 'cx1' });
+  const held = await runWorker({ task: 'review', cwd: s.project, agent: 'codex', readOnly: true, account: 'cx1' });
+  assert.equal(held.code, 'busy', 'a named account is not left without account_fallback');
+  assert.match(held.text, /waiting for cx1 — limited until/);
+  assert.deepEqual(s.execs().map((i) => i.account), ['cx1']);
+
+  // account_fallback: true lets it move, only to another Codex account
+  const f = sandbox({ cx1: ['limit'], cx2: ['ok'], w1: ['ok'] }, [['lead', { desktop: true }], ['w1'], ['cx1', { ...CX, effort: 'low' }], ['cx2', { ...CX, effort: 'xhigh' }]]);
+  const r = await runWorker({ task: 'review', cwd: f.project, agent: 'codex', readOnly: true, account: 'cx1', accountFallback: true });
   assert.equal(r.ok, true, r.text);
-  assert.deepEqual(s.execs().map((i) => i.account), ['cx1', 'cx2']);
-  assert.equal(s.execs()[1].resume, null, 'a Codex session cannot move between homes: a fresh start');
-  assert.match(s.execs()[1].prompt, /## Task\nreview/, 'with the original prompt');
-  assert.equal(s.invocations().filter((i) => !i.kind).length, 0, 'the Claude worker was never used');
-  const cx1 = s.store.get('cx1');
+  assert.deepEqual(f.execs().map((i) => i.account), ['cx1', 'cx2']);
+  assert.deepEqual(f.execs().map((i) => i.effort), ['"low"', '"xhigh"']);
+  assert.match(r.text, /worker cx2 · model gpt-test · effort xhigh/);
+  assert.equal(f.execs()[1].resume, null, 'a Codex session cannot move between homes: a fresh start');
+  assert.match(f.execs()[1].prompt, /## Task\nreview/, 'with the original prompt');
+  assert.equal(f.invocations().filter((i) => !i.kind).length, 0, 'the Claude worker was never used');
+  const cx1 = f.store.get('cx1');
   assert.ok(cx1.blockedUntil > Date.now() / 1000, 'cx1 is parked until its reset');
 
   // and an auth failure flags the account and moves on the same way
   const t = sandbox({ cx1: ['auth'], cx2: ['ok'] }, [['lead', { desktop: true }], ['w1'], ['cx1', CX], ['cx2', CX]]);
-  const r2 = await runWorker({ task: 'review', cwd: t.project, agent: 'codex', readOnly: true, account: 'cx1' });
+  const r2 = await runWorker({ task: 'review', cwd: t.project, agent: 'codex', readOnly: true, account: 'cx1', accountFallback: true });
   assert.equal(r2.ok, true, r2.text);
   assert.equal(t.store.get('cx1').needsLogin, true);
   assert.deepEqual(t.execs().map((i) => i.account), ['cx1', 'cx2']);

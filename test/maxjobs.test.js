@@ -98,6 +98,82 @@ test('a quota that allows less lowers an own maximum too: 4 at 7.5 %/day runs 3'
   assert.deepEqual([s.job(), s.job(), s.job(), s.job()], ['a', 'a', 'a', 'BUSY']);
 });
 
+test('weekly pacing defaults on, applies per account, and off never overrides a provider limit', () => {
+  const { store, job, now } = sandbox([['a', { maxJobs: 4 }], ['b']], { a: [95, 2 * D], b: [92, 2 * D] });
+  const { workerCaps, ticketAccount } = require('../src/core/engine');
+  const { statusText } = require('../src/core/workers');
+  const options = { load: new Map(), parked: new Map(), cache: require('../src/core/usage').readCache(), now, max: 3 };
+  const ready = () => store.load().filter(a => store.acceptsJobs(a) && store.isReady(a));
+  const caps = () => Array.from(workerCaps(ready(), options).values(), c => c.cap);
+  assert.deepEqual(caps(), [0, 1]);
+  assert.equal(ticketAccount({}, ready(), options).name, 'b');
+  store.setWeeklyPacing('a', false);
+  assert.deepEqual(caps(), [4, 1]);
+  assert.equal(ticketAccount({ preferred: 'a' }, ready(), options).name, 'a');
+  assert.deepEqual(Array.from({ length: 5 }, () => job()).sort(), ['a', 'a', 'a', 'a', 'b']);
+  assert.equal(job(), 'BUSY');
+  const line = statusText().split('\n').find(l => l.includes('a@x.com'));
+  assert.match(line, /weekly pacing off · full: 4 of 4 jobs/);
+  assert.doesNotMatch(line, /daily spare|→ cap/);
+  assert.match(statusText(), /b@x.com .*daily spare .* → cap 1/);
+  release();
+  store.markLimited('a', now + D, 'seven_day');
+  assert.deepEqual(ready().map(a => a.name), ['b']);
+  assert.deepEqual([job(), job()], ['b', 'BUSY']);
+  assert.match(statusText(), /a@x.com .*limited until .*weekly pacing off/);
+  store.markLimited('a', 0, '');
+  release();
+  assert.deepEqual(caps(), [4, 1]);
+  store.setWeeklyPacing('a', true);
+  assert.deepEqual(caps(), [0, 1]);
+});
+
+test('a waiting runner retries its pick using the updated pacing setting', async () => {
+  const { store, job, root } = sandbox([['a']], { a: [95, 2 * D] });
+  assert.equal(job(), 'a'); // only worker, last resort
+  const runner = new (require('../src/core/engine').Engine)();
+  runner.filter = store.isWorker;
+  runner.maxPerAccount = store.jobsPerWorker();
+  runner.busyPollMs = 5;
+  runner.busyWaitSec = 3;
+  const reasons = [];
+  runner.on('state', state => {
+    if (state.status !== 'waiting') return;
+    reasons.push(state.waitingFor);
+    store.setWeeklyPacing('a', false);
+  });
+  await runner.send({ prompt: 'work', cwd: root, hidden: true });
+  assert.deepEqual(reasons, ['pacing']);
+  assert.equal(runner.account, 'a');
+  assert.equal(runner.status, 'idle');
+});
+
+test('with pacing off a provider reading blocks an exhausted Codex worker until reset', async t => {
+  const { store, job, now } = sandbox([['cx', { provider: 'codex', weeklyPacing: false }]]);
+  const resetsAt = now + D;
+  const codex = require('../src/core/backends/codex');
+  t.mock.method(codex, 'readUsage', async () => ({ data: { week: { pct: 100, resetsAt } } }));
+  await require('../src/core/usage').refresh('cx', { recheck: true });
+  assert.equal(store.get('cx').blockedUntil, resetsAt);
+  assert.equal(job({ provider: 'codex' }), null);
+  t.mock.method(Date, 'now', () => (resetsAt + 1) * 1000);
+  assert.equal(job({ provider: 'codex' }), 'cx');
+});
+
+test('weekly-pacing CLI persists Codex and Claude settings, including with no usage reading', () => {
+  const { store } = sandbox([['cx', { provider: 'codex' }], ['a']]);
+  const cli = (...args) => spawnSync(process.execPath, [path.join(SRC, 'cli.js'), ...args], { encoding: 'utf8' });
+  for (const name of ['cx', 'a']) {
+    assert.equal(cli('weekly-pacing', name, 'off').status, 0);
+    assert.equal(store.get(name).weeklyPacing, false);
+    assert.match(cli('list').stdout, new RegExp(name + ' .*weekly pacing off'));
+    assert.equal(require('../src/core/engine').workerCaps([store.get(name)], { cache: {} }).get(name).cap, 3);
+    assert.equal(cli('weekly-pacing', name, 'on').status, 0);
+    assert.equal(store.get(name).weeklyPacing, true);
+  }
+  for (const args of [['a', 'no'], ['missing', 'on'], ['lead', 'off']]) assert.equal(cli('weekly-pacing', ...args).status, 1);
+});
+
 test('a pinned account goes up to its own maximum whatever its quota cap, and waits after that', () => {
   const s = sandbox([['a', { maxJobs: 4 }], ['b']], { a: [92, 2 * D] }); // a: 4 %/day, quota cap 1
   assert.deepEqual([1, 2, 3, 4, 5].map(() => s.job({ pinned: 'a' })), ['a', 'a', 'a', 'a', 'BUSY']);
@@ -201,11 +277,11 @@ test('relay max-jobs <name> <n|default> sets it from the terminal; a bad value i
   assert.equal(s.store.get('w1').maxJobs, undefined);
 });
 
-test('a paused worker is skipped even when pinned, and the CLI validates changes', () => {
+test('a job waits for its paused pinned worker, and the CLI validates changes', () => {
   const s = sandbox([['a'], ['b']]);
   const run = (...args) => spawnSync(process.execPath, [path.join(SRC, 'cli.js'), 'takes-jobs', ...args], { encoding: 'utf8' }).status;
   assert.equal(run('a', 'off'), 0);
-  assert.equal(s.job({ pinned: 'a' }), 'b');
+  assert.equal(s.job({ pinned: 'a' }), 'BUSY');
   assert.match(require(`${SRC}/core/workers`).statusText(), /a@x.com \[worker\] paused \(takes no jobs\)/);
   for (const args of [['a'], ['a', 'false'], ['a', 'on', 'extra'], ['unknown', 'on']]) assert.equal(run(...args), 1);
   assert.equal(run('a', 'on'), 0);
@@ -259,7 +335,7 @@ test('a limited worker card shows the reset alongside its accessible takes-jobs 
 });
 
 test('Codex workers share four reservations across accounts', () => {
-  const s = sandbox([['cx1', { provider: 'codex', maxJobs: 3 }], ['cx2', { provider: 'codex', maxJobs: 3 }]]);
+  const s = sandbox([['cx1', { provider: 'codex', maxJobs: 3, weeklyPacing: false }], ['cx2', { provider: 'codex', maxJobs: 3 }]], { cx1: [97, 3 * D] });
   const picks = Array.from({ length: 5 }, () => s.job({ provider: 'codex' }));
   assert.deepEqual(picks.slice(0, 4).sort(), ['cx1', 'cx1', 'cx2', 'cx2']);
   assert.equal(picks[4], 'BUSY');

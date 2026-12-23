@@ -1,6 +1,6 @@
 'use strict';
 // Keeping Relay light: the tray app and every tool call read job records incrementally (a changed file is parsed
-// again, an unchanged one is not), finished records past their retention go, and the panel's server builds nothing
+// again, an unchanged one is not), finished records past their retention shrink, and the panel's server builds nothing
 // while no panel listens and stops every timer when the app quits.
 const test = require('node:test');
 const assert = require('node:assert/strict');
@@ -94,9 +94,9 @@ test('listRecent: unfinished jobs and jobs finished in the last day, in full; ol
   assert.equal(parses(), 2);
 });
 
-test('prune: finished records past 7 days go with their logs; a log left without its record goes once it is that old', () => {
+test('prune keeps a summary past 30 days and expires old orphan logs too', () => {
   const { jobs } = sandbox();
-  const old = Date.now() - 8 * 86400e3;
+  const old = Date.now() - 31 * 86400e3;
   jobs.write(record('gone-1', 'done', { finishedAt: old }));
   fs.writeFileSync(jobs.logFile('gone-1'), 'log');
   jobs.write(record('keep-1', 'done', { finishedAt: Date.now() }));
@@ -107,7 +107,9 @@ test('prune: finished records past 7 days go with their logs; a log left without
   fs.writeFileSync(jobs.logFile('orphan-new'), 'log');
   jobs.prune();
   const left = fs.readdirSync(jobs.dir()).sort();
-  assert.deepEqual(left, ['keep-1.json', 'keep-1.log', 'orphan-new.log', 'park-1.json']);
+  assert.deepEqual(left, ['gone-1.json', 'keep-1.json', 'keep-1.log', 'orphan-new.log', 'park-1.json']);
+  assert.equal(jobs.read('gone-1').report, undefined);
+  assert.equal(jobs.read('gone-1').reportPreview.length, 1500);
 });
 
 test('the panel server builds nothing while no panel listens, pushes a change to one that does, and stops every timer on close', async () => {

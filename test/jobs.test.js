@@ -182,19 +182,19 @@ test('relay_start refuses exactly what relay_run refuses, with the same text; a 
   assert.match(w.text, /Sandbox: verified/);
 });
 
-test('job records: kept for 7 days then pruned; a runner that died is reported as failed; unknown ids are said', async () => {
+test('poll schedules retention, reports a dead runner as failed and identifies unknown ids', async () => {
   const s = sandbox({});
   const jobs = require(`${SRC}/core/jobs`);
   const fslock = require(`${SRC}/core/fslock`);
   fs.mkdirSync(jobs.dir(), { recursive: true });
   const day = 86400e3;
-  const mk = (id, extra) => fslock.writeJson(jobs.jobFile(id), { id, state: 'done', request: { task: 't', thread: '' }, cwd: s.project, createdAt: Date.now() - 9 * day, ...extra });
-  mk('old-1', { finishedAt: Date.now() - 8 * day, report: 'old' });
+  const mk = (id, extra) => fslock.writeJson(jobs.jobFile(id), { id, state: 'done', request: { task: 't', thread: '' }, cwd: s.project, createdAt: Date.now() - 32 * day, ...extra });
+  mk('old-1', { finishedAt: Date.now() - 31 * day, report: 'old'.repeat(1500) });
   fs.writeFileSync(jobs.logFile('old-1'), 'log');
-  mk('recent-1', { finishedAt: Date.now() - 6 * day, report: 'recent report' });
+  mk('recent-1', { finishedAt: Date.now() - 29 * day, report: 'recent report' });
   mk('dead-1', { state: 'queued', pid: 999999, createdAt: Date.now() - 60000 });
   const p = await toolCall('relay_poll', { cwd: s.project });
-  assert.ok(!fs.existsSync(jobs.jobFile('old-1')) && !fs.existsSync(jobs.logFile('old-1')), 'pruned with its log');
+  await T.until(() => jobs.read('old-1')?.pruned && !fs.existsSync(jobs.logFile('old-1')), 5000);
   assert.ok(fs.existsSync(jobs.jobFile('recent-1')));
   assert.match(p.text, /Job recent-1 · DONE[\s\S]*recent report/);
   assert.match(p.text, /Job dead-1 · FAILED/);

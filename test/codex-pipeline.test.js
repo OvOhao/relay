@@ -241,6 +241,10 @@ test('follow-up input: compact and structured, on success and on failure; then i
   const r = await toolCall('relay_start', { task: 'build', cwd: s.project, agent: 'codex', scope: ['src'], then: { task: 'analyse', agent: 'gemini' } });
   assert.equal(r.isError, true);
   assert.match(r.text, /then\.agent must be "claude" or "codex"/);
+  for (const effort of [false, ['high'], 'turbo']) {
+    const check = await fu.checkThen({ task: 'review', agent: 'codex', effort }, { cwd: s.project });
+    assert.match(check.error, /effort must be one of/);
+  }
   assert.equal(s.invocations().length, 0, 'nothing was started');
 });
 
@@ -378,17 +382,57 @@ test('a Codex job waits while all accounts are paused and runs on the one enable
 
 test('a Codex wake uses a fresh session and the parked report on another account', async () => {
   const s = sandbox({ cx2: ['ok'] }, [['cx1', { provider: 'codex', acceptsJobs: false }], ['cx2', { provider: 'codex' }]]);
+  s.store.setAccountEffort('cx2', 'xhigh');
   const wake = { account: 'cx1', provider: 'codex', sessionId: 'previous', report: 'Parked build output', jobId: 'build', wokeAt: Date.now() };
   const out = await require(`${SRC}/core/workers`).runWorker({ cwd: s.project, task: 'check build', agent: 'codex', readOnly: true, wake });
   assert.ok(out.ok, out.text);
   assert.equal(out.meta.wakeTiming.sessionMode, 'fresh');
   assert.deepEqual(s.execs().map(x => x.account), ['cx2']);
+  assert.equal(s.execs()[0].effort, '"xhigh"');
   assert.match(s.execs()[0].prompt, /Parked build output/);
+});
+
+test('a read-only wake with an explicit Codex-only effort waits for Codex', async () => {
+  const s = sandbox({ cx1: ['ok'] });
+  const jobs = require('../src/core/jobs');
+  const memory = require('../src/core/memory');
+  const id = jobs.newId();
+  const request = jobs.workerRequest({ cwd: s.project, task: 'Check', agent: 'codex', read_only: true, effort: 'ultra' });
+  s.store.update('cx1', { blockedUntil: s.store.nowSec() + 7200 });
+  fs.mkdirSync(jobs.dir(), { recursive: true });
+  fs.writeFileSync(jobs.jobFile(id), JSON.stringify({
+    id, request, state: 'parked', cwd: s.project, account: 'cx1', provider: 'codex', sessionId: 'previous',
+    createdAt: Date.now(), parkedAt: Date.now(), wakeAt: Date.now(), report: 'Waiting',
+  }));
+  assert.ok(jobs.wakeNow([id])[0].ok);
+  try {
+    await T.until(() => jobs.FINISHED.has(jobs.read(id).state) || memory.listRuns().some(r => r.jobId === id && r.waitingUntil));
+    assert.equal(jobs.read(id).state, 'queued', jobs.read(id).report);
+    s.store.update('cx1', { blockedUntil: 0 });
+    await T.until(() => jobs.FINISHED.has(jobs.read(id).state));
+    assert.equal(jobs.read(id).state, 'done', jobs.read(id).report);
+    assert.equal(s.execs()[0].effort, '"ultra"');
+  } finally {
+    if (!jobs.FINISHED.has(jobs.read(id).state)) await jobs.cancel({ job_ids: [id] });
+  }
+});
+
+test('a Codex follow-up uses its target account’s default effort', async () => {
+  const s = sandbox({ w1: ['ok'], cx1: ['ok'] });
+  s.store.setAccountEffort('cx1', 'xhigh');
+  const st = await toolCall('relay_start', { cwd: s.project, task: 'Plan', effort: 'low',
+    then: { agent: 'codex', task: 'Review', account: 'cx1' } });
+  assert.equal(st.isError, false, st.text);
+  const wait = await toolCall('relay_wait', { job_ids: [jobId(st.text)], timeout_sec: WAIT_SEC });
+  assert.match(wait.text, /model gpt-test · effort xhigh/, wait.text);
+  assert.equal(s.execs()[0].effort, '"xhigh"');
 });
 
 test('two follow-ups keep the original goal and root wait reaches the final worker', async () => {
   const s = sandbox({ w1: ['ok', 'ok'], cx1: ['ok'] });
-  const st = await toolCall('relay_start', { cwd: s.project, task: 'Original request', read_only: true,
+  s.store.setAccountEffort('w1', 'high');
+  s.store.setAccountEffort('cx1', 'xhigh');
+  const st = await toolCall('relay_start', { cwd: s.project, task: 'Original request', read_only: true, effort: 'low',
     steps: [{ agent: 'codex', task: 'Review' }, { agent: 'claude', task: 'Conclude' }] });
   assert.equal(st.isError, false, st.text);
   const id = jobId(st.text);
@@ -397,6 +441,10 @@ test('two follow-ups keep the original goal and root wait reaches the final work
   const second = jobs.read(jobs.read(id).followUp.id);
   const last = jobs.read(second.followUp.id);
   assert.equal(last.state, 'done', w.text);
+  assert.equal(second.request.effort, '', 'a default stays out of the request');
+  assert.equal(second.effort, 'xhigh');
+  assert.equal(s.execs()[0].effort, '"xhigh"');
+  assert.deepEqual(s.claudeRuns().map(i => i.effort), ['low', 'high']);
   assert.match(last.request.task, /Original goal: Original request/);
   assert.ok(w.text.includes(second.id) && w.text.includes(last.id));
 });
@@ -479,6 +527,7 @@ test('a failed pipeline step only starts the next worker on always', async () =>
 
 test('rounds mode completes its budget even when both fake participants agree', async () => {
   const s = sandbox({ w1: ['ok', 'ok'], cx1: ['agree', 'agree'] });
+  s.store.setAccountEffort('cx1', 'xhigh');
   process.env.FAKE_REPORT = 'SUMMARY: Adopt the plan.\nAGREE';
   try {
     const st = await toolCall('relay_start', { cwd: s.project, dialogue: { task: 'Evaluate the plan', rounds: 2, stop_when: 'rounds',
@@ -486,7 +535,7 @@ test('rounds mode completes its budget even when both fake participants agree', 
     const id = jobId(st.text);
     const wait = await toolCall('relay_wait', { job_ids: [id], timeout_sec: WAIT_SEC });
     assert.match(wait.text, /"rounds": 2/, wait.text);
-    assert.equal(s.execs().length, 2);
-    assert.equal(s.claudeRuns().length, 2);
+    assert.deepEqual(s.execs().map(i => i.effort), ['"xhigh"', '"xhigh"']);
+    assert.deepEqual(s.claudeRuns().map(i => i.effort), [null, null]);
   } finally { delete process.env.FAKE_REPORT; }
 });

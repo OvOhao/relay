@@ -17,4 +17,21 @@ So Relay guards it:
 - Every start, finish, cancel and refusal leaves a line in Relay's `events.log` (`codex-login-start`, `codex-login-finish`, `codex-login-cancel`, `codex-login-refused`) with `source`: `panel`, `cli` or `api`.
 - During a test run (`RELAY_TEST=1`, or any process under `node --test`), the backend refuses `codex login` / `logout` for a CODEX_HOME outside the OS temp folder.
 
-Open the model dropdown on a card to choose an ID reported by that account’s Codex app-server. **Refresh models** reloads the cached list. The menu also includes the saved ID and **Other…** for a custom ID. From the terminal use `node src/cli.js codex-model <name> <model>`, adding `--other` to save an unlisted ID. The selected default appears in `relay_status`.
+## Default model and reasoning effort
+
+Open the model dropdown on a card to choose an ID reported by that account’s Codex app-server. **Refresh models** reloads the cached list. The menu also includes the saved ID and **Other…** for a custom ID. From the terminal use `node src/cli.js codex-model <name> <model>`, adding `--other` to save an unlisted ID.
+
+Use **Effort** beside the model to set the account’s reasoning effort. For example, to give the account named `builder` a default model and high reasoning, run
+
+```sh
+node src/cli.js codex-model builder <model-id>
+node src/cli.js account-effort builder high
+```
+
+`relay list` and `relay_status` show `model <model-id> · effort high`. Choose **Default** or run `node src/cli.js account-effort builder default` to clear the setting. With no effort set, Relay leaves it to the worker CLI.
+
+Relay accepts `low`, `medium`, `high`, `xhigh` and `max` for both providers. Codex also accepts `ultra` and `persistent` on supported models. Check that the chosen model supports the level. Claude workers can opt in with the same `account-effort` command.
+
+An explicit `effort` overrides the account setting for that job only. Each follow-up, pipeline step and dialogue turn uses its own override or the selected worker’s default. If Relay switches accounts during a job, it looks up the new account’s default again.
+
+A read-only wake can move to another provider when all workers on its current provider are limited. If the job explicitly requests a Codex-only level, the wake waits for a Codex worker.

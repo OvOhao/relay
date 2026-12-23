@@ -6,6 +6,7 @@ const os = require('os');
 const path = require('path');
 const { spawn } = require('child_process');
 const store = require('./store');
+const { checkSpawnSize } = require('./spawn-size');
 
 // A worker must run exactly like a standalone Claude Code signed in as that one account. A process that
 // Relay starts from inside a Claude session (the MCP tool does) would otherwise inherit the HOST's
@@ -84,11 +85,10 @@ function findClaude() {
   throw new Error('Claude Code was not found. Install it from https://claude.com/claude-code, then reopen Relay.');
 }
 
-function claudeCmd() {
+function claudeCmd(settings = store.loadSettings()) {
   const raw = process.env.RELAY_CLAUDE_CMD; // test hook: JSON array or a single path
   if (raw) return raw.trim().startsWith('[') ? JSON.parse(raw) : [raw];
-  const custom = store.loadSettings().claudePath;
-  return [custom || findClaude()];
+  return [settings.claudePath || findClaude()];
 }
 
 function accountEnv(acct, extra = {}) {
@@ -98,11 +98,19 @@ function accountEnv(acct, extra = {}) {
 // `group: true` (worker and takeover runs): on macOS / Linux the run gets its own process group, so stopping it
 // also stops whatever it started (a test runner, a dev server) instead of leaving those running.
 function spawnClaude(args, opts = {}) {
-  const [cmd, ...pre] = claudeCmd();
+  const settings = store.loadSettings();
+  const [cmd, ...pre] = claudeCmd(settings);
   const shell = /\.(cmd|bat)$/i.test(cmd); // npm-installed shims need a shell on Windows
-  const { group, ...rest } = opts;
+  const { group, env: base = process.env, workerGitSnapshot = settings.workerGitSnapshot, ...rest } = opts;
+  // Skip Claude's expensive startup git status on every Relay launch, including /usage.
+  // Keep this on the child alone. Codex also uses cleanEnv().
+  const env = { ...base };
+  if (workerGitSnapshot === true) delete env.CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS;
+  else env.CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS = '1';
   const own = !!group && process.platform !== 'win32';
-  const child = spawn(cmd, [...pre, ...args], { windowsHide: true, shell, ...(own ? { detached: true } : {}), ...rest });
+  const argv = [...pre, ...args];
+  checkSpawnSize(cmd, argv, env);
+  const child = spawn(cmd, argv, { windowsHide: true, shell, ...(own ? { detached: true } : {}), ...rest, env });
   if (own) child.relayGroup = true;
   return child;
 }

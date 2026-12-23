@@ -30,6 +30,7 @@
 const fs = require('fs');
 delete process.env.ELECTRON_RUN_AS_NODE; // set only so the tray app's binary runs this file as Node; workers must not inherit it
 const jobs = require('./core/jobs');
+const scheduler = require('./core/scheduler');
 const memory = require('./core/memory');
 const park = require('./core/park');
 const awake = require('./core/awake');
@@ -361,21 +362,15 @@ async function notify(job, check = null, alert = null) {
   try { await jobs.notifyFinished(job, { check, alert }); } catch { /* the app is not running: nothing to tell */ }
 }
 
-// A ready worker of another provider than the job's (for a read-only job's check when its own provider is limited).
-// Is there a signed-in worker of another provider at all (ready or not)?
-function hasOtherProvider(cur) {
-  const store = require('./core/store');
-  const { providerOf } = require('./core/backends');
-  const mine = cur.provider || 'claude';
-  return store.load().some((x) => store.acceptsJobs(x) && !x.needsLogin && providerOf(x) !== mine);
-}
-
-function otherProvider(cur) {
+// A read-only wake can move only if the other provider accepts the job's explicit effort.
+// An account default stays with its account and never restricts the switch.
+function otherProvider(cur, { includeLimited = false } = {}) {
   const store = require('./core/store');
   const { providerOf } = require('./core/backends');
   const mine = cur.provider || 'claude';
   const now = store.nowSec();
-  const a = store.load().find((x) => store.acceptsJobs(x) && !x.needsLogin && providerOf(x) !== mine && store.isReady(x, now));
+  const a = store.load().find((x) => store.acceptsJobs(x) && !x.needsLogin && providerOf(x) !== mine
+    && store.cleanEffort(cur.request.effort, providerOf(x)) !== null && (includeLimited || store.isReady(x, now)));
   return a ? providerOf(a) : null;
 }
 
@@ -442,7 +437,7 @@ const deadlineLine = (cur) => `[relay] DEADLINE PASSED: Relay cancelled this job
 const NOT_STARTED_TRIES = 3;
 const CAPACITY = ['busy', 'workers_limited', 'no_workers', 'no_account'];
 function retryNotStarted(cur, out) {
-  if (['job_auth_env', 'runner_session_gone'].includes(out.code)) return null;
+  if (out.errCode === 'model_access' || ['job_auth_env', 'runner_session_gone'].includes(out.code)) return null;
   if (!cur.request || cur.request.then == null || out.ok || controller.signal.aborted) return null;
   const why = require('./core/followup').neverRan(out);
   if (!why) return null;
@@ -461,7 +456,11 @@ async function main() {
   if (jobs.FINISHED.has(job.state)) { log('already', job.state); return; }
   // One runner per job: whoever started this process wrote its pid into the record; another live runner wins.
   const liveSession = !loginSession.gone();
-  const mine = jobs.update(id, (cur) => (cur.pid && cur.pid !== process.pid && jobs.runnerAlive(cur) ? null : { ...cur, pid: process.pid, runnerStartedAt: Date.now(), runnerCode: BOOT_CODE, ...(liveSession ? { sessionLost: null } : {}) }));
+  const mine = jobs.update(id, cur => {
+    if (jobs.FINISHED.has(cur.state) || (cur.state === 'queued' && cur.pid !== process.pid)) return null;
+    if (cur.pid && cur.pid !== process.pid && jobs.runnerAlive(cur)) return null;
+    return { ...cur, pid: process.pid, runnerStartedAt: Date.now(), runnerCode: BOOT_CODE, ...(liveSession ? { sessionLost: null } : {}) };
+  });
   if (!mine || mine.pid !== process.pid) { log('another runner has this job: pid', mine && mine.pid); return; }
   log('started', JSON.stringify({ cwd: job.cwd, thread: job.request.thread, agent: job.request.agent || 'claude', state: job.state, code: BOOT_CODE }));
   armDeadline(mine);
@@ -474,7 +473,7 @@ async function main() {
       let cur = jobs.read(id);
       let wake = null;
       if (!cur || jobs.FINISHED.has(cur.state)) { log('the record is', cur ? cur.state : 'gone', '; leaving'); return; }
-      if (cur.state === 'parked') {
+      if (cur.state === 'parked' || cur.pendingWake) {
         if (Date.now() < cur.wakeAt) {
           log('parked until', new Date(cur.wakeAt).toISOString());
           let target = cur.wakeAt;
@@ -511,6 +510,9 @@ async function main() {
           await notify(f);
           return;
         }
+        // If capacity is gone, leave the wake on disk. Its next runner comes
+        // straight back here with the same session and trigger.
+        if (!cur.pendingWake && !scheduler.queueWake(id)) return;
         const n = (cur.wakes || 0) + 1;
         // Only the owner of the parked record wakes it (checked under the record's lock): never two wakes.
         // wokeAt and how late against the time the park asked for (wakeDueAt: kept over "no free worker" retries).
@@ -518,14 +520,15 @@ async function main() {
         let manual = null; // a progress check asked for now (the panel's "Check progress", relay_wake): jobs.wakeNow
         const wokeAt = Date.now();
         cur = jobs.update(id, (c) => {
-          if (c.state !== 'parked' || c.pid !== process.pid) return null;
+          if (!c.pendingWake || c.pid !== process.pid) return null;
           owned = true;
           manual = c.manualWake || null;
           const dueAt = c.wakeDueAt || c.wakeAt;
           // why it wakes: a manual check, the watch probe's change, the timer (a fallback when a probe watched)
           const pr = c.probe;
           const trigger = manual ? 'manual' : c.wakeTrigger === 'probe' ? 'probe' : 'timer';
-          const blind = probe.blindNow(c) ? c.probeBlind : null;
+          // The wake waited in the queue: its probe state is still the park's.
+          const blind = probe.blindNow({ ...c, state: 'parked' }) ? c.probeBlind : null;
           const why = manual ? 'manual progress check' : c.wakeTrigger === 'probe' && c.wakeWhy ? c.wakeWhy
             : pr && pr.status === 'active' && blind ? `timer (the watch probe is blind: ${blind.reason})`
               : pr && pr.status === 'active' ? 'fallback timer (the watch probe saw no change)'
@@ -539,7 +542,7 @@ async function main() {
             ...(manual ? { manual: true, kind: 'manual check', by: manual.by || null, askedAt: manual.at, scheduledAt: manual.scheduledAt || null } : {}),
           };
           const checks = Array.isArray(c.manualChecks) ? c.manualChecks.map((m) => (manual && m.at === manual.at ? { ...m, state: 'running', wake: n, wokeAt } : m)) : c.manualChecks;
-          const { manualWake, ...rest } = c;
+          const { manualWake, pendingWake, ...rest } = c;
           return { ...rest, ...(checks ? { manualChecks: checks } : {}), state: 'queued', wakes: n, wokenAt: wokeAt, wokeOnCode: BOOT_CODE, lastLine: `${manual ? 'Progress check' : 'Scheduled check'} ${n}…`, lastWake: entry, wakeDueAt: null, wakeWhy: null, wakeTrigger: null, wakeLog: [...(c.wakeLog || []), entry].slice(-100) };
         });
         if (!owned) { log('not waking: the job is', cur ? `${cur.state}, runner pid ${cur.pid}` : 'gone'); return; }
@@ -588,17 +591,20 @@ async function main() {
           try { jobs.update(id, (c) => ({ ...c, keepAwake: { pid: keepAwake.pid, since: keepAwake.since, until: null, phase: 'check' } })); } catch { /* only a note */ }
         }
       }
+      const account = cur.pinnedAccount ?? cur.request.account;
+      const model = cur.pinnedModel ?? cur.request.model;
+      const canSwitchProvider = cur.request.readOnly && !model && (!account || cur.request.accountFallback);
       const runOnce = async (w, extra = {}) => {
         try {
           return await runWorker({
-            ...cur.request,
+            ...cur.request, account, model,
             ...extra,
-            jobId: id,
+            jobId: id, queuedAt: cur.queuedAt || cur.createdAt, dispatchAccount: cur.dispatchAccount,
             wake: w,
             background: true, // waits for a worker and its folder as long as it takes (Settings: backgroundMaxWaitMin)
             // ...and, with every worker at its limit, for the first one back. Only a read-only check that can move to
             // another provider's worker reports the limit instead (below), so it can move.
-            limitReport: !!(w && cur.request.readOnly && !w.switchProvider && hasOtherProvider(cur)),
+            limitReport: !!(w && canSwitchProvider && !w.switchProvider && otherProvider(cur, { includeLimited: true })),
             signal: controller.signal,
             onProgress: (line) => {
               if (Date.now() - lastSave < 2000) return; // the live line is in the run file; the record keeps a recent one
@@ -619,7 +625,7 @@ async function main() {
       // Every worker of the job's provider is at its limit at a check: a read-only job (it changes nothing, so a new
       // session on another provider can do its check) moves to a ready worker of another provider; any other job keeps
       // the usual retry below.
-      if (wake && out.code === 'workers_limited' && !controller.signal.aborted && cur.request.readOnly && !wake.switchProvider) {
+      if (wake && out.code === 'workers_limited' && !controller.signal.aborted && canSwitchProvider && !wake.switchProvider) {
         const other = otherProvider(cur);
         if (other) {
           log(`every ${cur.provider || 'claude'} worker is at its limit: this read-only check moves to a ${other} worker (new session with a handoff note)`);
@@ -683,6 +689,7 @@ async function main() {
           return;
         }
         const p = jobs.update(id, (c) => jobs.parkedRecord(c, out));
+        if (!loginSession.gone()) scheduler.kick();
         log('parked:', p.parkMinutes, 'min (the worker asked for', `${out.park.minutes}), until`, new Date(p.wakeAt).toISOString(), '-', p.parkNote || '');
         // the 6th wake in a row without progress: the job goes into Needs action and the tray says so
         const alert = Number(p.noProgress) === probe.NO_PROGRESS_FLAG ? probe.NO_PROGRESS_ITEM : null;
@@ -707,19 +714,10 @@ async function main() {
       const again = !wake ? retryNotStarted(jobs.read(id) || cur, out) : null;
       if (again) {
         const line = `Not started (${again.why}); trying again at ${park.localTime(again.nextAt)}. Its follow-up (then) starts only after this job really runs.`;
-        jobs.update(id, (c) => ({ ...c, state: 'queued', notStarted: { why: again.why, tries: again.tries, nextAt: again.nextAt, at: Date.now(), text: String(out.text || '').slice(0, 600) }, lastLine: line }));
+        jobs.update(id, c => ({ ...c, state: 'queued', pid: null, dispatchAccount: null, runnerStartedAt: null,
+          notStarted: { ...again, at: Date.now(), text: String(out.text || '').slice(0, 600) }, lastLine: line }));
         log('not started:', again.why, '; try', again.tries, '; again at', new Date(again.nextAt).toISOString());
-        await pause(again.nextAt - Date.now(), controller.signal);
-        if (controller.signal.aborted) {
-          const d = jobs.read(id);
-          const text = d && d.deadlineCancelled ? deadlineLine(d) : 'Cancelled while waiting to try again; it never started.';
-          const f = finishChain({ ok: false, code: 'cancelled', text });
-          log('finished:', f.state, 'cancelled while waiting to try again');
-          await notify(f, check);
-          return;
-        }
-        jobs.update(id, (c) => ({ ...c, lastLine: `Trying again (attempt ${again.tries + 1})…` }));
-        continue;
+        return; // the shared scheduler handles the retry, including after a restart
       }
       const f = finishChain(out);
       log('finished:', f.state, out.code || '');
@@ -733,4 +731,9 @@ async function main() {
 
 main()
   .catch((e) => log('failed:', (e && e.stack) || e))
-  .finally(() => { releaseAwake(); memory.releaseAll(); process.exit(0); });
+  .finally(() => {
+    releaseAwake();
+    memory.releaseAll();
+    if (!loginSession.gone()) scheduler.kick();
+    process.exit(0);
+  });

@@ -92,7 +92,7 @@ function byProvider({ ms = 86400e3, now = Date.now() } = {}) {
 // { <account>: { ...record, runs } } per account. Each account's run counts from since[<account>] (ms) when given,
 // else from `now - ms` (default 7 days): relay_status and `relay list` show what each account used since its weekly
 // window began, so the provider's percentage (which resets) can be checked against the tokens actually sent.
-function byAccount({ since = {}, ms = 7 * 86400e3, now = Date.now() } = {}) {
+function byAccount({ since = {}, ms = 7 * 86400e3, now = Date.now(), aliases = new Map() } = {}) {
   const out = {};
   let text = '';
   try { text = fs.readFileSync(logFile(), 'utf8'); } catch { return out; }
@@ -101,10 +101,12 @@ function byAccount({ since = {}, ms = 7 * 86400e3, now = Date.now() } = {}) {
     let e;
     try { e = JSON.parse(l); } catch { continue; }
     if (!e || !e.account) continue;
-    const from = Number.isFinite(since[e.account]) ? since[e.account] : now - ms;
+    const alias = aliases.get(e.account);
+    const name = alias && e.at <= alias.until ? alias.name : e.account;
+    const from = Number.isFinite(since[name]) ? since[name] : now - ms;
     const at = Number(e.at || 0);
     if (at < from || at > now) continue;
-    out[e.account] = { ...add(out[e.account] || empty(), e.tokens), runs: (out[e.account]?.runs || 0) + 1 };
+    out[name] = { ...add(out[name] || empty(), e.tokens), runs: (out[name]?.runs || 0) + 1 };
   }
   return out;
 }

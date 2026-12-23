@@ -13,7 +13,7 @@
 // Callers supply additional follow-ups through steps. Relay carries the remaining steps in the child job record.
 
 const ON = ['always', 'success'];
-const KEYS = ['task', 'agent', 'thread', 'effort', 'model', 'title', 'priority', 'account', 'read_only', 'scope', 'write_paths', 'context', 'on'];
+const KEYS = ['task', 'agent', 'thread', 'effort', 'model', 'title', 'priority', 'account', 'account_fallback', 'read_only', 'scope', 'write_paths', 'context', 'on'];
 const clip = (s, n) => (String(s).length > n ? `${String(s).slice(0, n - 1)}…` : String(s));
 const REPORT_MAX = 12000;
 const INPUT_MAX = 20000;
@@ -34,21 +34,24 @@ function cleanThen(raw) {
 }
 
 // The follow-up's request (the shape jobs.workerRequest makes), with `input` appended to its task.
-function childRequest(then, { cwd, parentTitle = '', input = '', priority = '' }) {
+function childRequest(then, { cwd, parentTitle = '', input = '', priority = '', parent = {} }) {
   const title = then.title ? String(then.title) : clip(`Analyse: ${parentTitle || 'previous job'}`, 60);
+  const inherit = then.agent === (parent.agent || 'claude');
   return require('./jobs').workerRequest({
     task: input ? `${then.task.trim()}\n\n${input}` : then.task, cwd, context: then.context || '', thread: then.thread || '', read_only: then.read_only,
-    model: then.model || '', effort: then.effort || '', title, account: then.account || '', scope: then.scope ?? null, write_paths: then.write_paths ?? null,
+    model: then.model || (inherit && parent.model) || '', effort: then.effort, title,
+    account: then.account || (inherit && parent.account) || '', account_fallback: then.account_fallback ?? (inherit && parent.accountFallback),
+    scope: then.scope ?? null, write_paths: then.write_paths ?? null,
     priority: then.priority || priority || '', agent: then.agent,
   });
 }
 
 // Checked when the first job is started, exactly as if the follow-up were started on its own: { then } or { error }.
-async function checkThen(raw, { cwd, parentTitle = '', ownerLeader, force } = {}) {
+async function checkThen(raw, { cwd, parentTitle = '', ownerLeader, force, ...parent } = {}) {
   const c = cleanThen(raw);
   if (c.error) return c;
   const { runWorker } = require('./workers');
-  const req = childRequest(c.then, { cwd, parentTitle, input: '(the first job\'s results)' });
+  const req = childRequest(c.then, { cwd, parentTitle, parent, input: '(the first job\'s results)' });
   const check = await runWorker({ ...req, ownerLeader, force, validateOnly: true });
   if (!check.ok) return { error: `then (the follow-up job) was refused: ${check.text}`, code: check.code };
   return { then: c.then };

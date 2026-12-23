@@ -30,7 +30,7 @@ const writeJson = (f, data) => fslock.writeJson(f, data);
 // ---- threads ----
 const listThreads = (cwd) => readJson(file(cwd, 'threads.json'), {});
 const getThread = (cwd, name) => listThreads(cwd)[name] || null;
-function claimThread(cwd, name, caller, force, save) {
+function claimThread(cwd, name, caller, force, save, identity) {
   const leaders = require('./leaders');
   const f = file(cwd, 'thread-owners.json');
   fslock.withFileLock(f, () => {
@@ -42,6 +42,15 @@ function claimThread(cwd, name, caller, force, save) {
       owners.set(name, ownerLeader);
       writeJson(f, Object.fromEntries(owners));
     }
+    // Publish an account pin (with its model) at admission so another request can inherit it while this job is queued
+    // or running. A model asked for without an account stays with its own call.
+    if (save && identity?.account) {
+      const { account, model, provider, isolated } = identity;
+      putThread(cwd, name, previous => ({
+        ...(previous ? {} : { provider, isolated: !!isolated, ...(identity.sealed ? { sealed: true } : {}) }),
+        pinnedAccount: account || null, pinnedModel: model || null, updatedAt: previous?.updatedAt || 0,
+      }));
+    }
   });
 }
 function putThread(cwd, name, data) {
@@ -49,7 +58,8 @@ function putThread(cwd, name, data) {
   fslock.withFileLock(f, () => { // two windows finishing threads of the same project at once must not drop one
     const all = readJson(f, {});
     const ownerLeader = readJson(file(cwd, 'thread-owners.json'), {})[name] || require('./leaders').legacy();
-    all[name] = { ownerLeader, ...(all[name] || { createdAt: Date.now() }), ...data, updatedAt: Date.now() };
+    const changes = typeof data === 'function' ? data(all[name]) : data;
+    all[name] = { ownerLeader, ...(all[name] || { createdAt: Date.now() }), updatedAt: Date.now(), ...changes };
     writeJson(f, all);
   });
 }
@@ -287,11 +297,18 @@ const lockHolder = (cwd) => { const cur = readLock(file(cwd, 'lock.json')); retu
 // died or stopped beating is thrown away, so a crashed window never blocks the line.
 const queueDir = (cwd) => path.join(projectDir(cwd), 'queue');
 
-function joinQueue(cwd, info = {}) {
+// A dispatched job keeps its place until its runner takes over the ticket.
+// The provisional ticket expires like any other if startup fails.
+function folderTicket(cwd, info, pid = process.pid) {
   const now = Date.now();
-  const mine = { pid: process.pid, token: fslock.token(), at: now, beat: now, thread: info.thread || '', scopes: info.scopes || null };
-  const f = path.join(queueDir(cwd), `${String(now).padStart(15, '0')}-${process.pid}-${mine.token}.json`);
+  const mine = { pid, token: fslock.token(), at: info.at || now, beat: now, thread: info.thread || '', scopes: info.scopes || null };
+  const key = info.jobId ? 'job-' + path.basename(info.jobId) + '-' + pid : String(now).padStart(15, '0') + '-' + pid + '-' + mine.token;
+  const f = path.join(queueDir(cwd), key + '.json');
   writeJson(f, mine);
+  return { f, mine };
+}
+function joinQueue(cwd, info = {}) {
+  const { f, mine } = folderTicket(cwd, info);
   return { token: mine.token, release: own(f, mine) };
 }
 
@@ -326,9 +343,9 @@ function writeRun(id, data) {
 function removeRun(id) {
   try { fslock.retrying(() => fs.rmSync(path.join(runsDir(), `${id}.json`), { force: true }), { tries: 10 }); } catch { /* gone */ }
 }
-function listRuns() {
+function listRuns({ includeQueued = true } = {}) {
   let names = [];
-  try { names = fs.readdirSync(runsDir()); } catch { return []; }
+  try { names = fs.readdirSync(runsDir()); } catch { /* there may still be queued jobs */ }
   const out = [];
   for (const n of names) {
     const f = path.join(runsDir(), n);
@@ -336,6 +353,12 @@ function listRuns() {
     if (!r) continue;
     if (!alive(r.pid) && Date.now() - (r.updatedAt || 0) > 10000) { try { fs.rmSync(f, { force: true }); } catch { /* gone */ } continue; }
     out.push(r);
+  }
+  // The panel and job views also show the process-free queue. Capacity and
+  // worker-side readers request just the real run files.
+  if (includeQueued) {
+    const live = new Set(out.map(r => r.jobId));
+    for (const t of require('./scheduler').waiting()) if (!live.has(t.jobId)) out.push(t);
   }
   return out;
 }
@@ -406,6 +429,6 @@ function acquireScopes(cwd, scopes, info = {}, { legacy = true } = {}) {
 module.exports = {
   recentProjects,
   projectDir, claimThread, listThreads, getThread, putThread, appendLedger, readLedger, recentRuns, ledgerText,
-  acquireLock, lockHolder, joinQueue, queue, releaseAll, writeRun, removeRun, listRuns, STALE_MS,
+  acquireLock, lockHolder, folderTicket, joinQueue, queue, releaseAll, writeRun, removeRun, listRuns, STALE_MS,
   acquireScopes, liveScopeLocks, overlaps, clash,
 };

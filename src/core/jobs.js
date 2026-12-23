@@ -1,14 +1,14 @@
 'use strict';
 const leaders = require('./leaders');
 
-// Background jobs (relay_start / relay_poll / relay_wait / relay_cancel): the same worker run as relay_run, but in a
-// detached process of its own (src/job-runner.js), so the leader gets a job id at once and keeps talking to the user.
+// Background jobs wait on disk with no pid. The scheduler starts a detached process
+// (src/job-runner.js) only after finding a slot for the job.
 // Each job is one record, ~/.relay/jobs/<id>.json, written atomically: the request (no secrets: only what the leader
 // passed), its state, timestamps and, once it finishes, the report exactly as relay_run would have returned it.
 // The runner reuses runWorker as it is: folder and scope locks, BUSY waiting, failover, the Codex checks, the ledger and
 // thread records all behave exactly as in relay_run. While it runs, its live status is the run file runWorker writes
 // for the panel (found by the runner's pid). A cancel is a file "<id>.cancel" the runner watches for (works on every
-// system, unlike a signal on Windows). Finished jobs are kept for 7 days.
+// system, unlike a signal on Windows). Older finished jobs keep a summary (core/retention.js).
 // Parked jobs (the worker ended with RELAY_PARK, see core/park.js): state "parked" with wakeAt; nothing runs and no
 // account is held. The runner sleeps until wakeAt, then hands the job to a fresh runner process (handOver), which
 // resumes the same session on the code on disk now; it also hands over as soon as the code on disk changes while it
@@ -26,7 +26,6 @@ const memory = require('./memory');
 const park = require('./park');
 
 const RUNNER = path.join(__dirname, '..', 'job-runner.js');
-const KEEP_MS = 7 * 86400e3;
 const FINISHED = new Set(['done', 'failed', 'cancelled']);
 const WAIT_DEFAULT_SEC = 300;
 const WAIT_MAX_SEC = 1800;
@@ -83,15 +82,24 @@ function workerRequest(args = {}) {
       if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) then = parsed;
     } catch { /* cleanThen reports the invalid value */ }
   }
+  const thread = String(args.thread || '').trim();
+  const prior = thread && typeof args.cwd === 'string' ? memory.getThread(args.cwd, thread) : null;
+  const sealed = booleanOption(args.sealed);
+  if (args.web != null) {
+    if (!sealed) throw Error('web is only available with sealed: true.');
+    if (typeof args.web !== 'boolean' && !(typeof args.web === 'string' && /^\s*(true|false)\s*$/i.test(args.web))) throw Error('web must be a boolean.');
+  }
   return {
-    force: args.force === true, task: args.task, cwd: args.cwd, context: args.context, thread: args.thread ? String(args.thread).trim() : '', readOnly: booleanOption(args.read_only), model: args.model ? String(args.model).trim() : '',
-    effort: args.effort ? String(args.effort).trim() : '',
-    title: args.title ? String(args.title) : '', account: args.account ? String(args.account).trim() : '', scope: args.scope ?? null,
+    force: args.force === true, task: args.task, cwd: args.cwd, context: args.context, thread, readOnly: sealed || booleanOption(args.read_only), model: String(args.model || '').trim() || prior?.pinnedModel || '',
+    effort: typeof args.effort === 'string' ? args.effort.trim() : args.effort ?? '',
+    ...(args.account_fallback === true ? { accountFallback: true } : {}),
+    title: args.title ? String(args.title) : '', account: String(args.account || '').trim() || prior?.pinnedAccount || '', scope: args.scope ?? null,
     preset: args.preset ? String(args.preset).trim() : '',
     agent: args.agent ? String(args.agent).trim() : '',
     // path rules (checked by runWorker): an isolated review, paths it may not read, the only paths it may write, and
     // a file Relay saves its report to
-    isolated: booleanOption(args.isolated), hidePaths: args.hide_paths ?? null, writePaths: args.write_paths ?? null,
+    ...(sealed ? { sealed: true } : {}), ...(booleanOption(args.web) ? { web: true } : {}),
+    isolated: sealed || booleanOption(args.isolated), hidePaths: args.hide_paths ?? null, writePaths: args.write_paths ?? null,
     outputFile: args.output_file == null ? '' : args.output_file, overwrite: booleanOption(args.overwrite),
     // who gets a freed worker slot first when jobs wait for one: high, normal (default), low
     priority: args.priority == null ? '' : String(args.priority).trim(),
@@ -141,14 +149,19 @@ function read(id) {
   if (!validId(id)) return null;
   try { return fslock.readJson(jobFile(id), null); } catch { return null; }
 }
-function write(job, previous) {
+function writeRecord(job) {
   fs.mkdirSync(dir(), { recursive: true });
+  job.pinnedAccount ??= job.request?.account || null;
+  job.pinnedModel ??= job.request?.model || null;
   job.ownerLeader ||= job.request?.ownerLeader || leaders.owner(job);
+  fslock.writeJson(jobFile(job.id), job);
+}
+function write(job, previous) {
+  writeRecord(job);
   if (job.request?.task && job.cwd && job.state !== previous?.state) {
     const freshReport = job.report !== previous?.report || job.finishedAt !== previous?.finishedAt || job.parkedAt !== previous?.parkedAt;
     require('./task-doc').event(job, job.state, freshReport ? job.report : '', freshReport ? job.relaySummary : null, job.lastLine || job.code);
   }
-  fslock.writeJson(jobFile(job.id), job);
 }
 // Read-modify-write under a file lock: the runner and a cancel (or a poll noticing a dead runner) may both write.
 function update(id, change) {
@@ -176,9 +189,16 @@ function list() {
 // size, and in the folder's mtime. A reader keeps what it parsed per file and re-reads a file only when it changed.
 
 // The fields the tray app uses; the heavy ones (report, checks, commands, history, violations, the request) are left out.
-const LIGHT_KEYS = ['id', 'ownerLeader', 'state', 'account', 'title', 'project', 'cwd', 'createdAt', 'finishedAt', 'parkedAt', 'wakeAt', 'wakes', 'pid',
-  'manualChecks', 'acks', 'flags', 'flagAt', 'code', 'concurrentProtected', 'noProgress', 'noRunIds', 'probeBlind', 'localCompute'];
-const lightOf = (rec) => { const o = {}; for (const k of LIGHT_KEYS) if (rec[k] !== undefined) o[k] = rec[k]; return o; };
+const LIGHT_KEYS = ['id', 'provider', 'ownerLeader', 'state', 'account', 'title', 'project', 'cwd', 'createdAt', 'finishedAt', 'parkedAt', 'wakeAt', 'wakes', 'pid',
+  'manualChecks', 'acks', 'flags', 'flagAt', 'code', 'concurrentProtected', 'noProgress', 'noRunIds', 'probeBlind', 'localCompute', 'deadlineAt', 'deadlineCancelled', 'deadlinePassedAt'];
+function lightOf(rec) {
+  const o = {};
+  for (const k of LIGHT_KEYS) if (rec[k] !== undefined) o[k] = rec[k];
+  // Before a run file exists the card can still show an explicit queue target.
+  const pin = rec.pinnedAccount || rec.request?.account;
+  if (rec.state === 'queued' && pin && !rec.request?.accountFallback) o.pinnedAccount = pin;
+  return o;
+}
 const LIGHT_RESCAN_MS = 60 * 1000; // stat every file at least this often, whatever the folder's mtime says
 const lightCache = { dir: '', dirMtime: -1, at: 0, files: new Map() };
 
@@ -266,17 +286,18 @@ function scanStates({ now = Date.now() } = {}) {
   return out;
 }
 const readAll = (entries, keep) => entries.map((e) => read(e.id)).filter((r) => r && keep(r));
-// The parked job records, in full (shallow copies; write changes through update()). Parsed again only when the
-// record's file changed.
-function listParked() {
+// Open records in one state, parsed again only when their file changed.
+function listState(state) {
   const out = [];
   for (const e of scanStates()) {
-    if (e.state !== 'parked') continue;
+    if (e.state !== state) continue;
     if (!e.rec) e.rec = read(e.id);
-    if (e.rec && e.rec.state === 'parked') out.push({ ...e.rec });
+    if (e.rec && e.rec.state === state) out.push({ ...e.rec });
   }
   return out;
 }
+const listParked = () => listState('parked');
+const listQueued = () => listState('queued');
 // In full: every job not finished, and the finished ones whose record changed in the last `finishedWithinMs` (a job's
 // record is written when it finishes, so this holds every job that finished in that time).
 const listRecent = ({ finishedWithinMs = 86400e3, now = Date.now() } = {}) => readAll(
@@ -291,38 +312,50 @@ function newId() {
   }
 }
 
-// Finished jobs older than 7 days go, with their log and cancel files (and records whose runner is long gone).
-// A log or cancel file left without its record (the record went, the runner wrote one more line) goes too, once it is
-// older than the same 7 days.
-function prune(now = Date.now()) {
-  for (const j of listLight({ now })) {
-    if (j.state === 'parked') continue; // a parked job may sleep for days between checks: it is never pruned
-    const old = FINISHED.has(j.state) ? now - (j.finishedAt || j.createdAt || 0) > KEEP_MS : now - (j.createdAt || 0) > KEEP_MS && !fslock.alive(j.pid);
-    if (!old) continue;
-    for (const f of [jobFile(j.id), logFile(j.id), cancelFile(j.id)]) { try { fs.rmSync(f, { force: true }); } catch { /* next time */ } }
-  }
-  let names = [];
-  try { names = fs.readdirSync(dir()); } catch { return; }
-  const records = new Set(names.filter((n) => n.endsWith('.json')).map((n) => n.slice(0, -5)));
-  for (const n of names) {
-    const m = /^([a-z0-9-]{4,40})\.(log|cancel)$/.exec(n);
-    if (!m || records.has(m[1])) continue;
-    const f = path.join(dir(), n);
-    try { if (now - fs.statSync(f).mtimeMs > KEEP_MS) fs.rmSync(f, { force: true }); } catch { /* next time */ }
-  }
+// The tray and the short-lived tool processes share one hourly pass. Only the detached
+// maintenance process (or an explicit maintenance call) does any scanning.
+const prune = (now, options) => require('./retention').prune(now, options);
+function schedulePrune() {
+  try { require('./retention').schedule(); } catch { /* best effort */ }
 }
 
 // A job whose runner process is gone without writing a result failed; say so once, in the record.
 function settleIfOrphaned(job) {
   if (!job || FINISHED.has(job.state)) return job;
   if (job.state === 'parked') { reviveOne(job, process.env, { by: 'job view' }); return read(job.id) || job; } // nothing is lost: start a new runner
-  if (!job.pid || fslock.alive(job.pid)) return job;
+  if (!job.pid) return settleQueued(job);
+  if (fslock.alive(job.pid)) return job;
+  // The scheduler can safely retry a launch that died before the child claimed it.
+  if (job.dispatchAccount && !job.runnerStartedAt) return job;
   if (Date.now() - (job.createdAt || 0) < 3000) return job; // just spawned
   const cancelled = fs.existsSync(cancelFile(job.id));
-  return update(job.id, (cur) => (FINISHED.has(cur.state) ? null : {
+  return update(job.id, (cur) => (cur.state !== job.state || cur.pid !== job.pid ? null : {
     ...cur, state: cancelled ? 'cancelled' : 'failed', code: cancelled ? 'cancelled' : 'runner_died', isError: !cancelled, finishedAt: Date.now(),
     report: cancelled ? 'Cancelled.' : `Relay error: the job's background process ended without a result (log: ${logFile(cur.id)}).`,
   })) || job;
+}
+
+// No runner watches a pending job's cancel file or deadline. Recheck ownership
+// under the same lock as dispatch, so a concurrent start takes over both duties.
+function settleQueued(job, now = Date.now()) {
+  if (job.state !== 'queued' || job.pid) return job;
+  const due = j => j.deadlineAt && now >= j.deadlineAt && !j.deadlinePassedAt;
+  const timedOut = j => j.queueUntil && now >= j.queueUntil;
+  if (!due(job) && !timedOut(job) && !fs.existsSync(cancelFile(job.id))) return job;
+  let ended = false;
+  const result = update(job.id, cur => {
+    if (cur.state !== 'queued' || cur.pid) return null;
+    const deadline = due(cur) && cur.onDeadline === 'cancel';
+    const cancelled = deadline || fs.existsSync(cancelFile(cur.id));
+    if (!cancelled && !timedOut(cur)) return due(cur) ? { ...cur, deadlinePassedAt: now } : null;
+    ended = true;
+    return { ...cur, state: cancelled ? 'cancelled' : 'failed', code: cancelled ? 'cancelled' : 'busy',
+      isError: !cancelled, finishedAt: now, ...(deadline ? { deadlineCancelled: now } : {}),
+      report: deadline ? '[relay] DEADLINE PASSED: Relay cancelled this job while queued.'
+        : cancelled ? 'Cancelled while queued.' : 'BUSY: the background wait limit expired before a worker could start.' };
+  });
+  if (ended) notifyFinished(result).catch(() => {});
+  return result || job;
 }
 
 // The job's state right now, with its live run file (status, account, model, last line) while it runs. The one source
@@ -333,13 +366,14 @@ function view(job, runs = null) {
   job = settleIfOrphaned(job);
   const v = { ...job };
   if (FINISHED.has(job.state) || job.state === 'parked') return v;
-  const run = job.pid ? (runs || memory.listRuns()).find((r) => r.pid === job.pid) : null;
+  const run = (runs || memory.listRuns()).find(r => job.pid ? r.pid === job.pid : !r.pid && r.jobId === job.id);
   // Until a worker takes it, a job is on no account: the record's account is where its session ran last (a parked
   // job's wake), not where it waits. It is shown as lastAccount.
   const noWorker = () => { if (v.account) v.lastAccount = v.account; v.account = null; };
-  if (!run) { v.state = 'queued'; noWorker(); return v; }
+  if (!run || run.deferred) { v.state = 'queued'; noWorker(); return v; }
   if (run.account) v.account = run.account;
   if (run.model) v.model = run.model;
+  if (run.effort != null) v.effort = run.effort;
   if (run.lastLine) v.lastLine = run.lastLine;
   v.state = run.status !== 'waiting' ? 'running' : /^Waiting for another worker changing/.test(run.lastLine || '') ? 'waiting for folder' : 'waiting for worker';
   // the worker has exited and Relay runs the project's post checks: no worker slot is held meanwhile
@@ -470,12 +504,18 @@ const flagReasons = {
   LOCAL_ORPHANS: 'Worker processes remained after the job ended.',
 };
 
+function pinLabels(v) {
+  const account = v.pinnedAccount || v.request?.account;
+  const model = v.pinnedModel || v.request?.model;
+  return [account && `pinnedAccount ${account}`, model && `pinnedModel ${model}`].filter(Boolean);
+}
+
 function briefResult(v, elapsed, parkedEvent) {
   const project = require('./project');
   const summary = v.relaySummary || (!v.summaryNote && project.parseSummary(v.report).summary);
   const header = [`## Job ${v.id}`, `${v.state.toUpperCase()}${v.state !== 'done' && v.code && v.code !== v.state && v.code !== 'parked' ? ` (${v.code})` : ''}`, flagsLabel(v), 'owner ' + leaders.owner(v), v.title && `"${v.title}"`,
-    v.account && `account ${accountLabel(v.account)}`, (v.model || v.request?.model) && `model ${v.model || v.request.model}`,
-    `${parkedEvent ? 'elapsed' : 'took'} ${elapsed}`].filter(Boolean).join(' · ');
+    ...pinLabels(v), v.account && `account ${accountLabel(v.account)}`, (v.model || v.request?.model) && `model ${v.model || v.request.model}`,
+    v.effort && `effort ${v.effort}`, `${parkedEvent ? 'elapsed' : 'took'} ${elapsed}`].filter(Boolean).join(' · ');
   const lines = [header];
   if (parkedEvent) {
     lines.push(`Parked until ${park.localTime(v.wakeAt)}`, `Park plan: ${clipText([v.parkCheck, v.parkNote].filter(Boolean).join(' · '), 400)}`,
@@ -500,6 +540,7 @@ function briefResult(v, elapsed, parkedEvent) {
   }
   lines.push(...briefChecks(v.checks));
   if (v.tokens) lines.push(`Tokens (as ${v.provider || v.request?.agent || 'claude'} reported them): ${require('./tokens').fmt(v.tokens)}.`);
+  if (v.pruned) return [...lines, ...followUpLines(v), 'Full report expired.'].join('\n');
   lines.push(...followUpLines(v), `Full report: ${jobFile(v.id)}`, `relay_poll {job_ids:["${v.id}"], detail:"full"} for the full report`);
   return lines.join('\n');
 }
@@ -508,20 +549,20 @@ function briefResult(v, elapsed, parkedEvent) {
 function describe(v, { withReport = true, detail = 'full', parkedEvent = newPark(v) } = {}) {
   const r = v.request || {};
   const elapsed = dur((v.finishedAt || Date.now()) - (v.createdAt || Date.now()));
-  if (!fullDetail(detail) && (FINISHED.has(v.state) || parkedEvent)) return briefResult(v, elapsed, parkedEvent);
+  if (v.pruned || (!fullDetail(detail) && (FINISHED.has(v.state) || parkedEvent))) return briefResult(v, elapsed, parkedEvent);
   const bits = [
-    'owner ' + leaders.owner(v),
+    'owner ' + leaders.owner(v), ...pinLabels(v),
     v.account ? `account ${accountLabel(v.account)}` : v.lastAccount ? `no worker yet (last ran on ${accountLabel(v.lastAccount)})` : '',
-    r.isolated ? 'isolated' : '',
+    r.sealed ? (r.web ? 'sealed with web' : 'sealed') : r.isolated ? 'isolated' : '',
     Array.isArray(v.writePaths) && v.writePaths.length ? `write only ${v.writePaths.join(', ')}` : '',
     v.outputFile ? `report → ${v.outputFile}` : '',
     `agent ${v.provider || r.agent || 'claude'}`,
     v.model || r.model ? `model ${v.model || r.model}` : '',
-    r.effort ? `effort ${r.effort}` : '',
+    v.effort || r.effort ? `effort ${v.effort || r.effort}` : '',
     `priority ${priorityOf(v)}${v.queuePos ? ` (#${v.queuePos} in line for ${v.state === 'waiting for folder' ? 'its folder' : 'a worker'})` : ''}`,
     v.via === 'panel' ? 'dispatched from the panel' : '',
     v.deadlineAt ? `deadline ${park.localTime(v.deadlineAt)} (${v.deadlineCancelled ? 'cancelled at it' : v.onDeadline === 'cancel' ? 'cancel' : 'flag'})` : '',
-    !FINISHED.has(v.state) && v.state === 'queued' && v.notStarted ? `not started yet (${v.notStarted.why}); trying again at ${park.localTime(v.notStarted.nextAt)}` : '',
+    !FINISHED.has(v.state) && v.notStarted && !v.pid ? `not started yet (${v.notStarted.why}); trying again at ${park.localTime(v.notStarted.nextAt)}` : '',
     !FINISHED.has(v.state) && v.state === 'queued' && !v.notStarted && v.queuedReason ? `queued: ${v.queuedReason}` : '',
     v.parentId ? `follow-up of job ${v.parentId}` : '',
     networkLabel(r.network),
@@ -608,6 +649,7 @@ function spawnRunner(id, env = process.env) {
     // From the tray app (Electron) the same binary runs the runner as plain Node.
     const runEnv = process.versions.electron ? { ...env, ELECTRON_RUN_AS_NODE: '1' } : env;
     const child = spawn(process.execPath, [RUNNER, id], { detached: true, stdio: ['ignore', fd, fd], env: runEnv, windowsHide: true, cwd: dir() });
+    child.on('error', err => logLine(id, 'runner launch failed: ' + err.message));
     child.unref();
     return child;
   } finally {
@@ -845,7 +887,7 @@ function wakeNow(ids, { by = '', env = process.env } = {}) {
     } catch (e) {
       res = { id, ok: false, why: `could not wake it: ${(e && e.message) || e}` };
     }
-    if (!res) res = read(id) ? { id, ok: false, why: 'not parked' } : { id, ok: false, why: 'no such job (finished jobs are kept for 7 days)' };
+    if (!res) res = read(id) ? { id, ok: false, why: 'not parked' } : { id, ok: false, why: 'no such job' };
     if (res.ok) logLine(id, `manual progress check${by ? ` asked for by ${by}` : ''}: woken now (scheduled for ${res.scheduledAt ? new Date(res.scheduledAt).toISOString() : '?'})`);
     out.push(res);
   }
@@ -889,22 +931,35 @@ function wake({ job_ids: ids, account, force } = {}, { env = process.env } = {})
 
 async function workflowRequest(args, ownerLeader) {
   const plan = require('./workflows').compile(args);
+  if (plan.dialogue) plan.args.web = args.web;
+  if (booleanOption(args.sealed)) {
+    if (args.read_only != null && !booleanOption(args.read_only)) throw Error('A sealed job is read-only. Omit read_only or set it to true.');
+    // Dialogue compilation replaces the outer request with its first participant.
+    // Keep the boundary for both participants, including later turns.
+    if (plan.dialogue) {
+      if ([plan.args, plan.args.then].some(p => !p.read_only || p.scope?.length || p.write_paths?.length))
+        throw Error('A sealed dialogue requires read-only participants without scope or write_paths.');
+      Object.assign(plan.args, { sealed: true, hide_paths: args.hide_paths, scope: args.scope, write_paths: args.write_paths, network: args.network });
+    }
+  }
   const req = { ...workerRequest(plan.args), ownerLeader };
   if (plan.remaining) {
     req.remaining = plan.remaining;
     req.originalGoal = args.dialogue?.task || args.task;
     req.dialogue = plan.dialogue;
+    const fu = require('./followup');
+    let parent = fu.childRequest(req.then, { cwd: req.cwd, parent: req });
     for (const step of plan.remaining) {
-      const checked = await require('./followup').checkThen(step, req);
+      const checked = await fu.checkThen(step, { ...parent, ownerLeader, force: req.force });
       if (checked.error) throw Error(checked.error);
+      parent = fu.childRequest(checked.then, { cwd: req.cwd, parent });
     }
   }
   return req;
 }
 
 // ---- relay_start ----
-// Validates exactly like relay_run (runWorker with validateOnly), then records the job and starts its runner, detached:
-// it has its own log file and no stdin from the caller, so it outlives this process, the MCP server and the window.
+// Validate as for relay_run, then atomically check the leader limit and join the durable queue.
 async function start(args, { env = process.env, via = '', reviewRound, ownerLeader = leaders.resolve(env) } = {}) {
   const { runWorker } = require('./workers');
   let req;
@@ -913,33 +968,39 @@ async function start(args, { env = process.env, via = '', reviewRound, ownerLead
   if (reviewRound) req.reviewRound = reviewRound;
   const check = await runWorker({ ...req, validateOnly: true });
   if (!check.ok) return { text: check.text, isError: isErrorResult(check) };
-  if (req.thread) {
-    try { memory.claimThread(req.cwd, req.thread, ownerLeader, req.force, true); }
-    catch (e) { return { text: e.message, isError: true }; }
-  }
-  try { prune(); } catch { /* never blocks a start */ }
-
   const id = reviewRound?.job || newId();
   const title = check.title || '';
   const createdAt = Date.now();
   const dl = cleanDeadline(req.deadlineMin, req.onDeadline);
   const deadlineAt = dl.deadlineMin ? createdAt + Math.round(dl.deadlineMin * 60000) : null;
   const job = {
-    id, state: 'queued', request: req, cwd: path.resolve(req.cwd), project: path.basename(path.resolve(req.cwd)), title,
+    id, state: 'queued', fresh: true, request: req, queueScopes: check.scopes, cwd: path.resolve(req.cwd), project: path.basename(path.resolve(req.cwd)), title,
     provider: check.provider, priority: check.priority || 'normal', createdAt, pid: null, log: logFile(id),
     ...(check.healthWarning ? { healthWarning: check.healthWarning } : {}), ...(via ? { via } : {}),
     ...(check.queuedReason ? { queuedReason: check.queuedReason } : {}),
     ...(deadlineAt ? { deadlineAt, onDeadline: dl.onDeadline } : {}),
   };
-  write(job);
-  let child;
+  const scheduler = require('./scheduler');
   try {
-    child = spawnRunner(id, env);
-  } catch (e) {
-    update(id, (cur) => ({ ...cur, state: 'failed', code: 'spawn_failed', isError: true, finishedAt: Date.now(), report: `Relay error: could not start the background job: ${e.message}` }));
-    return { text: `Relay error: could not start the background job: ${e.message}`, isError: true };
-  }
-  update(id, (cur) => (cur.pid ? null : { ...cur, pid: child.pid }));
+    scheduler.admit(ownerLeader, settings => {
+      if (req.thread) memory.claimThread(req.cwd, req.thread, ownerLeader, req.force, true, { ...req, provider: check.provider });
+      const wait = store.backgroundWaitSec(settings);
+      if (Number.isFinite(wait)) job.queueUntil = createdAt + wait * 1000;
+      writeRecord(job);
+    });
+  } catch (e) { return { text: e.message, isError: true }; }
+  // Updating the leader overview can read many old jobs. Keep it outside
+  // admission and never overwrite a runner's newer progress with "queued".
+  try {
+    update(id, cur => {
+      if (cur.state === 'queued' && !cur.pid) require('./task-doc').event(cur, 'queued');
+      return null;
+    });
+  } catch { /* the record is already durable */ }
+  schedulePrune();
+  scheduler.kick({ env, own: id });
+  const current = clearFresh(id);
+  if (current?.code === 'spawn_failed') return { text: current.report, isError: true };
   return {
     text: [
       `Started job ${id}${title ? ` ("${title}")` : ''}: state queued, ${req.thread ? `thread "${req.thread}"` : 'one-off (no thread)'}, agent ${check.provider}, priority ${job.priority}${networkLabel(req.network) ? `, ${networkLabel(req.network)}` : ''}.`,
@@ -966,14 +1027,19 @@ function prepareFollowUp({ parentId = '', req, rec = {}, out, title = '', provid
   const turn = req.dialogue && require('./workflows').recordTurn(req.dialogue, out);
   if (turn?.stop) return { skipped: 'both participants agree' };
   const input = turn ? ['Running summary:', turn.next.summary, 'Latest message:', turn.input].join('\n') : fu.buildInput({ id: parentId, title, provider, account: accountLabel(account), out, rec });
-  const childReq = fu.childRequest(c.then, { cwd: req.cwd, parentTitle: title, input, priority: req.priority || '' });
+  const parent = { agent: provider || req.agent, accountFallback: req.accountFallback,
+    account: rec.pinnedAccount ?? req.account, model: rec.pinnedModel ?? req.model };
+  const childReq = fu.childRequest(c.then, { parent, cwd: req.cwd, parentTitle: title, input, priority: req.priority || '' });
   // steps (core/workflows.js): every step gets the pipeline's goal, clipped; a plain `then` keeps its own task only
   if (req.originalGoal) {
     const goal = String(req.originalGoal);
     childReq.originalGoal = goal.length > 4000 ? `${goal.slice(0, 3999)}…` : goal;
     if (!turn) childReq.task = 'Original goal: ' + childReq.originalGoal + '\n\n' + childReq.task;
   }
-  if (turn) childReq.dialogue = turn.next;
+  if (turn) {
+    childReq.dialogue = turn.next;
+    if (req.sealed) Object.assign(childReq, { sealed: true, web: req.web, isolated: true, readOnly: true, hidePaths: req.hidePaths });
+  }
   if (req.remaining?.length) {
     childReq.then = req.remaining[0];
     childReq.remaining = req.remaining.slice(1);
@@ -981,25 +1047,28 @@ function prepareFollowUp({ parentId = '', req, rec = {}, out, title = '', provid
   childReq.ownerLeader = req.ownerLeader || leaders.legacy();
   childReq.docThread = childReq.thread || req.thread || req.docThread || parentId || req.jobId || '';
   childReq.force = req.force === true;
-  if (childReq.thread) memory.claimThread(req.cwd, childReq.thread, childReq.ownerLeader, childReq.force, true);
+  if (childReq.thread) memory.claimThread(req.cwd, childReq.thread, childReq.ownerLeader, childReq.force, true, { ...childReq, provider: c.then.agent });
   const id = newId();
   const cwd = path.resolve(req.cwd);
+  const createdAt = Date.now();
+  const wait = store.backgroundWaitSec();
   write({
-    id, state: 'queued', request: childReq, cwd, project: path.basename(cwd), title: childReq.title, provider: c.then.agent, priority: childReq.priority || 'normal',
-    createdAt: Date.now(), pid: null, log: logFile(id), via: 'follow-up', ...(parentId ? { parentId } : {}), inputChars: input.length,
+    id, state: 'queued', fresh: true, request: childReq, cwd, project: path.basename(cwd), title: childReq.title, provider: c.then.agent, priority: childReq.priority || 'normal',
+    createdAt, ...(Number.isFinite(wait) ? { queueUntil: createdAt + wait * 1000 } : {}),
+    pid: null, log: logFile(id), via: 'follow-up', ...(parentId ? { parentId } : {}), inputChars: input.length,
   });
   return { id, agent: c.then.agent, on: c.then.on };
 }
-// Starts the follow-up's runner (as relay_start does). { ok } or { ok: false, error } (the record then says failed).
+// After its submitter's own scheduling pass, any pass may launch the job.
+function clearFresh(id) {
+  try { return update(id, cur => { if (!cur.fresh) return null; const { fresh, ...rest } = cur; return rest; }) || read(id); }
+  catch { return read(id); }
+}
+// Already accepted as part of the chain. Use the same slot and priority rules as a new job.
 function launchFollowUp(id, env = process.env) {
-  try {
-    const child = spawnRunner(id, env);
-    update(id, (cur) => (cur.pid ? null : { ...cur, pid: child.pid }));
-    return { ok: true };
-  } catch (e) {
-    update(id, (cur) => ({ ...cur, state: 'failed', code: 'spawn_failed', isError: true, finishedAt: Date.now(), report: `Relay error: could not start the follow-up job: ${e.message}` }));
-    return { ok: false, error: e.message };
-  }
+  require('./scheduler').kick({ env, own: id });
+  const job = clearFresh(id);
+  return job?.code === 'spawn_failed' ? { ok: false, error: job.report } : { ok: true };
 }
 // relay_run with then: the job ran in the call itself; its follow-up starts as a background job. The line to append.
 function followUpAfterRun(req, out, { env = process.env, parentId = '' } = {}) {
@@ -1020,7 +1089,7 @@ function finishedRun(req, out, createdAt, startFollowUp, detail = 'brief') {
   const job = {
     id: req.jobId || newId(),
     state: out.ok ? 'done' : out.code === 'cancelled' ? 'cancelled' : 'failed',
-    ...withMeta({}, out), request: req, cwd: req.cwd, project: path.basename(req.cwd), title: clipText(req.title, 60) || require('./workers').deriveTitle(req.task),
+    ...withMeta({}, out), files: out.files, sessionId: out.sessionId, request: req, cwd: req.cwd, project: path.basename(req.cwd), title: clipText(req.title, 60) || require('./workers').deriveTitle(req.task),
     code: out.code, account: out.accountName, model: out.model, provider: out.provider || req.agent,
     report: out.text, createdAt, finishedAt: Date.now(), fromRun: true,
   };
@@ -1035,7 +1104,7 @@ function finishedRun(req, out, createdAt, startFollowUp, detail = 'brief') {
 
 // ---- relay_poll ----
 function poll({ job_ids: ids, cwd, detail = 'brief' } = {}) {
-  try { prune(); } catch { /* best effort */ }
+  schedulePrune();
   let jobs;
   if (Array.isArray(ids) && ids.length) {
     jobs = ids.map((id) => ({ id: String(id), job: read(String(id)) }));
@@ -1043,11 +1112,12 @@ function poll({ job_ids: ids, cwd, detail = 'brief' } = {}) {
     if (!cwd || !path.isAbsolute(cwd)) return { text: 'Give job_ids, or cwd (an absolute project folder) to list that project\'s recent jobs.', isError: true };
     const here = path.resolve(cwd);
     jobs = listLight().filter((j) => j.cwd === here).sort((a, b) => b.createdAt - a.createdAt).slice(0, LIST_LIMIT).map((j) => ({ id: j.id, job: read(j.id) })).filter((x) => x.job);
-    if (!jobs.length) return { text: `No background jobs in ${here} in the last 7 days.` };
+    if (!jobs.length) return { text: `No background jobs in ${here}.` };
   }
-  const views = jobs.map(({ id, job }) => ({ id, v: job ? view(job) : null }));
+  const runs = memory.listRuns();
+  const views = jobs.map(({ id, job }) => ({ id, v: job ? view(job, runs) : null }));
   markParksSeen(views.map((x) => x.v).filter(Boolean));
-  const blocks = views.map(({ id, v }) => (v ? describe(v, { detail }) : `## Job ${id} · UNKNOWN: no such job (finished jobs are kept for 7 days).`));
+  const blocks = views.map(({ id, v }) => (v ? describe(v, { detail }) : `## Job ${id} · UNKNOWN: no such job.`));
   const na = needsActionLine(views.map((x) => x.v));
   return { text: [...(na ? [na, ''] : []), blocks.join('\n\n')].join('\n'), isError: jobs.every(({ job }) => !job) };
 }
@@ -1083,7 +1153,8 @@ async function wait({ job_ids: ids, timeout_sec: timeoutSec, mode, detail = 'bri
   const eligiblePark = (v) => includeParked !== false && newPark(v) && (includeParked !== 'first' || !v.wakes);
   const doneOf = (v) => ended(v) && (!kids.has(v.id) || ended(kids.get(v.id)));
   for (;;) {
-    views = ids.map((id) => { const j = read(id); return j ? view(j) : { id, state: 'unknown' }; });
+    const runs = memory.listRuns();
+    views = ids.map((id) => { const j = read(id); return j ? view(j, runs) : { id, state: 'unknown' }; });
     kids = new Map();
     for (const v of views) {
       let current = v;
@@ -1092,7 +1163,7 @@ async function wait({ job_ids: ids, timeout_sec: timeoutSec, mode, detail = 'bri
         if (current !== v) middle.push(current);
         const id = current.followUp.id;
         const j = read(id);
-        current = j ? view(j) : { id, state: 'unknown' };
+        current = j ? view(j, runs) : { id, state: 'unknown' };
         kids.set(v.id, current);
       }
       intermediate.set(v.id, middle);
@@ -1139,7 +1210,7 @@ async function wait({ job_ids: ids, timeout_sec: timeoutSec, mode, detail = 'bri
     ...done.map(withKid),
     ...parkedNew.map(withKid),
     ...open.map((v) => describe(v, { detail, parkedEvent: false, withReport: false })),
-    ...unknown.map((v) => `## Job ${v.id} · UNKNOWN: no such job (finished jobs are kept for 7 days).`),
+    ...unknown.map((v) => `## Job ${v.id} · UNKNOWN: no such job.`),
   ];
   const na = needsActionLine([...done, ...parkedNew, ...open, ...kids.values()]);
   return { text: [...(na ? [na] : []), head, '', blocks.join('\n\n')].join('\n'), isError: unknown.length === views.length };
@@ -1195,7 +1266,7 @@ function ack({ job_ids: ids, resolution, flags, force } = {}, { env = process.en
   const unique = [...new Set(ids.map(String))];
   for (const id of unique) {
     const job = read(id);
-    if (!job) { out.push(`Job ${id}: no such job (finished jobs are kept for 7 days).`); failed++; continue; }
+    if (!job) { out.push(`Job ${id}: no such job.`); failed++; continue; }
     let done = null;
     let problem = '';
     update(id, (cur) => {
@@ -1248,6 +1319,10 @@ async function cancel({ job_ids: ids, force } = {}, { env = process.env, timeout
       out.push(`Job ${id}: already ${job.state}; stopping the rest of its chain (follow-up ${kid.id}).`); todo.push(kid.id); continue; }
     if (FINISHED.has(job.state)) { out.push(`Job ${id}: already ${job.state}; nothing to stop.`); continue; }
     try { fs.writeFileSync(cancelFile(id), String(Date.now())); } catch (e) { out.push(`Job ${id}: could not ask it to stop (${e.message}).`); continue; }
+    if (!job.pid && job.state === 'queued') {
+      const settled = settleQueued(job);
+      if (settled.state === 'cancelled') { out.push(`Job ${id}: cancelled while queued.`); continue; }
+    }
     if (job.state === 'parked' && !runnerAlive(job)) { // nothing runs and no runner sleeps: just record it
       const c = cancelParked(id);
       if (c) { out.push(`Job ${id}: cancelled while parked (it will not wake).`); continue; }
@@ -1283,7 +1358,7 @@ function cancelParked(id) {
   if (!done) return null;
   try {
     const r = done.request || {};
-    if (r.thread && done.sessionId) memory.putThread(done.cwd, r.thread, { sessionId: done.sessionId, account: done.account, provider: done.provider, lastSummary: 'stopped: cancelled while parked', stopped: true });
+    if (r.thread && done.sessionId) memory.putThread(done.cwd, r.thread, { jobId: done.id, sessionId: done.sessionId, account: done.account, provider: done.provider, lastSummary: 'stopped: cancelled while parked', stopped: true });
     memory.appendLedger(done.cwd, { thread: r.thread || '', account: accountLabel(done.account) || 'a worker account', title: done.title || '', summary: 'CANCELLED while parked: it will not wake.', files: [], ok: false });
   } catch { /* the record says it */ }
   notifyFinished(done).catch(() => {});
@@ -1317,7 +1392,7 @@ function notifyFinished(job, { timeoutMs = 3000, check = null, alert = null } = 
 module.exports = {
   newId, wakeNow, wake, parkedOn, shortReport, lastManual, manualLine,
   workflowRequest, workerRequest, booleanOption, cleanDeadline, deadlinePassed, DEADLINE_ITEM, DEADLINE_MAX_MIN, fullDetail, finishedRun, withMeta, prepareFollowUp, launchFollowUp, followUpAfterRun, followUpLines, needsAction, needsActionLine, flagItems, flagStates, flagsLabel, ackOf, ack, ackStamp, callerIdentity, isErrorResult, start, poll, wait, cancel, notifyFinished, prune, read, update, list, view, describe,
-  jobFile, cancelFile, logFile, dir, FINISHED, KEEP_MS, priorityOf,
-  listLight, listParked, listRecent, peekState,
+  jobFile, cancelFile, logFile, dir, FINISHED, validId, schedulePrune, priorityOf,
+  listLight, listParked, listQueued, settleQueued, listRecent, peekState,
   spawnRunner, runnerAlive, reviveOne, reviveParked, overdueMs, isOverdue, overdueGraceMs, logLine, codeHash, handOver, parkedRecord, planPark, adoptParked, cancelParked, newPark, watchLines,
 };

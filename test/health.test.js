@@ -35,7 +35,8 @@ function sandbox({ names = ['w1', 'w2'], health = {}, trusted = names } = {}) {
   const setTrust = (n, ok, folder = project) => {
     const dir = path.join(root, 'home', 'accounts', n);
     fs.mkdirSync(dir, { recursive: true });
-    fs.writeFileSync(path.join(dir, '.claude.json'), JSON.stringify({ oauthAccount: { emailAddress: `${n}@x.com` }, projects: { [folder]: { allowedTools: [], hasTrustDialogAccepted: ok } } }));
+    const projects = Object.fromEntries([].concat(folder).map(p => [p, { allowedTools: [], hasTrustDialogAccepted: ok }]));
+    fs.writeFileSync(path.join(dir, '.claude.json'), JSON.stringify({ oauthAccount: { emailAddress: `${n}@x.com` }, projects }));
   };
   for (const n of names) setTrust(n, trusted.includes(n));
   const invocations = () => {
@@ -141,14 +142,51 @@ test('relay_health: one haiku/low job per worker runs the listed commands; resul
   const saved = JSON.parse(fs.readFileSync(path.join(process.env.RELAY_HOME, 'health.json'), 'utf8'));
   assert.equal(Object.keys(saved).length, 2);
   const status = await toolCall('relay_status', { cwd: s.project });
-  assert.match(status.text, /Worker health in .*:\n {2}- w1@x\.com: health: ok, checked \d\d:\d\d\n {2}- w2@x\.com: health: 1 refused \(latexmk\), 1 skipped \(untrusted: ssh\), untrusted/);
+  assert.match(status.text, /Worker health .*last 7 days.*:\n {2}- w1@x\.com: health: ok\n {2}- w2@x\.com: health: untrusted: project; latexmk refused: project/);
   assert.match(status.text, /cache write 0 · 2 calls in 2 runs \(2 health\)/);
+  s.setTrust('w2', true);
+  const mixed = H().recentSummaries('zh').get('w2');
+  assert.equal(mixed.summary, '待复查：project；latexmk 被拒：project');
+  assert.equal(mixed.hasProblems, true, 'a pending check does not hide a real refusal');
   // one account only
   await toolCall('relay_health', { cwd: s.project, account: 'w1@x.com' });
   assert.equal(s.invocations().length, 3);
   assert.equal(s.invocations()[2].account, 'w1');
   assert.match((await toolCall('relay_health', { cwd: s.project, account: 'nobody' })).text, /No signed-in Claude worker account "nobody"/);
   assert.equal((await toolCall('relay_health', { cwd: '' })).isError, true);
+});
+
+test('Claude git snapshots use project overrides for workers and health checks, global settings for /usage and auth', async t => {
+  const s = sandbox({ names: ['w1'] });
+  const acct = s.store.get('w1');
+  const cwd = path.join(s.project, 'src');
+  fs.mkdirSync(cwd);
+  fs.mkdirSync(path.join(s.project, '.git')); // inherit project.json from the git root
+  const log = path.join(s.root, 'git-env.log');
+  process.env.FAKE_GIT_ENV_LOG = log;
+  t.after(() => { delete process.env.FAKE_GIT_ENV_LOG; });
+  const parent = process.env.CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS;
+  const check = async (projectFlag, globalFlag) => {
+    fs.writeFileSync(log, '');
+    const job = await workers().runWorker({ task: 'Inspect the project', cwd });
+    assert.ok(job.ok, job.text);
+    const health = await H().run({ cwd });
+    assert.equal(health.records[0].error, '');
+    const usage = await require('../src/core/usage').fetchUsage(acct);
+    assert.ok(usage.data, usage.error);
+    assert.ok((await require('../src/core/claude').authStatus(acct)).loggedIn);
+    assert.deepEqual(fs.readFileSync(log, 'utf8').trim().split('\n'), [projectFlag, projectFlag, globalFlag, globalFlag]);
+    assert.equal(process.env.CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS, parent);
+    assert.equal(require('../src/core/backends/codex').env(acct).CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS, undefined);
+  };
+
+  assert.equal(s.store.loadSettings().workerGitSnapshot, false);
+  await check('1', '1');
+  s.store.saveSettings({ workerGitSnapshot: true });
+  await check('unset', 'unset');
+  s.store.saveSettings({ workerGitSnapshot: false });
+  fs.writeFileSync(path.join(s.project, '.relay', 'project.json'), JSON.stringify({ health_checks: CHECKS, worker_git_snapshot: true }));
+  await check('unset', '1');
 });
 
 test('at most every 6 hours per account and project unless asked; no relay-health block is a failed check', async () => {
@@ -167,6 +205,50 @@ test('at most every 6 hours per account and project unless asked; no relay-healt
   const rec = h.latest('w1', s.project);
   assert.equal(rec.error, '', 'the tool calls still show what ran');
   assert.deepEqual(rec.results.map((r) => r.status), ['allowed', 'allowed', 'allowed', 'allowed']);
+});
+
+test('the card and relay_status use live trust without changing a stored check or rerunning a trust-only check', async () => {
+  const s = sandbox({ names: ['w1'], trusted: [] });
+  const h = H();
+  const acct = s.store.get('w1');
+  await h.checkOne(acct, s.project, { healthChecks: [] });
+  assert.equal(h.recentSummaries('zh').get('w1').summary, '未信任：project');
+  s.setTrust('w1', true, s.root); // trusting a parent covers the project
+  assert.equal(h.recentSummaries('zh').get('w1').summary, 'ok');
+  assert.match(workers().statusText(s.project), /w1@x\.com: health: ok\n/);
+  assert.equal(h.latest('w1', s.project).trust.trusted, false);
+  assert.equal(h.isDue(acct, s.project), false);
+});
+
+test('a network check skipped for trust is pending until the tray rechecks that worker and project', async () => {
+  const s = sandbox({ trusted: [] });
+  const h = H();
+  await h.runDue({ cwds: [s.project] });
+  assert.deepEqual(h.recheckReady(), []);
+  s.setTrust('w1', true);
+  const view = h.recentSummaries('zh').get('w1');
+  assert.equal(view.summary, '待复查：project');
+  assert.equal(view.projects[0].status, '待复查');
+  assert.equal(view.hasProblems, false);
+  assert.equal(view.limited, false);
+  assert.match(workers().statusText(), /w1@x\.com: health: pending re-check: project\n/);
+  s.store.markLimited('w1', s.store.nowSec() + 3600, 'five_hour');
+  assert.deepEqual(h.recheckReady(), [], 'wait for quota before retrying');
+  s.store.markLimited('w1', 0, '');
+  assert.equal(h.isDue(s.store.get('w2'), s.project), false);
+  assert.equal(h.isDue(s.store.get('w1'), s.project), true);
+  assert.deepEqual(h.recheckReady(), ['w1']);
+  // an old record is due in the regular round; the early look-up leaves it out (a removed project is not picked forever)
+  assert.deepEqual(h.recheckReady(Date.now() + 7 * 3600e3), []);
+  const before = s.invocations().length;
+  await h.runDue({ cwds: [s.project] });
+  const runs = s.invocations().slice(before);
+  assert.deepEqual(runs.map(i => i.account), ['w1']);
+  assert.ok(runs[0].prompt.includes(CHECKS[2]));
+  assert.deepEqual(h.recheckReady(), []);
+  assert.equal(h.recentSummaries('zh').get('w1').summary, 'ok');
+  s.setTrust('w1', false);
+  assert.equal(h.recentSummaries('zh').get('w1').summary, '未信任：project', 'revoked trust is live too');
 });
 
 test('worker choice: a job naming a refused command avoids that worker; an untrusted one is avoided; with none healthy it runs with a warning', async () => {
@@ -280,6 +362,7 @@ test('a network command that fails like a dropped connection is tried once more 
   assert.match(r.text, /ok {6}ssh -o BatchMode=yes gpu-box true \(exit 0\); first try exit 255, tried again/);
   // w2: failed twice, with what it printed
   assert.match(r.text, /w2@x\.com: health: 1 failed \(ssh exit 255 twice\)/);
+  assert.equal(h.recentSummaries().get('w2').summary, 'ssh failed: project');
   assert.match(r.text, /FAILED {2}ssh -o BatchMode=yes gpu-box true \(exit 255\); first try exit 255[^\n]*\n {10}\| line 10 of ssh/);
   // an untrusted folder: the network check is skipped, not failed, and not retried
   s.setTrust('w2', false);
@@ -288,7 +371,7 @@ test('a network command that fails like a dropped connection is tried once more 
   assert.equal(s.invocations().length, before + 1);
   assert.deepEqual(h.problems(h.latest('w2', s.project)), ['1 skipped (untrusted: ssh)', 'untrusted']);
   const st = await toolCall('relay_status', { cwd: s.project });
-  assert.match(st.text, /w2@x\.com: health: 1 skipped \(untrusted: ssh\), untrusted/);
+  assert.match(st.text, /w2@x\.com: health: untrusted: project\n/);
 });
 
 test('read-only jobs: the same permissions on the leader (taking jobs) as on any worker; the project\'s health_checks are allowed as written', async () => {
@@ -328,7 +411,7 @@ test('a check that could not run because the account was at its usage limit is n
   assert.deepEqual(h.problems(rec), [], 'not a health problem');
   assert.match(h.summary(rec), /not checked \(the account was at its usage limit at .*; checked again once it is ready\)/);
   assert.equal(h.isDue(store.get('w1'), root), false, 'not due while the account is still limited');
-  assert.deepEqual(h.limitedReady(), []);
+  assert.deepEqual(h.recheckReady(), []);
   // a record from before `limited` existed counts the same (its error says it)
   const legacy = { ...rec, limited: undefined };
   assert.equal(h.isLimitedRecord(legacy), true);
@@ -337,16 +420,60 @@ test('a check that could not run because the account was at its usage limit is n
   // the limit is over: due at once (not after 6 hours), and the tray's look-up lists the account
   store.markLimited('w1', 0, '');
   assert.equal(h.isDue(store.get('w1'), root), true);
-  assert.deepEqual(h.limitedReady(), ['w1']);
+  assert.deepEqual(h.recheckReady(), ['w1']);
   await h.run({ cwd: project, force: false });
   assert.equal(invocations().length, 1, 'the check ran again without being forced');
   const again = h.latest('w1', root);
   assert.equal(h.isLimitedRecord(again), false);
   assert.deepEqual(h.problems(again), []);
-  assert.deepEqual(h.limitedReady(), []);
+  assert.deepEqual(h.recheckReady(), []);
 });
 
-test('the panel marks a limited check as such (the card shows no health line for it)', async () => {
+test('panel and relay_status group the last week by project, even with a cwd and a newer scratch-folder check', async t => {
+  const { store, project, root, setTrust } = sandbox({ names: ['w1', 'w2', 'w3', 'w4'] });
+  store.saveSettings({ language: 'zh' });
+  const now = Date.now();
+  const records = {};
+  function add(account, name, fields = {}) {
+    const folder = path.join(root, name);
+    records[account + '|' + folder] = { account, root: folder, at: now - 3600e3, trust: { trusted: true }, results: [], ...fields };
+  }
+  const trusted = ['project', 'project-a', 'project-b', 'project-c'];
+  setTrust('w1', true, trusted.map(name => path.join(root, name)));
+  for (const account of ['w2', 'w3', 'w4']) setTrust(account, true, root);
+  for (const name of trusted) {
+    add('w1', name);
+    add('w2', name);
+  }
+  const untrusted = { trust: { known: true, trusted: false }, results: [{ name: 'ssh', status: 'skipped', reason: 'untrusted' }] };
+  for (const name of ['project-d', 'project-e', 'project-f']) add('w1', name, { ...untrusted, at: now });
+  add('w2', 'old', { ...untrusted, at: now - 8 * 86400e3 });
+  const refused = { name: 'ssh', status: 'refused', exit: null };
+  for (const name of ['project-a', 'project-b']) add('w3', name, { results: [refused, refused] });
+  add('w4', 'project', { ...untrusted, limited: { at: now, until: null }, results: [refused, { name: 'make', status: 'not_run' }] });
+  add('w4', 'legacy', { error: H().LIMITED_ERROR, results: [refused] });
+  add('w4', 'ok');
+  fs.writeFileSync(H().file(), JSON.stringify(records));
+  const srv = await require('../src/server').createServer();
+  t.after(() => srv.close());
+  const headers = { cookie: 'relay=' + new URL(srv.url).searchParams.get('t') };
+  const { accounts } = await (await fetch(srv.origin + '/api/state', { headers })).json();
+  const view = name => accounts.find(a => a.name === name).health;
+  assert.equal(view('w1').summary, '未信任 3 个项目（project-d、project-e、project-f）；其余 4 个正常');
+  assert.equal(view('w1').projects.length, 7);
+  assert.equal(view('w2').summary, 'ok');
+  assert.equal(view('w2').projects.length, 4);
+  assert.equal(view('w3').summary, 'ssh 被拒：project-a、project-b');
+  assert.equal(view('w4').summary, '未检查（额度用完）：legacy、project；其余 1 个正常');
+  assert.equal(view('w4').hasProblems, false);
+  for (const text of [workers().statusText(), workers().statusText(project)]) {
+    for (const a of accounts.filter(a => a.worker)) assert.ok(text.includes(a.label + ': health: ' + a.health.summary));
+  }
+  setTrust('w1', true, root);
+  assert.equal(H().recentSummaries().get('w1').summary, '待复查 3 个项目（project-d、project-e、project-f）；其余 4 个正常');
+});
+
+test('the panel shows a real usage-limited check as not checked without listing any failed commands', async () => {
   const { project, store } = sandbox({ names: ['w1'] });
   store.markLimited('w1', store.nowSec() + 3600, 'five_hour');
   await H().run({ cwd: project, force: true });
@@ -357,9 +484,9 @@ test('the panel marks a limited check as such (the card shows no health line for
     const state = await (await fetch(`${srv.origin}/api/state`, { headers: { cookie: `relay=${token}` } })).json();
     const w1 = state.accounts.find((a) => a.name === 'w1');
     assert.equal(w1.health.limited, true);
-    assert.deepEqual(w1.health.problems, []);
-    const app = fs.readFileSync(path.join(__dirname, '..', 'ui', 'app.js'), 'utf8');
-    assert.match(app, /\(!hl \|\| hl\.limited\) && !a\.healthBusy\)+ return null/, 'healthLine hides it');
+    assert.equal(w1.health.hasProblems, false);
+    assert.equal(w1.health.summary, 'not checked (usage limit): project');
+    assert.equal(w1.health.projects[0].status, 'not checked (usage limit)');
   } finally {
     srv.close?.();
   }

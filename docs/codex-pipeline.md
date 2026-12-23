@@ -122,9 +122,10 @@ Risks of `true`:
 - With the network on, any code the job runs (its own scripts, tests, package install scripts) can send whatever it can
   read anywhere. That means the job folder. The home folder stays unreadable.
 - It can also download and run anything.
-- ssh normally does **not** work even with the network on, because `~/.ssh` (keys, config, known_hosts) is inside the
-  unreadable home folder. To launch server jobs from a Codex job, use the project's own commands that do not need your
-  keys, or have a Claude job (or the follow-up) do the ssh step.
+- ssh does **not** work by default, even with the network on, because `~/.ssh` (keys, config, known_hosts) is inside the
+  unreadable home folder. Use the project's own commands that do not need your keys, or have a Claude job (or the
+  follow-up) do the ssh step. The setting [`codexSsh`](settings.md#codexssh-file-only-default-off) opens `~/.ssh` for
+  reading and the full network to Codex jobs that may change files. It is off by default; read what it exposes first.
 
 ### What a Codex write job still cannot do
 
@@ -157,8 +158,9 @@ joined by `&&`, `||`, `;` or `|`. A match flags the job `DENIED_COMMAND` (a Need
 
 A Codex session lives in one account's `CODEX_HOME`, so a switch to another Codex account (a usage limit, a sign-in
 problem) starts the job again from its original prompt. For a write job, the changes made so far stay in the folder. The
-prompt tells the worker to continue from them. Relay has one Codex account today: its cap logic (daily spare, then cap)
-applies, and write jobs and read-only jobs share it. Fill-first and priorities are unchanged.
+prompt tells the worker to continue from them. Read-only and write jobs share each account's maximum and
+[weekly pacing setting](handoff-and-priority.md#which-worker-gets-a-job). All Codex accounts share a limit
+of four concurrent jobs.
 
 ## The follow-up job (`then`)
 

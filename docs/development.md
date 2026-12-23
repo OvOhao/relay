@@ -11,15 +11,15 @@ fast-forward to commits that passed the tests.
 
 | | Folder | Branch | Used for |
 |---|---|---|---|
-| live | `baton-macos/` | `main` | what the tray app and the MCP servers run. `~/.claude.json` and the LaunchAgent point here and never change. |
+| live | `relay/` | `main` | what the tray app and the MCP servers run. `~/.claude.json` and the LaunchAgent point here and never change. |
 | dev | `relay-dev/` (next to it) | `dev` | all editing, testing and committing |
 
 ## One-time setup
 
 ```bash
-cd baton-macos
+cd relay
 git worktree add ../relay-dev -b dev
-ln -s ../baton-macos/node_modules ../relay-dev/node_modules
+ln -s ../relay/node_modules ../relay-dev/node_modules
 ```
 
 **node_modules.** `npm test` needs no packages at all (the tests use only Node's built-ins and fake `claude` / `codex`
@@ -117,6 +117,7 @@ Relay runs all day on laptops that are busy with other work. The tray app follow
 - **Job records are read incrementally.** Records can be megabytes and there are hundreds. The tray app uses
   `jobs.listLight()` (light fields, re-parsed only when a file changes). Tool calls use `jobs.listParked()` /
   `jobs.listRecent()`, which read 4 KB of each record to learn its state. `jobs.list()` parses everything: keep it out
-  of timers and per-call paths. Finished records older than 7 days, and logs left without a record, are pruned hourly.
+  of timers and per-call paths. At most once an hour, finished
+  records older than `jobRetentionDays` (30 by default) are reduced to a summary, and logs left without a record are removed.
 - **Quitting is prompt.** Server timers go through `every` / `later` so `close()` stops them all. The app closes the
   server on `before-quit` and on SIGTERM, and exits after 3 s whatever is still running.

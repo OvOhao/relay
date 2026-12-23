@@ -204,13 +204,14 @@ call.*), also added to the stored report and shown by `relay_poll` as *Park plan
 
 ### Wake checks that do not wait for the folder
 
-A wake of a park declared with a probe is a status check first. When its job would take a folder or scope lock, it
-starts at once, without the lock and with a read-only phase: Claude Code's "default" permission mode with every edit
-tool denied (the project's `health_checks` allowed), as for a read-only job. The wake prompt says so. If the worker only
-looks and parks again (the common case), it never waited for another job's folder. If it needs to change files, it
-ends its reply with the single line `RELAY_NEED_WRITE`; Relay then waits for the folder as any job does and resumes
-the same session (`park.WRITE_GRANTED`) with the job's normal permissions. If the folder stays busy for the whole wait
-limit, the check ends without write access and its report says so.
+A scoped write job tries its scope lock immediately on every wake. If available, the check runs with
+the job's usual permissions. If another holder or earlier conflicting request prevents acquisition,
+the check starts read-only. A watched write job that needs a whole-folder lock also starts read-only.
+
+A read-only check of a write job can end its reply with the single line `RELAY_NEED_WRITE`.
+Relay also accepts trailing Relay summary and task-update blocks. It waits in the normal lock queue,
+then resumes the same session with the job's write permissions. If the configured wait limit expires,
+the job reports the folder is busy and fails.
 
 **Wakes go first.** In the queue for a free worker, a wake goes before new jobs of the same priority (a higher
 priority still wins; `engine.liveTickets` order).

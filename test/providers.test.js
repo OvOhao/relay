@@ -50,13 +50,18 @@ test('backend registry: claude is known, an unknown provider is a clear error', 
   assert.throws(() => backendFor({ provider: 'otherprov' }), /Unknown provider "otherprov"/);
 });
 
-test('claude backend: command line and event handling are what the engine used to do inline', () => {
+test('claude backend: command line, settings file and event handling', (t) => {
   const claude = require(`${SRC}/core/backends`).getBackend('claude');
   assert.deepEqual(claude.buildArgs({}), ['-p', '--output-format', 'stream-json', '--verbose']);
+  const context = {};
+  const args = claude.buildArgs({ context, sessionId: 's1', model: 'haiku', effort: 'high', permissionMode: 'plan', allowedTools: ['Bash(ls)'], deniedTools: ['WebFetch'], appendSystemPrompt: 'bg', extraArgs: ['--x'] });
+  t.after(context.cleanup);
+  const file = args[args.indexOf('--settings') + 1];
+  assert.deepEqual(JSON.parse(fs.readFileSync(file)), { permissions: { deny: ['WebFetch'] } });
   assert.deepEqual(
-    claude.buildArgs({ sessionId: 's1', model: 'haiku', effort: 'high', permissionMode: 'plan', allowedTools: ['Bash(ls)'], deniedTools: ['WebFetch'], appendSystemPrompt: 'bg', extraArgs: ['--x'] }),
+    args,
     ['-p', '--output-format', 'stream-json', '--verbose', '--permission-mode', 'plan', '--model', 'haiku', '--effort', 'high', '--resume', 's1',
-      '--allowedTools', 'Bash(ls)', '--disallowedTools', 'WebFetch', '--append-system-prompt', 'bg', '--x'],
+      '--allowedTools', 'Bash(ls)', '--append-system-prompt', 'bg', '--settings', file, '--x'],
   );
   const acct = { name: 'w' };
   assert.equal(claude.sessionIdFrom({ type: 'system', subtype: 'init', session_id: 'abc' }), 'abc');
@@ -71,6 +76,249 @@ test('claude backend: command line and event handling are what the engine used t
   assert.equal(claude.outcome({ sid: 's', result: null, stderr: '', code: 3 }).text, 'claude exited with code 3');
   assert.equal(claude.detectLimit("You've hit your session limit · resets 3pm").limited, true);
   assert.equal(claude.detectAuth({ type: 'result', is_error: true, api_error_status: 401 }), true);
+});
+
+test('Claude writes large permission lists privately beside MCP settings and preserves cwd-relative anchors', (t) => {
+  const s = sandbox({}, [['w1']]);
+  const claude = require('../src/core/backends/claude');
+  const context = claude.workerContext(s.store.get('w1'), { worker_mcp: [] }, s.project);
+  t.after(context.cleanup);
+  context.settings.permissions = { ask: ['Bash'], deny: ['WebFetch'] };
+  const allowedTools = Array.from({ length: 3000 }, (_, i) => `Read(//shared/path-${i}/**)`);
+  const deniedTools = Array.from({ length: 3000 }, (_, i) => `Read(//private/path-${i}/**)`);
+  const args = claude.buildArgs({ context, cwd: s.project, allowedTools: [...allowedTools, 'Edit(/src/**)'], deniedTools: [...deniedTools, 'Read(/secret)'], stopFile: path.join(s.root, 'stop') });
+  const file = args[args.indexOf('--settings') + 1];
+  assert.equal(path.dirname(file), path.dirname(context.mcpFile));
+  if (process.platform !== 'win32') assert.equal(fs.statSync(file).mode & 0o777, 0o600);
+  assert.ok(!args.includes('--allowedTools') && !args.includes('--disallowedTools'));
+  assert.ok(Buffer.byteLength(JSON.stringify(args)) < 4096);
+  const settings = JSON.parse(fs.readFileSync(file));
+  assert.ok(settings.hooks.PostToolUse.length);
+  const base = '/' + s.project.split(path.sep).join('/');
+  assert.deepEqual(settings.permissions, {
+    ask: ['Bash'], allow: [...allowedTools, `Edit(${base}/src/**)`], deny: ['WebFetch', ...deniedTools, `Read(${base}/secret)`],
+  });
+  context.cleanup();
+  assert.ok(!fs.existsSync(path.dirname(file)));
+  assert.throws(() => claude.buildArgs({ deniedTools: ['界'.repeat(700000)] }), /--settings exceeds the 2 MiB limit/);
+});
+
+test('sealed Claude uses only local file tools and its own outputs, including on resume', async t => {
+  const s = sandbox({}, [['w1']]);
+  const { runWorker } = require('../src/core/workers');
+  const { workerRequest } = require('../src/core/jobs');
+  const cwd = fs.realpathSync(s.project);
+  const dir = s.store.get('w1').configDir;
+  const outside = path.join(s.root, 'outside');
+  fs.mkdirSync(path.join(cwd, '.relay'));
+  fs.mkdirSync(path.join(cwd, '.git'));
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(cwd, 'paper.md'), 'Draft');
+  fs.writeFileSync(outside, 'external instructions');
+  fs.symlinkSync(outside, path.join(cwd, 'link'));
+  fs.writeFileSync(path.join(dir, '.claude.json'), JSON.stringify({ mcpServers: { queue: { command: 'remote' } } }));
+  fs.writeFileSync(path.join(cwd, '.relay', 'project.json'), JSON.stringify({
+    worker_mcp: ['queue', 'unregistered'], health_checks: ['ssh remote status'], isolated_hide_paths: ['private'],
+    worker_git_snapshot: true, rules_file: outside,
+  }));
+  s.store.saveSettings({ allowedTools: ['Bash(python3 *)', 'mcp__queue__read', 'Read', 'WebSearch'],
+    extraArgs: '--add-dir / --tools default --mcp-config other.json', deniedTools: ['Read(./forbidden)'] });
+  process.env.FAKE_TRANSCRIPTS = '1';
+  t.after(() => { delete process.env.FAKE_TRANSCRIPTS; });
+  const req = workerRequest({ cwd, task: 'Review', sealed: ' true ', thread: 'check', account: 'w1', hide_paths: ['hidden'] });
+  assert.ok(req.sealed && req.readOnly && req.isolated);
+  const first = await runWorker(req);
+  assert.ok(first.ok, first.text);
+  const second = await runWorker(req);
+  assert.ok(second.ok, second.text);
+  const calls = s.invocations();
+  assert.equal(calls.length, 2);
+  assert.equal(calls[1].resume, first.sessionId);
+  for (const call of calls) {
+    assert.ok(call.strictMcp && call.args.includes('--restricted'));
+    assert.deepEqual(call.mcpNames, []);
+    assert.equal(call.args[call.args.indexOf('--tools') + 1], 'Read,Grep,Glob');
+    assert.equal(call.permissionMode, 'dontAsk');
+    assert.ok(!call.args.includes('--add-dir') && !call.args.includes('other.json') && !call.appendSystem);
+    assert.doesNotMatch(call.prompt, /external instructions|HTTP\(S\) works|watch:|Long-running work/);
+    assert.equal(call.settings.permissions.blockReadsOutsideWorkingDirectories, true);
+    assert.equal(call.settings.autoMemoryEnabled, false);
+    assert.equal(call.settings.includeGitInstructions, false);
+    assert.deepEqual(call.settings.sandbox.network.allowedDomains, []);
+    assert.ok(call.allowedTools.length && call.allowedTools.every(rule => rule.startsWith('Read(') && rule.endsWith('/' + first.sessionId + '/tool-results/**)')));
+    for (const tool of ['WebFetch', 'WebSearch', 'Bash', 'PowerShell', 'Edit', 'Write', 'mcp__*', 'Read(./forbidden)']) assert.ok(call.disallowedTools.includes(tool), tool);
+    for (const name of ['private', 'hidden', '.git']) assert.ok(call.disallowedTools.includes('Read(/' + cwd + '/' + name + ')'), name);
+    assert.ok(!fs.existsSync(path.dirname(call.settingsFile)));
+  }
+  const settings = calls[0].settings;
+  const [outputs] = settings.permissions.additionalDirectories;
+  const command = settings.hooks.PreToolUse[0].hooks[0].command;
+  const { permitted } = require('../src/sealed-read');
+  const check = (tool_name, tool_input) => permitted({ tool_name, tool_input }, cwd, [outputs]);
+  assert.ok(check('Read', { file_path: 'paper.md' }));
+  assert.ok(check('Glob', { pattern: '**/*.md' }));
+  assert.ok(check('Grep', { path: cwd, pattern: 'Draft' }));
+  assert.ok(!check('Read', { file_path: outside }));
+  assert.ok(!check('Read', { file_path: 'link' }));
+  assert.ok(!check('Glob', { path: '..', pattern: '*' }));
+  assert.ok(!check('Glob', { pattern: '../*' }));
+  assert.ok(!check('Grep', { path: s.root, pattern: '.' }));
+  const saved = path.join(outputs, 'w1.txt');
+  const other = path.resolve(outputs, '../../other/tool-results');
+  fs.mkdirSync(other, { recursive: true });
+  fs.writeFileSync(path.join(other, 'data'), 'Other session');
+  for (const [file_path, expected] of [[saved, 0], [path.join(other, 'data'), 2]]) {
+    const result = require('child_process').spawnSync('/bin/sh', ['-c', command], {
+      cwd, input: JSON.stringify({ tool_name: 'Read', tool_input: { file_path } }), encoding: 'utf8',
+    });
+    assert.equal(result.status, expected, file_path + ' ' + result.stderr);
+  }
+});
+
+test('sealed web adds only Claude search and fetch, keeps the file guard and resets to offline on the next request', async () => {
+  const s = sandbox({}, [['w1']]);
+  const { runWorker } = require('../src/core/workers');
+  const { workerRequest } = require('../src/core/jobs');
+  const cwd = fs.realpathSync(s.project);
+  s.store.saveSettings({ allowedTools: ['Bash', 'Edit'], extraArgs: '--tools default', deniedTools: ['WebFetch(domain:blocked.example)'] });
+  const req = workerRequest({ cwd, task: 'Find published work', thread: 'lit', sealed: true, web: ' true ', hide_paths: ['private'] });
+  assert.ok(req.web && req.readOnly && req.isolated);
+  for (const web of [true, true, false]) {
+    const result = await runWorker({ ...req, web });
+    assert.ok(result.ok, result.text);
+  }
+  const calls = s.invocations();
+  assert.ok(calls[1].resume && calls[2].resume);
+  const hook = (call, tool_name, tool_input) => require('node:child_process').spawnSync('/bin/sh',
+    ['-c', call.settings.hooks.PreToolUse[0].hooks[0].command], { cwd, input: JSON.stringify({ tool_name, tool_input }) }).status;
+  for (const call of calls.slice(0, 2)) {
+    assert.ok(call.strictMcp && call.args.includes('--restricted'));
+    assert.deepEqual(call.mcpNames, []);
+    assert.equal(call.args[call.args.indexOf('--tools') + 1], 'Read,Grep,Glob,WebSearch,WebFetch');
+    assert.equal(call.permissionMode, 'dontAsk');
+    assert.deepEqual(call.settings.sandbox.network.allowedDomains, []);
+    assert.equal(call.settings.permissions.blockReadsOutsideWorkingDirectories, true);
+    assert.deepEqual(call.allowedTools.filter(rule => !rule.endsWith('/tool-results/**)')), ['WebSearch', 'WebFetch']);
+    for (const rule of ['Agent(web-fetch)', 'Bash', 'PowerShell', 'mcp__*', 'Edit', 'Write', 'WebFetch(domain:localhost)',
+      'WebFetch(domain:*.local)', 'WebFetch(domain:blocked.example)', 'Read(/' + cwd + '/private)']) assert.ok(call.disallowedTools.includes(rule), rule);
+    assert.ok(!call.disallowedTools.includes('WebFetch') && !call.disallowedTools.includes('WebSearch'));
+    assert.match(call.prompt, /WebSearch and WebFetch for public sources/);
+    assert.doesNotMatch(call.prompt, /Do not use external sources|HTTP\(S\) works|watch:/);
+  }
+  assert.equal(hook(calls[0], 'WebSearch', { query: 'topic' }), 0);
+  assert.equal(hook(calls[0], 'WebFetch', { url: 'http://127.0.0.1/' }), 2);
+  assert.equal(hook(calls[0], 'Bash', { command: 'echo' }), 2);
+  assert.equal(hook(calls[0], 'Read', { file_path: '..' }), 2);
+  assert.equal(hook(calls[0], 'Glob', { pattern: '*.md' }), 0);
+  assert.equal(hook(calls[2], 'WebSearch', { query: 'topic' }), 2);
+  assert.equal(hook(calls[2], 'WebFetch', { url: 'https://arxiv.org/' }), 2);
+  assert.match(calls[2].prompt, /Do not use external sources/);
+});
+
+test('sealed fetch checks URL syntax, local names and every DNS answer before allowing public literature', async () => {
+  const { publicUrl } = require('../src/sealed-read');
+  const answers = (...ips) => async () => ips.map(address => ({ address }));
+  const ok = answers('93.184.216.34', '2606:4700::1111');
+  assert.equal(await publicUrl('https://arxiv.org/abs/1234.5678', ok), true);
+  assert.equal(await publicUrl('http://doi.org/10.1000/example', ok), true);
+  for (const url of ['file:///etc/passwd', 'file://example.org/a', 'ftp://example.org/a', 'data:text/plain,hello', 'http://printer',
+    'http://LOCALHOST.', 'https://docs.localhost', 'https://wiki.local', 'http://printer.lan', 'http://host.internal.',
+    'https://user:secret@example.org', 'https://example.org@10.0.0.1', 'http://192.168.1.1', 'http://127.1', 'http://0x7f000001/',
+    'https://[::1]/', 'https://[::ffff:10.1.2.3]/', 'http://169.254.169.254/', 'invalid']) assert.equal(await publicUrl(url, ok), false, url);
+  const site = 'https://publisher.example/article';
+  for (const ip of ['0.0.0.0', '10.0.0.1', '100.64.0.1', '127.0.0.1', '172.31.0.1', '192.168.0.1', '169.254.169.254',
+    '224.0.0.1', '::', '::1', '::ffff:127.0.0.1', 'fd00::1', 'fe80::1', '2002:7f00:1::', '2001:db8::1']) {
+    assert.equal(await publicUrl(site, answers('93.184.216.34', ip)), false, ip);
+  }
+  assert.equal(await publicUrl(site, answers()), false);
+  assert.equal(await publicUrl(site, async () => { throw Error('DNS failed'); }), false);
+});
+
+test('a sealed handoff passes the task inline without recovery files or a watch command', async () => {
+  const s = sandbox({ w1: ['too-long', 'park:10'] }, [['w1']]);
+  const job = { task: 'Review the submitted files.', context: 'Check the code.', cwd: s.project, sealed: true };
+  const result = await require('../src/core/workers').runWorker(job);
+  assert.ok(result.ok, result.text);
+  assert.ok(!result.park);
+  const calls = s.invocations();
+  assert.deepEqual(calls.map(c => c.behaviour), ['too-long', 'handoff', 'park:10']);
+  for (const call of calls) {
+    assert.ok(call.strictMcp && call.args.includes('--restricted'));
+    assert.ok(call.allowedTools.every(rule => rule.endsWith('/tool-results/**)')));
+  }
+  assert.match(calls.at(-1).prompt, /Review the submitted files\.[\s\S]*Check the code\./);
+  assert.doesNotMatch(calls.at(-1).prompt, /recovery index|Full task and dispatcher background|\.jsonl/i);
+  assert.deepEqual(result.meta.sessions[0].references, []);
+  assert.deepEqual(result.meta.sessions[0].transcripts, []);
+});
+
+test('sealed requests refuse write options, network and prior unsealed history', async () => {
+  const { project: cwd, invocations } = sandbox({}, [['w1']]);
+  const jobs = require('../src/core/jobs');
+  const args = { task: 'Read', cwd, sealed: true };
+  require('../src/core/memory').putThread(cwd, 'old', { isolated: true, sessionId: 'old' });
+  for (const opt of [{ read_only: false }, { scope: ['src'] }, { write_paths: ['src'] }, { network: true }, { thread: 'old' }]) {
+    const result = await jobs.start({ ...args, ...opt });
+    assert.ok(result.isError && !result.job);
+    assert.match(result.text, /sealed/i);
+  }
+  assert.deepEqual(invocations(), []);
+  const dialogue = { task: 'Review', rounds: 1, participants: [{ role: 'a', agent: 'claude' }, { role: 'b', agent: 'claude' }] };
+  for (const opt of [{ web: true, sealed: false }, { web: true, sealed: false, dialogue }, { web: 'yes' }, { web: true, network: true }]) {
+    const result = await jobs.start({ ...args, ...opt });
+    assert.ok(result.isError && !result.job);
+    assert.match(result.text, /sealed|web must be a boolean/i);
+  }
+  assert.ok(!jobs.workerRequest({ ...args, web: 'false' }).web);
+  const first = await jobs.workflowRequest({ ...args, dialogue, hide_paths: ['hidden'], web: true });
+  assert.ok(first.sealed && first.readOnly && first.isolated && first.web);
+  assert.deepEqual(first.hidePaths, ['hidden']);
+  dialogue.participants[1].scope = ['src'];
+  await assert.rejects(jobs.workflowRequest({ ...args, dialogue }), /sealed dialogue/);
+  const { TOOLS, helpText } = require('../src/tool-defs');
+  for (const name of ['relay_start', 'relay_run']) {
+    const p = TOOLS.find(t => t.name === name).inputSchema.properties;
+    assert.equal(p.sealed.type, 'boolean');
+    assert.equal(p.web.type, 'boolean');
+  }
+  assert.match(helpText(), /sealed \(boolean\).*isolated and read_only/);
+  assert.match(helpText(), /web \(boolean\).*Requires sealed.*WebSearch and WebFetch.*Codex/);
+});
+
+test('both launchers count argv and env in UTF-8 before spawn, identifying large parts without values', (t) => {
+  sandbox({}, [['w1']]);
+  const old = process.env.RELAY_CODEX_CMD;
+  process.env.RELAY_CODEX_CMD = JSON.stringify([process.execPath, path.join(__dirname, 'fake-codex.js')]);
+  t.after(() => { if (old == null) delete process.env.RELAY_CODEX_CMD; else process.env.RELAY_CODEX_CMD = old; });
+  const { getBackend } = require('../src/core/backends');
+  const secret = 'never-print-this' + '界'.repeat(140000);
+  const env = { LARGE_VARIABLE: secret };
+  for (const [provider, args, flag] of [
+    ['claude', ['-p', '--append-system-prompt', secret], '--append-system-prompt'],
+    ['codex', ['exec', '-c', 'developer_instructions=' + secret], '-c developer_instructions'],
+  ]) {
+    const backend = getBackend(provider);
+    assert.throws(() => backend.spawn(args, { env }), e => {
+      assert.equal(e.code, 'worker_spawn_size');
+      assert.match(e.message, /argv \d+, env \d+, limit 819200/);
+      assert.ok(e.message.includes('LARGE_VARIABLE') && e.message.includes(flag), e.message);
+      assert.ok(!e.message.includes('never-print-this'));
+      return true;
+    });
+  }
+});
+
+test('the engine cleans the Claude settings and MCP files on a rejected spawn', async (t) => {
+  const s = sandbox({ w1: ['ok'] }, [['w1']]);
+  const claude = require('../src/core/backends/claude');
+  const original = claude.workerContext;
+  let context;
+  t.mock.method(claude, 'workerContext', (...args) => (context = original(...args)));
+  const engine = new (require('../src/core/engine').Engine)();
+  await engine.send({ prompt: 'go', cwd: s.project, workerConfig: { worker_mcp: [] }, deniedTools: ['Edit'], appendSystemPrompt: 'x'.repeat(830000) });
+  assert.equal(engine.lastError?.code, 'worker_spawn_size');
+  assert.equal(s.invocations().length, 0);
+  assert.ok(!fs.existsSync(path.dirname(context.mcpFile)));
 });
 
 test('records saved before providers existed are Claude\'s: accounts and threads', () => {
@@ -124,7 +372,10 @@ test('failover on a limit never moves a session to an account of another provide
 test('worker runs: another provider\'s account is neither picked nor a failover target', async () => {
   const s = sandbox({ w1: ['limit:3600'], other: ['ok'] }, [['lead', { desktop: true }], ['other', { provider: 'otherprov' }], ['w1']]);
   const { runWorker } = require(`${SRC}/core/workers`);
-  const r = await runWorker({ task: 'job', cwd: s.project, account: 'other' });
+  const named = await runWorker({ task: 'job', cwd: s.project, account: 'other' });
+  assert.equal(named.code, 'bad_request', 'an account of another provider never matches a Claude job');
+  assert.deepEqual(s.invocations(), []);
+  const r = await runWorker({ task: 'job', cwd: s.project, account: 'other', accountFallback: true });
   assert.equal(r.ok, false);
   assert.equal(r.code, 'workers_limited', 'its only Claude worker is limited: it reports instead of using the other provider');
   assert.deepEqual(s.invocations().map((i) => i.account), ['w1']);

@@ -201,7 +201,7 @@ const empty = () => ({ file: null, root: null, rules: null, protected: [], postC
 // isolatedHide: patterns added to hide_paths of every isolated job in this project,
 // watchProbe: the read-only status command parked jobs here are watched with (core/probe.js), or null }.
 // Paths in the file are relative to `root`, the folder that holds .relay/.
-function loadConfig(cwd) {
+function loadConfig(cwd, { sealed = false } = {}) {
   const root = configCandidates(cwd).find((d) => fs.existsSync(path.join(d, CONFIG_REL)));
   if (!root) return { config: empty() };
   const file = path.join(root, CONFIG_REL);
@@ -211,6 +211,11 @@ function loadConfig(cwd) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return bad('it must hold one JSON object.');
   const config = { ...empty(), file, root };
 
+  if (raw.worker_git_snapshot != null) {
+    if (typeof raw.worker_git_snapshot !== 'boolean') return bad('worker_git_snapshot must be true or false.');
+    config.workerGitSnapshot = raw.worker_git_snapshot;
+  }
+
   for (const field of ['worker_skills', 'worker_plugins', 'worker_mcp']) {
     if (!(field in raw)) continue;
     if (!Array.isArray(raw[field]) || raw[field].some(name => typeof name !== 'string' || !/^[A-Za-z0-9_][A-Za-z0-9_.@-]*$/.test(name))) {
@@ -219,7 +224,7 @@ function loadConfig(cwd) {
     config[field] = [...new Set(raw[field])];
   }
 
-  if (raw.rules_file != null && raw.rules_file !== '') {
+  if (!sealed && raw.rules_file != null && raw.rules_file !== '') {
     if (typeof raw.rules_file !== 'string') return bad('rules_file must be a path (a string).');
     const p = path.resolve(root, raw.rules_file);
     try {
@@ -408,46 +413,78 @@ function ownToolResultsRules({ cwd, configDirs = [] }) {
   }
   return [...out];
 }
-const OWN_SESSIONS_MAX = 1500; // session folders listed one by one in the job's own project folder (newest first)
+
+// Group existing sibling projects by the shortest prefix that cannot match either spelling of our own
+// project. For example with "-repo" kept, "-review-1" and "-review-2" share "-rev*", "-re" must stay
+// literal and "-repo-1" can use "-repo-*". Only the first differing character matters, so growth is
+// bounded by the length and alphabet of Claude's folder names. No negated glob classes needed.
+function projectDenyPattern(name, ownNames) {
+  const lower = name.toLowerCase();
+  let shared = 0;
+  for (const own of ownNames) {
+    if (own === lower) return null;
+    let i = 0;
+    while (i < lower.length && lower[i] === own[i]) i++;
+    shared = Math.max(shared, i);
+  }
+  return shared === name.length ? name : name.slice(0, shared + 1) + '*';
+}
 
 // ownSessions: session ids the job continues (a resumed thread, a wake): their folders stay readable.
 function isolationDenies({ cwd, configDirs = [], ownSessions = [] }) {
   const rules = [];
   const abs = [];
-  const sessionDeny = { whole: new Set(), sessions: new Map() };
-  const ownFolders = new Set(); // the job's own Claude project folders: never denied whole (compactDenies keep)
-  for (const d of gitDataDirs(cwd)) { rules.push(absRule('Read', d), absRule('Read', `${d}/**`)); abs.push(d); }
-  for (const c of [...new Set(configDirs.filter(Boolean).map((d) => path.resolve(d)))]) {
-    rules.push(absRule('Read', path.join(c, 'projects', '*', 'memory', '**')));
-    // Other sessions' transcripts: <project>/<session>.jsonl and <project>/<session>/subagents/. Not the whole
-    // folder: <project>/<session>/tool-results/ holds the job's own large tool outputs, which it reads back.
-    // Globs (thousands of files): Claude Code's sandbox takes glob patterns in denyRead.
-    const transcripts = path.join(c, 'projects', '*', '*.jsonl');
-    const subagents = path.join(c, 'projects', '*', '*', 'subagents');
-    rules.push(absRule('Read', transcripts), absRule('Read', subagents), absRule('Read', `${subagents}/**`));
-    abs.push(transcripts, subagents);
-    // Saved tool outputs (<session>/tool-results/) and every other per-session folder that exists now. Other projects'
-    // folders are denied whole; in the job's own project folder each existing session folder is denied one by one
-    // (the job's own new session folder appears after the start and stays readable, as do sessions it continues).
-    // Real paths (several accounts' "projects" are symlinks to ~/.claude/projects), deduplicated below.
-    const projects = path.join(c, 'projects');
-    let names = [];
-    try { names = fs.readdirSync(projects, { withFileTypes: true }).filter((d) => d.isDirectory() || d.isSymbolicLink()).map((d) => d.name); } catch { /* none */ }
-    for (const n of names) {
-      let real;
-      try { real = fs.realpathSync(path.join(projects, n)); if (!fs.statSync(real).isDirectory()) continue; } catch { continue; }
-      if (!isOwnProjectFolder(n, cwd)) { sessionDeny.whole.add(real); continue; }
-      ownFolders.add(real); ownFolders.add(path.join(projects, n));
-      let sess = [];
-      try { sess = fs.readdirSync(real, { withFileTypes: true }).filter((d) => d.isDirectory() && d.name !== 'memory' && !ownSessions.includes(d.name)); } catch { /* none */ }
-      for (const d of sess) { const p = path.join(real, d.name); let t = 0; try { t = fs.statSync(p).mtimeMs; } catch { /* 0 */ } sessionDeny.sessions.set(p, t); }
-    }
-    for (const n of names) { const m = path.join(projects, n, 'memory'); if (fs.existsSync(m)) abs.push(m); }
+  const ownFolders = new Set();
+  // Use the exact truncated name and hash, as when carrying a session. Keep the new project even before it exists.
+  const names = require('./sessions').folderNames(cwd);
+  const ownNames = names.map(n => n.toLowerCase());
+  const roots = new Set();
+  for (const c of configDirs.filter(Boolean)) {
+    const projects = path.resolve(c, 'projects');
+    try { roots.add(fs.realpathSync(projects)); } catch { roots.add(projects); }
   }
-  for (const d of sessionDeny.whole) { rules.push(absRule('Read', `${d}/**`)); abs.push(d); }
-  const sessions = [...sessionDeny.sessions.entries()].sort((a, b) => b[1] - a[1]);
-  for (const [d] of sessions.slice(0, OWN_SESSIONS_MAX)) { rules.push(absRule('Read', `${d}/**`)); abs.push(d); }
-  return { rules: [...new Set(rules)], abs: [...new Set(abs)], own: [...ownFolders], sessionsNotListed: Math.max(0, sessions.length - OWN_SESSIONS_MAX) };
+  const denyTree = (d) => { rules.push(absRule('Read', path.join(d, '**'))); abs.push(d); };
+  for (const d of gitDataDirs(cwd)) { rules.push(absRule('Read', d)); denyTree(d); }
+  for (const projects of roots) {
+    for (const name of names) ownFolders.add(path.join(projects, name));
+    // These globs also cover files created during the job. Claude checks the resolved path on a symlinked read.
+    denyTree(path.join(projects, '*', 'memory'));
+    const transcripts = path.join(projects, '*', '*.jsonl');
+    const subagents = path.join(projects, '*', '*', 'subagents');
+    rules.push(absRule('Read', transcripts), absRule('Read', subagents));
+    abs.push(transcripts);
+    denyTree(subagents);
+
+    const groups = new Map();
+    let entries = [];
+    try { entries = fs.readdirSync(projects, { withFileTypes: true }); } catch { /* none */ }
+    for (const entry of entries) {
+      if (!entry.isDirectory() && !entry.isSymbolicLink()) continue;
+      const pattern = projectDenyPattern(entry.name, ownNames);
+      if (pattern && !entry.isSymbolicLink()) {
+        // Keep a singleton literal; only widen to the shared glob for a group.
+        groups.set(pattern, groups.has(pattern) ? pattern : entry.name);
+        continue;
+      }
+      let dir = path.join(projects, entry.name);
+      if (entry.isSymbolicLink()) {
+        try { dir = fs.realpathSync(dir); } catch { continue; }
+        if (pattern) { denyTree(dir); continue; }
+      }
+      // In our own project only existing, unrelated session folders are hidden. The new session id is
+      // unknown at launch. The settings file can carry every old session without cutting off the oldest.
+      ownFolders.add(dir);
+      let sessions = [];
+      try { sessions = fs.readdirSync(dir, { withFileTypes: true }); } catch { /* none */ }
+      for (const session of sessions) {
+        if (session.isDirectory() && session.name !== 'memory' && !ownSessions.includes(session.name)) {
+          denyTree(path.join(dir, session.name));
+        }
+      }
+    }
+    for (const group of groups.values()) denyTree(path.join(projects, group));
+  }
+  return { rules: [...new Set(rules)], abs: [...new Set(abs)], own: [...ownFolders], sessionsNotListed: 0 };
 }
 
 // Root-relative (config patterns) and cwd-relative paths of one absolute path.

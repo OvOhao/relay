@@ -237,3 +237,137 @@ test('Claude worker selects shared context per invocation on the same account', 
   fs.writeFileSync(path.join(root, '.relay', 'project.json'), '{"worker_skills":["../escape"]}');
   assert.match(project.loadConfig(root).error, /worker_skills must be a list of names/);
 });
+
+test('a follow-up pinned by shared email waits for the first registered worker and only falls back by request', async () => {
+  const { store, root } = sandbox({}, ['old', 'current', 'other']);
+  const email = 'worker@example.com';
+  for (const name of ['old', 'current']) {
+    store.update(name, { email });
+    store.markLimited(name, store.nowSec() + 3600, 'seven_day');
+  }
+  const workers = require('../src/core/workers');
+  const { childRequest } = require('../src/core/followup');
+  const run = opts => workers.runWorker(childRequest({ task: 'review', read_only: true, account: email, ...opts }, { cwd: root }));
+  assert.match(workers.statusText(), /\(current\) \[duplicate of old\] no new jobs .*relay remove current/);
+  const waiting = await run({});
+  assert.equal(waiting.code, 'busy');
+  assert.match(waiting.text, /waiting for worker@example\.com — limited until/);
+  assert.equal((await run({ account_fallback: true })).accountName, 'other');
+  store.markLimited('current', 0, '');
+  assert.equal((await run({})).code, 'busy', 'a second folder cannot bypass the limit');
+  store.markLimited('old', 0, '');
+  assert.equal((await run({})).accountName, 'old');
+  assert.match((await run({ account: 'current' })).text, /duplicate login.*old/);
+  assert.deepEqual(store.matchingAccounts([{ name: 'alias', email }, { name: email }], email), [{ name: email }]);
+});
+
+test('a login refresh reveals a duplicate mid-job: its slot stays occupied and its next turn stays on that folder', async () => {
+  const { store, engine, root, invocations } = sandbox({}, ['legacy', 'local']);
+  const { Engine } = require('../src/core/engine');
+  store.update('legacy', { configDir: path.join(root, '.baton', 'accounts', 'legacy') });
+  store.update('local', { email: 'user@example.com' });
+  engine.filter = store.isWorker;
+  engine.maxPerAccount = 1;
+  engine.account = 'legacy';
+  const next = new Engine();
+  next.maxPerAccount = 1;
+  engine.prepare = () => {
+    store.update('legacy', { email: ' USER@EXAMPLE.com ' });
+    assert.equal(store.get('legacy').duplicateOf, 'local');
+    assert.deepEqual(store.load().filter(store.acceptsJobs).map(a => a.name), ['local']);
+    try {
+      assert.equal(next._pick('legacy')?.name, undefined, 'no free slot for the same login');
+      assert.ok(next.ticket);
+    } finally { next._unreserve(); }
+  };
+  await engine.send({ prompt: 'start' });
+  assert.equal(engine.status, 'idle', engine.lastError?.message);
+  const session = engine.sessionId;
+  assert.ok(session);
+  await engine.send({ prompt: 'finish' });
+  assert.equal(engine.status, 'idle', engine.lastError?.message);
+  next.account = 'legacy';
+  await next.send({ prompt: 'new job' });
+  assert.deepEqual(invocations().map(i => i.account), ['legacy', 'legacy', 'local']);
+  assert.equal(invocations()[1].resume, session);
+});
+
+test('a model rejection identifies the account and model and retries only by opt-in', async () => {
+  for (const fallback of [false, true]) {
+    const { engine, invocations } = sandbox({ a: ['model-denied'], b: ['ok'] });
+    engine.pinned = 'a';
+    engine.accountFallback = fallback;
+    engine.model = 'new-model';
+    await engine.send({ prompt: 'review' });
+    if (!fallback) assert.equal(engine.lastError?.message, 'account a has no access to model new-model');
+    assert.deepEqual(invocations().map(i => i.account), fallback ? ['a', 'b'] : ['a']);
+  }
+});
+
+test('a background pin waits through sign-out and pause, then starts on the matching worker', async () => {
+  const { engine, store, invocations } = sandbox({ b: ['ok'] });
+  store.update('b', { needsLogin: true });
+  engine.pinned = 'b';
+  engine.maxPerAccount = 3;
+  engine.busyPollMs = 10;
+  const reasons = [];
+  engine.on('state', state => {
+    if (state.status !== 'waiting') return;
+    reasons.push(engine.pinReason);
+    if (engine.pinReason.endsWith('signed out')) store.update('b', { needsLogin: false, acceptsJobs: false });
+    else store.setTakesJobs('b', true);
+  });
+  await engine.send({ prompt: 'review' });
+  assert.deepEqual(reasons, ['waiting for b — signed out', 'waiting for b — paused']);
+  assert.deepEqual(invocations().map(i => i.account), ['b']);
+});
+
+test('a usage limit during a pinned background turn waits for reset unless fallback was requested', async () => {
+  for (const fallback of [false, true]) {
+    const { engine, store, invocations } = sandbox({ a: ['limit:3600', 'ok'], b: ['ok'] });
+    engine.pinned = 'a';
+    engine.accountFallback = fallback;
+    engine.busyPollMs = 10;
+    const reasons = [];
+    engine.on('state', state => {
+      if (state.status === 'waiting') {
+        reasons.push(engine.pinReason);
+        store.markLimited('a', 0, '');
+      }
+    });
+    await engine.send({ prompt: 'check parser' });
+    assert.deepEqual(invocations().map(i => i.account), ['a', fallback ? 'b' : 'a']);
+    if (!fallback) assert.match(reasons[0], /limited until/);
+  }
+});
+
+test('a pinned job holds on its account with the reported authentication error', async () => {
+  for (const [failure, reason] of [['auth', /auth error/]]) {
+    const { engine, invocations } = sandbox({ a: [failure], b: ['ok'] });
+    engine.pinned = 'a';
+    engine.model = 'sonnet';
+    let waiting;
+    engine.on('state', state => {
+      if (state.status === 'waiting' && !waiting) {
+        waiting = engine.pinReason;
+        queueMicrotask(() => engine.stop());
+      }
+    });
+    await engine.send({ prompt: 'review' });
+    assert.match(waiting, reason);
+    assert.deepEqual(invocations().map(i => i.account), ['a']);
+  }
+});
+
+test('a pinned job stops retrying its account after the third authentication error', async () => {
+  const { store, engine, invocations } = sandbox({ a: ['auth'], b: ['ok'] });
+  engine.pinned = 'a';
+  engine.jobId = 'test-pinned-auth';
+  const file = path.join(store.home(), 'jobs', engine.jobId + '.json');
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const previous = { account: 'a', signedOut: false, reason: 'auth error in job environment, account login OK' };
+  fs.writeFileSync(file, JSON.stringify({ id: engine.jobId, state: 'running', authFailures: [previous, previous] }));
+  await engine.send({ prompt: 'review' });
+  assert.equal(engine.lastError?.code, 'job_auth_env');
+  assert.deepEqual(invocations().map(i => i.account), ['a']);
+});

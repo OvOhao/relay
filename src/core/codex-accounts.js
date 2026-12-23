@@ -5,6 +5,7 @@ const os = require('os');
 const path = require('path');
 const { stripVTControlCharacters } = require('util');
 const store = require('./store');
+const usage = require('./usage');
 const cli = require('./backends/codex');
 
 function account(name) {
@@ -26,23 +27,24 @@ function signedIn(acct, source = 'health') {
 
 // A flagged account is cleared only when Codex's server accepts it again: `codex login status` only looks at the local
 // auth file, which still says "logged in" for the token the server just rejected (the 401 that set the flag).
-async function serverAccepts(acct) {
-  if (!(await cli.loginStatus(acct)).loggedIn) return false;
-  return !!(await cli.readUsage(acct)).data;
-}
-
 // Resolves to true when at least one account was cleared.
-async function recheck(force = false) {
-  const cleared = await Promise.all(store.load().filter((a) => a.provider === 'codex' && a.needsLogin).map(async (acct) => {
+async function recheck(force = false, watching = false) {
+  const flagged = store.load().filter(a => a.provider === 'codex' && a.needsLogin);
+  if (!flagged.length) return false;
+  const maxAgeMs = usage.refreshInterval(watching);
+  const cleared = await Promise.all(flagged.map(async (acct) => {
     let claimed = false;
     change(acct, (a) => {
-      if (!a.needsLogin || (!force && Date.now() - (a.loginCheckedAt || 0) < 60000)) return false;
+      if (!a.needsLogin || (!force && Date.now() - (a.loginCheckedAt || 0) < maxAgeMs)) return false;
       a.loginCheckedAt = Date.now();
       return (claimed = true);
     });
-    if (!claimed || !(await serverAccepts(acct))) return false;
-    signedIn(acct, 'recheck');
-    return true;
+    if (!claimed || !(await cli.loginStatus(acct)).loggedIn) return false;
+    const current = store.get(acct.name);
+    if (!current?.needsLogin || current.provider !== 'codex' || current.configDir !== acct.configDir) return false;
+    // Only a successful live reading clears needsLogin. A cached success predating the 401 cannot.
+    await usage.refresh(acct.name, { recheck: true, force, maxAgeMs });
+    return store.get(acct.name)?.needsLogin === false;
   }));
   return cleared.some(Boolean);
 }

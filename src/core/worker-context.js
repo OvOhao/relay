@@ -15,6 +15,20 @@ function check(config, field, available) {
   }
 }
 
+// Allocate once per invocation, only if a file is needed. The engine cleans up on spawn failure or child close.
+function writeContextFile(context, name, contents) {
+  if (!context.temp) {
+    const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'relay-claude-'));
+    context.temp = temp;
+    context.cleanup = () => fs.rmSync(temp, { recursive: true, force: true });
+  }
+  const file = path.join(context.temp, name);
+  try {
+    fs.writeFileSync(file, contents, { mode: 0o600, flag: 'wx' });
+  } catch (e) { context.cleanup(); throw e; }
+  return file;
+}
+
 module.exports = function workerContext(account, config = {}, cwd) {
   const dir = account.configDir;
   const settings = {};
@@ -70,12 +84,10 @@ module.exports = function workerContext(account, config = {}, cwd) {
   }
   const servers = { ...accountConfig.mcpServers, ...projectServers, ...local.mcpServers };
   check(config, 'worker_mcp', Object.keys(servers));
-  const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'relay-mcp-'));
-  const mcpFile = path.join(temp, 'servers.json');
-  const cleanup = () => fs.rmSync(temp, { recursive: true, force: true });
-  try {
-    const mcpServers = Object.fromEntries(config.worker_mcp.map(name => [name, servers[name]]));
-    fs.writeFileSync(mcpFile, JSON.stringify({ mcpServers }), { mode: 0o600 });
-  } catch (e) { cleanup(); throw e; }
-  return { settings, mcpFile, cleanup };
+  const context = { settings };
+  const mcpServers = Object.fromEntries(config.worker_mcp.map(name => [name, servers[name]]));
+  context.mcpFile = writeContextFile(context, 'servers.json', JSON.stringify({ mcpServers }));
+  return context;
 };
+
+module.exports.writeContextFile = writeContextFile;

@@ -4,7 +4,7 @@
 # The live tree is the folder the tray app and every Claude window's Relay MCP server run from, so it only ever
 # moves by a fast-forward to commits that passed `npm test`. This script never restarts anything.
 #
-#   scripts/promote-dev.sh            (run from either worktree)
+#   scripts/promote-dev.sh            [--quiet-wait]  (run from either worktree)
 #
 # RELAY_LIVE / RELAY_DEV override the two folders; by default they are the worktrees on `main` and `dev`.
 set -euo pipefail
@@ -29,6 +29,12 @@ die() { echo "promote-dev: $*" >&2; exit 1; }
 echo "live: $LIVE (main)"
 echo "dev:  $DEV (dev)"
 
+quiet=false
+case "${1:-}" in
+  --quiet-wait) quiet=true; shift ;;
+esac
+[ "$#" = 0 ] || die "usage: promote-dev.sh [--quiet-wait]"
+
 # 1. The live tree must be clean (ignored files, such as local scratch folders listed in .gitignore, do not count).
 dirty="$(git -C "$LIVE" status --porcelain --untracked-files=normal)"
 if [ -n "$dirty" ]; then
@@ -50,9 +56,37 @@ git -C "$LIVE" merge-base --is-ancestor "$old" "$new" \
   || die "dev does not contain main's latest commit, so main cannot fast-forward. In $DEV run: git rebase main (or git merge main), test, and promote again."
 
 # 2. Tests, in the dev worktree.
+if "$quiet"; then
+  echo "Waiting up to 15 minutes for the one-minute load to fall below the CPU count."
+  deadline=$((SECONDS + 900))
+  while ! node -e 'const os = require("os"); process.exitCode = Number(os.loadavg()[0] >= os.cpus().length)'; do
+    remaining=$((deadline - SECONDS))
+    if (( remaining <= 0 )); then echo "Quiet wait expired; running the suite."; break; fi
+    sleep "$((remaining < 10 ? remaining : 10))"
+  done
+fi
+
+run="$(mktemp -d "${TMPDIR:-/tmp}/relay-promote.XXXXXXXX")"
+trap 'rm -r "$run"' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 echo
 echo "== npm test in $DEV"
-(cd "$DEV" && npm test) || die "npm test failed in $DEV. Nothing was promoted."
+(
+  cd "$DEV"
+  export RELAY_PROMOTE_DEV="$(pwd -P)" RELAY_PROMOTE_RUN="$run"
+  export NODE_OPTIONS="${NODE_OPTIONS:-} --require \"$here/promote-worker-guard.cjs\""
+  # The reporter goes on npm test's command line, not in NODE_OPTIONS: every Node process the tests start inherits
+  # NODE_OPTIONS, and a nested `node --test --test-reporter=tap` given the reporter twice refuses to start.
+  if npm test -- --test-reporter=tap | tee "$run/suite.tap"; then exit 0; else status=("${PIPESTATUS[@]}"); fi
+  [ "${status[1]}" = 0 ] && [ "${status[0]}" = 1 ] || exit 1
+  node "$here/promote-retries.cjs" "$run/suite.tap" "$run/summary"
+) || die "npm test failed in $DEV. Nothing was promoted."
+
+# The tested commit must still be what dev holds, with nothing uncommitted: otherwise the run tested something else.
+[ "$(git -C "$DEV" rev-parse HEAD)" = "$new" ] || die "dev moved during the test run (tested $new). Nothing was promoted; run again."
+[ -z "$(git -C "$DEV" status --porcelain --untracked-files=normal)" ] \
+  || die "the dev worktree changed during the test run. Nothing was promoted; commit and run again."
 
 # Background jobs that are not finished: running ones keep the code they loaded; parked ones wake on the code on disk
 # (their runner hands over to a fresh process). "old" = parked jobs whose sleeping runner predates that handover (no
@@ -74,7 +108,8 @@ read -r running parked oldparked <<<"$jobcounts"
 # 3. Fast-forward main. This changes files in the live tree, all at once, to a tested commit.
 echo
 echo "== fast-forward main to dev"
-git -C "$LIVE" merge --ff-only dev
+git -C "$LIVE" merge --ff-only "$new"
+if [ -f "$run/summary" ]; then cat "$run/summary"; fi
 echo
 echo "Promoted $(git -C "$LIVE" rev-list --count "$old..$new") commit(s):"
 git -C "$LIVE" log --format='  %h %s' "$old..$new"

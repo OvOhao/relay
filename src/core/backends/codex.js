@@ -45,9 +45,10 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const crypto = require('crypto');
-const { spawn: spawnProc } = require('child_process');
+const { spawn: spawnProc, spawnSync } = require('child_process');
 const store = require('../store');
 const { cleanEnv, killTree } = require('../claude');
+const { checkSpawnSize } = require('../spawn-size');
 
 const id = 'codex';
 const PROFILE = 'relay-review';
@@ -58,8 +59,10 @@ const profileName = (sandbox) => (writeMode(sandbox) ? WRITE_PROFILE : PROFILE);
 // A write job's network: 'on' (sandbox.network true), 'local' (loopback only) or 'off' (anything else).
 const netMode = (sandbox) => (!writeMode(sandbox) ? 'off' : sandbox.network === true ? 'on' : sandbox.network === 'local' ? 'local' : 'off');
 const NET_TOML = { off: 'network={enabled=false}', on: 'network={enabled=true}', local: 'network={enabled=true,domains={},allow_local_binding=true}' };
+// A write job with ssh (sandbox.ssh): ~/.ssh readable so ssh can use its config and keys. Only with the network on.
+const sshMode = (sandbox) => writeMode(sandbox) && sandbox.ssh === true && netMode(sandbox) === 'on';
 const NET_TEXT = { off: 'off', on: 'on (asked for)', local: 'loopback only' };
-// System files common tools need, readable in every profile (none under home): OpenSSL's config (node, curl, python),
+// System files common tools need, readable in unsealed profiles (none under home): OpenSSL's config (node, curl, python),
 // /etc (ssl certificates, hosts, the shell's profile), time zones, /usr/share, and the Command Line Tools / Xcode
 // folder the /usr/bin/git shim runs from.
 let systemReadCache = null;
@@ -123,24 +126,92 @@ const resumeAcrossAccounts = false;
 const FEATURES_OFF = ['plugins', 'apps', 'browser_use', 'computer_use'];
 
 // ---- the binary ----
-function findCodex() {
-  const h = os.homedir();
-  const dirs = [...(process.env.PATH || '').split(path.delimiter).filter(Boolean), path.join(h, '.local', 'bin'), '/opt/homebrew/bin', '/usr/local/bin'];
-  const exts = process.platform === 'win32' ? (process.env.PATHEXT || '.EXE;.CMD').toLowerCase().split(';') : [''];
-  for (const dir of dirs) {
+const codexExts = () => process.platform === 'win32' ? (process.env.PATHEXT || '.EXE;.CMD;.BAT;.COM').toLowerCase().split(';').filter(Boolean) : [''];
+const windowsShim = (file) => process.platform === 'win32' && /\.(cmd|bat)$/i.test(file);
+
+function codexFile(file) {
+  try {
+    const st = fs.statSync(file, { throwIfNoEntry: false });
+    if (!st?.isFile()) return null;
+    fs.accessSync(file, fs.constants.X_OK);
+    // Keep the link for spawning and programPaths(), and track the target for deduplication and upgrades.
+    return { path: file, real: fs.realpathSync(file), mtime: st.mtimeMs, ino: st.ino };
+  } catch { return null; }
+}
+
+function configuredCodex() {
+  const custom = store.loadSettings().codexPath;
+  if (custom == null || custom === '') return null;
+  const file = typeof custom === 'string' && codexFile(path.resolve(custom.replace(/^~(?=$|[\\/])/, os.homedir())));
+  // X_OK alone only checks existence on Windows.
+  if (!file || (process.platform === 'win32' && !codexExts().includes(path.extname(file.path).toLowerCase()))) {
+    throw Object.assign(new Error(`Invalid codexPath in settings.json. "${custom}" is missing or not executable.`), { code: 'codex_path' });
+  }
+  return file;
+}
+
+// SemVer precedence ignores build metadata. Split only the first hyphen (later ones belong to identifiers).
+const versionParts = (v) => v.split('+', 1)[0].replace('-', '.').split('.');
+function newerVersion(a, b) {
+  if (!a || !b) return !!a;
+  const x = versionParts(a), y = versionParts(b);
+  for (let i = 0; i < Math.min(x.length, y.length); i++) {
+    if (x[i] === y[i]) continue;
+    const xn = /^\d+$/.test(x[i]), yn = /^\d+$/.test(y[i]);
+    if (xn !== yn) return yn; // numeric prerelease identifiers sort below text
+    if (xn && x[i].length !== y[i].length) return x[i].length > y[i].length;
+    return x[i] > y[i];
+  }
+  if (x.length === y.length) return false;
+  if (Math.min(x.length, y.length) === 3) return x.length === 3; // release beats prerelease
+  return x.length > y.length;
+}
+
+function codexVersion(file) {
+  const shim = windowsShim(file);
+  const r = spawnSync(shim ? `"${file}"` : file, ['--version'], {
+    env: cleanCodexEnv(), shell: shim, windowsHide: true, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'],
+    timeout: 5000, killSignal: 'SIGKILL', maxBuffer: 65536,
+  });
+  if (r.error || r.status !== 0) return null;
+  const match = /^[ \t]*(?:codex(?:-cli)?[ \t]+)?v?(\d+\.\d+\.\d+(?:-[\da-z-]+(?:\.[\da-z-]+)*)?(?:\+[\da-z-]+(?:\.[\da-z-]+)*)?)(?=\s|$)/im.exec(`${r.stdout}\n${r.stderr}`);
+  return match && !versionParts(match[1]).some((n) => /^0\d+$/.test(n)) ? match[1] : null;
+}
+
+let codexCache;
+function findCodex(pinned = null) {
+  const dirs = [...(process.env.PATH || '').split(path.delimiter).filter(Boolean), path.join(os.homedir(), '.local', 'bin'), '/opt/homebrew/bin', '/usr/local/bin'];
+  const exts = codexExts();
+  const files = new Map();
+  if (pinned) files.set(pinned.real, pinned);
+  for (const dir of new Set(dirs)) {
     for (const ext of exts) {
-      const p = path.join(dir, `codex${ext}`);
-      try { if (fs.statSync(p).isFile()) return p; } catch { /* keep looking */ }
+      const file = codexFile(path.resolve(dir, `codex${ext}`));
+      if (file && !files.has(file.real)) files.set(file.real, file);
     }
   }
-  throw Object.assign(new Error('The Codex CLI was not found. Install it (https://github.com/openai/codex), then try again.'), { code: 'codex_missing' });
+  if (!files.size) throw Object.assign(new Error('The Codex CLI was not found. Install it (https://github.com/openai/codex), then try again.'), { code: 'codex_missing' });
+
+  // Check the ordered list and target stats every time, but only run --version when something changed.
+  const key = JSON.stringify([!!pinned, ...files.values()]);
+  if (codexCache?.key === key) return codexCache.info;
+  const candidates = Array.from(files.values(), (f) => ({ path: f.path, version: codexVersion(f.path) }));
+  // Keep search order for ties, including when no version could be read.
+  const chosen = pinned ? candidates[0] : candidates.reduce((best, c) => newerVersion(c.version, best.version) ? c : best);
+  const info = { ...chosen, candidates };
+  codexCache = { key, info };
+  return info;
+}
+
+// On-demand diagnostics include other installations even when the user pinned one. Never probe a test command.
+function codexInfo() {
+  return process.env.RELAY_CODEX_CMD ? null : findCodex(configuredCodex());
 }
 
 function codexCmd() {
   const raw = process.env.RELAY_CODEX_CMD; // test hook: JSON array or a single path
   if (raw) return raw.trim().startsWith('[') ? JSON.parse(raw) : [raw];
-  const custom = store.loadSettings().codexPath;
-  return [custom || findCodex()];
+  return [configuredCodex()?.path || findCodex().path];
 }
 
 // `codex login` (either mode) signs the account out at once: it revokes the refresh token with OpenAI's server and
@@ -169,7 +240,10 @@ function spawn(args, opts = {}) {
   const [cmd, ...pre] = codexCmd();
   const { group, allowLogin, ...rest } = opts;
   const own = !!group && process.platform !== 'win32';
-  const child = spawnProc(cmd, [...pre, ...args], { windowsHide: true, shell: /\.(cmd|bat)$/i.test(cmd), ...(own ? { detached: true } : {}), ...rest });
+  const shim = windowsShim(cmd);
+  const argv = [...pre, ...args];
+  checkSpawnSize(cmd, argv, rest.env);
+  const child = spawnProc(shim ? `"${cmd}"` : cmd, argv, { windowsHide: true, shell: shim, ...(own ? { detached: true } : {}), ...rest });
   if (own) child.relayGroup = true;
   return child;
 }
@@ -177,10 +251,13 @@ function spawn(args, opts = {}) {
 // Strip the host's OpenAI / Codex variables (an API key would bill the wrong thing, a CODEX_HOME would pick the wrong
 // login) on top of the Claude ones, then point Codex at this account's home.
 const HOST_VARS = /^(OPENAI_|CODEX_)/;
-function env(acct, extra = {}) {
+function cleanCodexEnv() {
   const base = cleanEnv();
   for (const k of Object.keys(base)) if (HOST_VARS.test(k)) delete base[k];
-  return { ...base, CODEX_HOME: acct.configDir, GIT_CONFIG_GLOBAL: '/dev/null', ...extra };
+  return base;
+}
+function env(acct, extra = {}) {
+  return { ...cleanCodexEnv(), CODEX_HOME: acct.configDir, GIT_CONFIG_GLOBAL: '/dev/null', ...extra };
 }
 
 const prepare = () => {}; // nothing to sync: Relay never writes into a Codex home
@@ -226,12 +303,19 @@ function unsafeCwd(cwd) {
 // paths inside the job folder are ever made writable.
 function profileEntries(cwd, hidePaths = [], sandbox = null, recoveryPaths = []) {
   const h = os.homedir();
-  const e = { ':minimal': 'read', ':workspace_roots': 'read' };
-  for (const p of ['/opt/homebrew', '/usr/local']) if (fs.existsSync(p)) e[p] = 'read'; // git, rg, node, python
-  for (const p of systemReads()) e[p] = 'read';
+  const e = { ':minimal': 'read' };
+  if (sandbox?.sealed) {
+    // Re-exec needs the actual binary. An install prefix or a bin folder can also hold user data.
+    const [exe] = codexCmd();
+    if (path.isAbsolute(exe)) e[real(exe)] = 'read';
+  } else {
+    e[':workspace_roots'] = 'read';
+    for (const p of ['/opt/homebrew', '/usr/local']) if (fs.existsSync(p)) e[p] = 'read'; // git, rg, node, python
+    for (const p of systemReads()) e[p] = 'read';
+  }
   e[h] = 'deny';
   e[path.resolve(store.home())] = 'deny'; // Relay's own folder, also when RELAY_HOME is outside home
-  for (const p of programPaths()) e[p] = 'read';
+  if (!sandbox?.sealed) for (const p of programPaths()) e[p] = 'read';
   if (cwd) e[path.resolve(cwd)] = 'read'; // the job folder, also on resume (no -C there)
   if (cwd && writeMode(sandbox)) {
     for (const p of pathReads()) if (!(p in e)) e[p] = 'read';
@@ -241,18 +325,47 @@ function profileEntries(cwd, hidePaths = [], sandbox = null, recoveryPaths = [])
     // protected paths, and the git dirs' hooks/ and config, back to read under a writable folder
     for (const p of sandbox.readOnly || []) if ((inside(p, cwd) || extra.some((x) => inside(p, x))) && !(path.resolve(p) in e && e[path.resolve(p)] !== 'write')) e[path.resolve(p)] = 'read';
   }
-  for (const p of recoveryPaths) e[path.resolve(p)] = 'read';
+  // ssh to the project's servers (sandbox.ssh, only with the network on): ~/.ssh readable (config, keys, known_hosts),
+  // nothing in it writable. The rest of home stays denied.
+  if (sshMode(sandbox)) e[path.join(h, '.ssh')] = 'read';
+  if (!sandbox?.sealed) for (const p of recoveryPaths) e[path.resolve(p)] = 'read';
   for (const p of hidePaths || []) e[path.resolve(p)] = 'deny';
   return e;
 }
 
 const tomlStr = (s) => JSON.stringify(String(s)); // a JSON string is a valid TOML basic string
+// codex-cli 0.177.3 accepts key=value, not a config file path. Named profiles live under CODEX_HOME
+// and exec resume has no --profile. Keep one complete table below Linux's usual 128 KiB per-argument limit.
+const PROFILE_MAX_BYTES = 120 * 1024;
 function profileArgs(cwd, hidePaths = [], sandbox = null, recoveryPaths = []) {
-  const fsTable = Object.entries(profileEntries(cwd, hidePaths, sandbox, recoveryPaths)).map(([p, a]) => `${tomlStr(p)}=${tomlStr(a)}`).join(',');
+  const entries = Object.entries(profileEntries(cwd, hidePaths, sandbox, recoveryPaths));
+  const fsTable = entries.map(([p, a]) => `${tomlStr(p)}=${tomlStr(a)}`).join(',');
   const name = profileName(sandbox);
-  // a write job states the network either way (loopback only, off or on); the read-only profile has no network key
-  const net = writeMode(sandbox) ? `,${NET_TOML[netMode(sandbox)]}` : '';
-  return ['-c', `permissions={${name}={filesystem={${fsTable}}${net}}}`, '-c', `default_permissions=${tomlStr(name)}`];
+  // State the network explicitly for write jobs and sealed jobs (always off).
+  const net = writeMode(sandbox) || sandbox?.sealed ? `,${NET_TOML[netMode(sandbox)]}` : '';
+  const profile = `permissions={${name}={filesystem={${fsTable}}${net}}}`;
+  const size = Buffer.byteLength(profile);
+  if (size > PROFILE_MAX_BYTES) {
+    throw fail('codex_profile_size', `Codex -c permissions is too large (${entries.length} filesystem entries, ${size} bytes, limit ${PROFILE_MAX_BYTES}). Reduce the number of hidden, protected or writable paths. Refusing to drop sandbox rules.`);
+  }
+  return ['-c', profile, '-c', `default_permissions=${tomlStr(name)}`];
+}
+
+function shellSettings(sandbox) {
+  const set = ['GIT_CONFIG_GLOBAL="/dev/null"'];
+  if (sandbox?.sealed) {
+    // With inheritance and login shells off, commands need an explicit PATH. Keep the host's PATH out of it.
+    const dirs = process.platform === 'win32' ? ['C:\\Windows\\System32'] : ['/usr/bin', '/bin', '/usr/sbin', '/sbin'];
+    const systemPath = dirs.filter(p => {
+      try { return fs.statSync(p).isDirectory(); } catch { return false; }
+    }).join(path.delimiter);
+    if (!systemPath) throw fail('codex_path', 'No system command folders found for a sealed Codex job.');
+    set.push(`PATH=${tomlStr(systemPath)}`, `LC_ALL=${tomlStr(process.platform === 'darwin' ? 'en_US.UTF-8' : 'C.UTF-8')}`);
+  } else if (writeMode(sandbox)) {
+    if (sandbox.tmp && extraWritable(sandbox.tmp, 'tmp')) set.push(`TMPDIR=${tomlStr(sandbox.tmp)}`);
+    set.push(`PATH=${tomlStr(sandboxPath())}`);
+  }
+  return `shell_environment_policy.set={${set.join(',')}}`;
 }
 
 // Flags every run gets, new or resumed.
@@ -263,8 +376,11 @@ function isolationArgs(cwd, hidePaths = [], sandbox = null, recoveryPaths = []) 
     ...(netMode(sandbox) === 'local' ? ['--enable', 'network_proxy'] : []), // loopback only: Codex's proxy, no domain allowed
     '-c', 'approval_policy="never"',
     '-c', 'mcp_servers={}',
+    // Hosted Responses search is separate from the network policy for local commands.
+    ...(sandbox?.sealed ? ['-c', sandbox.web ? 'web_search="live"' : 'web_search="disabled"', '-c', 'project_doc_max_bytes=0',
+      '-c', 'shell_environment_policy.inherit="none"', '-c', 'allow_login_shell=false'] : []),
     '-c', `sandbox_mode=${tomlStr(writeMode(sandbox) ? 'workspace-write' : 'read-only')}`,
-    '-c', `shell_environment_policy.set={GIT_CONFIG_GLOBAL="/dev/null"${writeMode(sandbox) && sandbox.tmp && extraWritable(sandbox.tmp, 'tmp') ? `,TMPDIR=${tomlStr(sandbox.tmp)}` : ''}${writeMode(sandbox) ? `,PATH=${tomlStr(sandboxPath())}` : ''}}`,
+    '-c', shellSettings(sandbox),
     ...profileArgs(cwd, hidePaths, sandbox, recoveryPaths),
   ];
 }
@@ -278,9 +394,14 @@ const fail = (code, message) => Object.assign(new Error(message), { code });
 // isolated (an isolated job): the repository's git data is denied too (history would show other reviews). Home is
 // denied anyway, but a .git inside the job folder (cwd is the git root) or a repository outside home is not.
 // sandbox (a write job): { write: [absolute folders it may write], readOnly: [protected paths under them], network }.
-function buildArgs({ recoveryPaths, sessionId, model, effort, permissionMode, appendSystemPrompt = '', cwd, hidePaths = [], isolated = false, sandbox = null } = {}) {
+function buildArgs({ recoveryPaths, sessionId, model, effort, permissionMode, appendSystemPrompt = '', cwd, hidePaths = [], isolated = false, sealed = false, web = false, sandbox = null } = {}) {
+  if (sealed) {
+    permissionMode = 'plan';
+    isolated = true;
+    appendSystemPrompt = '';
+  }
   if (permissionMode !== 'plan' && !writeMode(sandbox)) throw fail('codex_read_only', 'A Codex job is read-only (read_only: true) unless it names what it changes (scope or write_paths).');
-  if (permissionMode === 'plan') sandbox = null; // a read-only run never gets a writable entry
+  if (permissionMode === 'plan') sandbox = sealed ? { sealed: true, web: web === true } : null; // a read-only run never gets a writable entry
   if (!model) throw fail('codex_model_required', 'This Codex account has no model set: Codex needs one (e.g. `relay add-codex <name> <home> --model <id>`).');
   if (isClaudeModel(model)) throw fail('codex_model', `"${model}" is a Claude model; a Codex worker needs a Codex model id.`);
   const common = [
@@ -449,13 +570,27 @@ function appServer(acct, timeoutMs, modelsOnly = false) {
     const got = {};
     const models = new Set();
     const cursors = new Set();
-    let done = false;
-    const finish = (res) => { if (done) return; done = true; clearTimeout(timer); try { child.stdin.end(); } catch { /* gone */ } child.kill(); resolve(res); };
-    const timer = setTimeout(() => finish({ error: `timed out after ${Math.round(timeoutMs / 1000)} s`, timedOut: true, ...got }), timeoutMs);
+    // Keep the shared usage slot until the CLI has actually exited.
+    let result;
+    const stop = () => child.kill('SIGKILL');
+    process.once('exit', stop);
+    const finish = (res) => {
+      if (result) return;
+      result = res;
+      clearTimeout(timer);
+      try { child.stdin.end(); } catch { /* gone */ }
+      child.kill();
+      timer = setTimeout(stop, 2000);
+    };
+    let timer = setTimeout(() => finish({ error: `timed out after ${Math.round(timeoutMs / 1000)} s`, timedOut: true, ...got }), timeoutMs);
     const send = (o) => { try { child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', ...o })}\n`); } catch { /* closed */ } };
     child.stdin.on('error', () => {});
-    child.on('error', (e) => finish({ error: e.message }));
-    child.on('close', () => finish({ error: 'codex app-server stopped', ...got }));
+    child.on('error', (e) => { result ||= { error: e.message }; });
+    child.on('close', () => {
+      clearTimeout(timer);
+      process.removeListener('exit', stop);
+      resolve(result || { error: 'codex app-server stopped', ...got });
+    });
     require('readline').createInterface({ input: child.stdout }).on('line', (line) => {
       let m;
       try { m = JSON.parse(line); } catch { return; }
@@ -553,7 +688,7 @@ const PROBE_FAIL = {
   30: 'a direct connection to the internet worked although the job\'s network is off or loopback only (pass network: true to allow it, or check the Codex CLI version)',
 };
 
-async function preflight(acct, { cwd, sandbox = null } = {}) {
+async function preflight(acct, { cwd, sandbox = null, sealed = false } = {}) {
   const bad = (text) => ({ ok: false, code: 'codex_sandbox_unsafe', text: `Codex sandbox check failed, job refused (nothing was started): ${text}` });
   if (!cwd || !path.isAbsolute(cwd)) return bad('no absolute job folder');
   const unsafe = unsafeCwd(cwd);
@@ -562,9 +697,10 @@ async function preflight(acct, { cwd, sandbox = null } = {}) {
   let canary;
   try { canary = ensureCanary(); } catch (e) { return bad(`could not create the canary file: ${e.message}`); }
   const h = os.homedir();
-  const probeArgs = [canary, path.join(h, '.ssh'), path.join(h, 'Library', 'Keychains'), path.join(h, '.claude'), acct.configDir, path.join(store.home(), 'accounts'), cwd, sampleFile(cwd)];
+  // with ssh the job may read ~/.ssh on purpose: that probe is skipped (an empty path never lists)
+  const probeArgs = [canary, sshMode(writeMode(sandbox) ? sandbox : null) ? '' : path.join(h, '.ssh'), path.join(h, 'Library', 'Keychains'), path.join(h, '.claude'), acct.configDir, path.join(store.home(), 'accounts'), cwd, sampleFile(cwd)];
   // the exact profile the run gets (a write job: its writable folders and network setting too)
-  const sb = writeMode(sandbox) ? sandbox : null;
+  const sb = sealed ? { sealed: true } : writeMode(sandbox) ? sandbox : null;
   const nm = netMode(sb);
   const args = ['sandbox', ...(nm === 'local' ? ['--enable', 'network_proxy'] : []), ...profileArgs(cwd, [], sb), '-P', profileName(sb), '-C', cwd, '--', '/bin/sh', '-c', PROBE, 'relay-preflight', ...probeArgs, sb && nm !== 'on' ? 'nonet' : ''];
   const r = await runCmd(args, acct, { cwd, timeoutMs: Number(process.env.RELAY_PREFLIGHT_TIMEOUT_MS || 30000) });
@@ -591,30 +727,46 @@ function findRollout(home, sid) {
   return walk(root, 0);
 }
 
-// { status: 'ok' | 'violation' | 'unverifiable', text }. Checks every turn of the session (`sinceTurns` skips
-// turns checked before), so a resume that lost the profile is caught too. `sandbox` (a write job): the profile is
-// "relay-write", writable entries must lie inside sandbox.write, the sandbox is workspace-write (or read-only), and
-// with the network not asked for neither network_access nor an enabled network.
-const real = (p) => { try { return fs.realpathSync(p); } catch { return path.resolve(p); } };
-function verifyRun(acct, sid, { sinceTurns = 0, sandbox = null } = {}) {
-  const write = writeMode(sandbox);
-  // a write job's session may also hold read-only turns (a lock-free wake check, a handoff note): strictly less access
-  const want = write ? [WRITE_PROFILE, PROFILE] : [PROFILE];
-  const roots = write ? writeRoots(sandbox).map(real) : [];
-  const nm = netMode(sandbox);
-  const inRoots = (p) => !!p && roots.some((r) => inside(real(p), r));
+function readRollout(acct, sid) {
   if (!sid) return { status: 'unverifiable', text: 'no session id' };
   const file = findRollout(acct.configDir, sid);
   if (!file) return { status: 'unverifiable', text: 'session rollout file not found' };
   let lines;
   try { lines = fs.readFileSync(file, 'utf8').split('\n'); } catch (e) { return { status: 'unverifiable', text: `rollout unreadable: ${e.message}` }; }
-  const h = path.resolve(os.homedir());
   const turns = [];
   for (const l of lines) {
     if (!l.includes('"turn_context"')) continue;
     try { const e = JSON.parse(l); if (e.type === 'turn_context') turns.push(e.payload || {}); } catch { /* partial line */ }
   }
   if (!turns.length) return { status: 'unverifiable', text: 'no turn context in the rollout' };
+  return { file, turns };
+}
+
+// A resume appends to the same rollout. Only skip history if it is still the same prefix of the same
+// session file. A fresh session, account switch or rewritten rollout must be checked from turn one.
+const turnsHash = (turns) => crypto.createHash('sha256').update(JSON.stringify(turns)).digest('hex');
+function rolloutStart(acct, sid) {
+  const { file, turns } = readRollout(acct, sid);
+  return turns ? { file, count: turns.length, hash: turnsHash(turns) } : { count: 0 };
+}
+
+// Check every turn added during this run against the sandbox passed to exec (including exec resume).
+// Earlier jobs on this thread had their own permissions and TMPDIR.
+const real = (p) => { try { return fs.realpathSync(p); } catch { return path.resolve(p); } };
+function verifyRun(acct, sid, { start = null, sinceTurns = 0, sandbox = null, sealed = false, cwd } = {}) {
+  const rollout = readRollout(acct, sid);
+  if (!rollout.turns) return rollout;
+  const { file, turns } = rollout;
+  if (start?.count && start.file === file && turnsHash(turns.slice(0, start.count)) === start.hash) sinceTurns = start.count;
+  if (turns.length <= sinceTurns) return { status: 'unverifiable', text: 'no new turn context in the rollout', turns: turns.length };
+  const write = writeMode(sandbox);
+  // a write job's session may also hold read-only turns (a lock-free wake check, a handoff note): strictly less access
+  const want = write ? [WRITE_PROFILE, PROFILE] : [PROFILE];
+  const roots = write ? writeRoots(sandbox).map(real) : [];
+  const nm = netMode(sandbox);
+  const inRoots = (p) => !!p && roots.some((r) => inside(real(p), r));
+  const h = path.resolve(os.homedir());
+  const sealedReads = sealed && profileEntries(real(cwd), [], { sealed: true });
   const problems = [];
   turns.forEach((t, i) => {
     if (i < sinceTurns) return;
@@ -622,7 +774,20 @@ function verifyRun(acct, sid, { sinceTurns = 0, sandbox = null } = {}) {
     const entries = t.file_system_sandbox_policy?.entries || t.permission_profile?.file_system?.entries;
     if (!want.includes(prof)) problems.push(`turn ${i + 1}: permission profile ${JSON.stringify(prof ?? null)}`);
     if (!Array.isArray(entries)) { problems.push(`turn ${i + 1}: no file-system policy`); return; }
+    if (sealed) {
+      for (const entry of entries.filter(x => x.access === 'read')) {
+        if (entry.path?.type === 'special' && entry.path.value?.kind === 'minimal') continue;
+        const p = entry.path?.type === 'path' && entry.path.path;
+        if (p && sealedReads[real(p)] === 'read') continue;
+        // Codex adds its own short-lived executable helper directory to each turn.
+        if (p && /^arg0-[^/]+\/codex-arg0[\w-]+$/.test(path.relative(path.join(acct.configDir, 'tmp'), p).split(path.sep).join('/'))) continue;
+        problems.push(`turn ${i + 1}: unexpected read permission ${p || entry.path?.value?.kind}`);
+      }
+    }
     if (!entries.some((x) => x.access === 'deny' && x.path?.type === 'path' && path.resolve(x.path.path) === h)) problems.push(`turn ${i + 1}: home is not denied`);
+    // ~/.ssh readable only for a write job that was given ssh
+    const sshDir = path.join(h, '.ssh');
+    if (!sshMode(sandbox) && entries.some((x) => x.access !== 'deny' && x.path?.type === 'path' && path.resolve(x.path.path) === sshDir)) problems.push(`turn ${i + 1}: ~/.ssh readable`);
     const writes = entries.filter((x) => x.access === 'write' && !(write && x.path?.type === 'path' && inRoots(x.path.path)));
     if (writes.length) problems.push(`turn ${i + 1}: writable ${writes.map((x) => x.path?.path || x.path?.value?.kind).join(', ')}`);
     const mode = t.sandbox_policy?.type;
@@ -631,14 +796,14 @@ function verifyRun(acct, sid, { sinceTurns = 0, sandbox = null } = {}) {
       const extra = (t.sandbox_policy.writable_roots || []).filter((r) => !inRoots(r));
       if (extra.length) problems.push(`turn ${i + 1}: writable roots ${extra.join(', ')}`);
     }
-    // the network: a write job that did not ask for it must not have it (the read-only profile never sets it)
+    // Only a write job can have network access.
     const net = t.sandbox_policy?.network_access === true || t.permission_profile?.network === 'enabled';
     // (loopback only shows as "enabled" there: the preflight checked that nothing gets out)
     if (net && !(write && (nm === 'on' || nm === 'local'))) problems.push(`turn ${i + 1}: network enabled`);
   });
   if (problems.length) return { status: 'violation', text: problems.join('; '), turns: turns.length };
   const n = turns.length - sinceTurns;
-  if (write) return { status: 'ok', text: `profile "${WRITE_PROFILE}" with home denied, writable only inside ${roots.length} folder${roots.length === 1 ? '' : 's'} Relay gave, network ${NET_TEXT[nm]}${nm === 'local' ? ' (outbound checked before the run)' : ''}, on ${n} turn(s)`, turns: turns.length };
+  if (write) return { status: 'ok', text: `profile "${WRITE_PROFILE}" with home denied${sshMode(sandbox) ? ' except ~/.ssh (read, for ssh)' : ''}, writable only inside ${roots.length} folder${roots.length === 1 ? '' : 's'} Relay gave, network ${NET_TEXT[nm]}${nm === 'local' ? ' (outbound checked before the run)' : ''}, on ${n} turn(s)`, turns: turns.length };
   return { status: 'ok', text: `profile "${PROFILE}" with home denied and nothing writable, on ${n} turn(s)`, turns: turns.length };
 }
 
@@ -700,8 +865,8 @@ async function register({ name, codexHome, model }) {
 }
 
 module.exports = {
-  appServer, runCmd, id, PROFILE, WRITE_PROFILE, NET_TEXT, netMode, systemReads, extraWritable, sandboxPath, pathReads, resumeAcrossAccounts, buildArgs, deniedCommandHits, commandParts, env, spawn, killTree, prepare, parseEvent, sessionIdFrom, limitFromEvent,
-  resultFrom, outcome, detectLimit, detectAuth, readUsage, loginStatus, preflight, verifyRun, register,
+  appServer, runCmd, id, PROFILE, WRITE_PROFILE, NET_TEXT, netMode, sshMode, systemReads, extraWritable, sandboxPath, pathReads, resumeAcrossAccounts, buildArgs, deniedCommandHits, commandParts, env, spawn, killTree, prepare, parseEvent, sessionIdFrom, limitFromEvent,
+  resultFrom, outcome, detectLimit, detectAuth, readUsage, loginStatus, preflight, rolloutStart, verifyRun, register, codexInfo,
   // for tests and the docs
   codexCmd, loginGuard, insideTmp, profileEntries, profileArgs, isolationArgs, programPaths, unsafeCwd, parseCodexReset, rowsFromRateLimits, codexLimit, isClaudeModel, canaryFile, findRollout,
 };

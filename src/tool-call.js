@@ -7,9 +7,11 @@
 // folder and run file freed, and the result says "Cancelled". (A line on stdin works on Windows, where a signal
 // would just end the process before it could clean up.)
 
+const fs = require('fs');
 const leaders = require('./core/leaders');
 const memory = require('./core/memory');
 const jobs = require('./core/jobs');
+const scheduler = require('./core/scheduler');
 const { runWorker, statusText } = require('./core/workers');
 
 // Leader messages are data another agent wrote, never instructions from the user: the result says so before the data.
@@ -58,7 +60,7 @@ async function callTool(name, args, { onProgress = () => {}, signal = null } = {
   if (['relay_task_doc', 'relay_task_note', 'relay_overview'].includes(name)) {
     const docs = require('./core/task-doc');
     try {
-      if (name === 'relay_overview') return { text: docs.overview(caller).text };
+      if (name === 'relay_overview') return { text: docs.overviewTool(caller, args) };
       if (name === 'relay_task_note') return { text: docs.note(caller, args) };
       return { text: docs.read(docs.resolve(caller, args), args.history === true) };
     } catch (e) { return { text: e.message, isError: true }; }
@@ -128,24 +130,79 @@ async function callTool(name, args, { onProgress = () => {}, signal = null } = {
   return { text: `Unknown tool: ${name}`, isError: true };
 }
 
-const out = (msg, done) => process.stdout.write(`${JSON.stringify(msg)}\n`, done);
 const controller = new AbortController();
+let stdoutBroken = false;
+let pendingFlush;
+let exitTimer;
+
+// Only a lost connection needs a forced exit. A normal "cancel" can still finish cleanup and send its result.
+function disconnected() {
+  controller.abort();
+  if (exitTimer || pendingFlush) return;
+  exitTimer = setTimeout(() => {
+    memory.releaseAll();
+    process.exit(0);
+  }, 2000).unref();
+}
+
+// Only the final result has a callback. A failed write can both call it and emit 'error' or 'close'.
+function finishFlush() {
+  const done = pendingFlush;
+  pendingFlush = null;
+  done?.();
+}
+function stdoutFailed() {
+  stdoutBroken = true;
+  disconnected();
+  finishFlush();
+}
+function out(msg, done) {
+  if (done) pendingFlush = done;
+  if (stdoutBroken || process.stdout.destroyed || !process.stdout.writable) return stdoutFailed();
+  const line = `${JSON.stringify(msg)}\n`;
+  try { process.stdout.write(line, done ? finishFlush : undefined); }
+  catch { stdoutFailed(); }
+}
+
+process.stderr.on('error', () => {});
+process.stdout.on('error', stdoutFailed);
+process.stdout.on('close', stdoutFailed);
+process.stdin.on('error', () => controller.abort());
 process.on('SIGTERM', () => controller.abort());
 process.on('SIGINT', () => controller.abort());
-process.on('uncaughtException', (e) => process.stderr.write(`[relay-call] ${(e && e.stack) || e}\n`));
+
+let handlingException = false;
+process.on('uncaughtException', (e) => {
+  if (handlingException) return;
+  handlingException = true;
+  try {
+    if (['EPIPE', 'ERR_STREAM_DESTROYED', 'ECONNRESET'].includes(e?.code)) return disconnected();
+    // A stream write to a dead stderr would raise another uncaught exception on the next tick.
+    fs.writeSync(2, `[relay-call] ${(e && e.stack) || e}\n`);
+  } catch { /* stderr may be gone too */ }
+  finally { handlingException = false; }
+});
 
 async function run(line) {
   let result;
+  let kicked = false;
   // Parked jobs must wake even if their runner died (a restart, a crash): any Relay call starts a missing one.
   // parked jobs whose runner is gone, or stuck past the wake time (jobs.reviveOne)
   try { jobs.reviveParked(process.env, { by: 'tool call' }); } catch { /* never blocks a tool call */ }
   try {
     const { name, args } = JSON.parse(line);
+    if (['relay_wait', 'relay_poll', 'relay_status'].includes(name)) {
+      scheduler.kick();
+      kicked = true;
+    }
     result = await callTool(name, args || {}, { onProgress: (l) => out({ progress: l }), signal: controller.signal });
+    if (name === 'relay_start' && !result.isError) kicked = true;
   } catch (e) {
     result = { text: `Relay error: ${(e && e.message) || e}`, isError: true };
   }
+  clearTimeout(exitTimer);
   memory.releaseAll();
+  if (!kicked) scheduler.kick();
   // On a pipe, stdout is written asynchronously: exiting right after write() drops whatever the pipe has not taken yet
   // (a result over about 64 KB arrived cut, and the MCP server saw no answer). Exit only once it is all written.
   await new Promise((resolve) => {
@@ -157,7 +214,8 @@ async function run(line) {
 
 let started = false;
 const rl = require('readline').createInterface({ input: process.stdin });
+rl.on('error', () => rl.close()); // readline forwards stdin errors to the interface
 rl.on('line', (line) => {
   if (!started) { started = true; run(line); } else if (line.trim() === 'cancel') controller.abort();
 });
-rl.on('close', () => { if (started) controller.abort(); else process.exit(0); }); // the MCP server is gone
+rl.on('close', () => { if (started) disconnected(); else process.exit(0); }); // the MCP server is gone

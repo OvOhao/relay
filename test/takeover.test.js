@@ -52,12 +52,13 @@ test('rate_limit event from the desktop account: next account resumes the same s
   assert.match(mgr.recent[0].lastLine, /parser|Edit|tests/i);
 });
 
-test('a takeover continues the window\'s session as it was: the worker account\'s default model is not applied', async () => {
-  const { invocations, finished, hook, mgr } = sandbox({ b: ['ok'] }, [['a', { desktop: true }], ['b', { model: 'haiku' }]]);
+test('a takeover keeps the window\'s session free of worker model and effort defaults', async () => {
+  const { invocations, finished, hook, mgr } = sandbox({ b: ['ok'] }, [['a', { desktop: true }], ['b', { model: 'haiku', effort: 'high' }]]);
   assert.ok(mgr.handleHook(hook()).job);
   await finished();
   assert.equal(invocations()[0].account, 'b');
   assert.equal(invocations()[0].model, null);
+  assert.equal(invocations()[0].effort, null);
 });
 
 test('events that are not a plan limit, or come from our own runs, are ignored', () => {

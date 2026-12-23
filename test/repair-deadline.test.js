@@ -86,14 +86,15 @@ const flakyCheck = (counter, failFor, extra = 'echo BROKEN-LINE-42') => `n=$(cat
 // ---- A: post_checks_repair ----
 
 test('post_checks_repair: a failing check gets one repair turn in the same session, the check runs again, both rounds recorded', async () => {
-  const s = sandbox({ w1: ['ok', 'ok'] });
+  const s = sandbox({ w2: ['ok', 'ok'] }, [['w1'], ['w2']]);
   const counter = path.join(s.root, 'state', 'n1');
   s.config({ post_checks_repair: 1, post_checks: [{ name: 'tests', cmd: flakyCheck(counter, 1) }, { name: 'lint', cmd: 'echo lint-ok' }] });
   process.env.FAKE_WRITE = 'notes.txt';
-  const r = await workers().runWorker({ task: 'write notes', cwd: s.project });
+  const r = await workers().runWorker({ task: 'write notes', cwd: s.project, account: 'w2', model: 'sonnet' });
   assert.equal(r.ok, true, r.text);
   assert.deepEqual(r.meta.flags, [], 'fixed by the repair: no CHECKS_FAILED');
   const runs = s.claudeRuns();
+  assert.ok(runs.every(i => i.account === 'w2' && i.model === 'sonnet'));
   assert.equal(runs.length, 2, 'the job, then exactly one repair turn');
   const first = s.invocations().find((i) => !i.kind && !i.resume);
   assert.ok(runs[1].resume, 'the repair turn resumes the session');
@@ -317,8 +318,10 @@ test('takes code jobs: a Codex write job skips an account with code jobs off; re
   assert.equal(s.store.acceptsWriteJobs(s.store.get('cx1')), false);
   assert.equal(s.store.acceptsWriteJobs(s.store.get('cx2')), true, 'default on');
   const w = await workers().runWorker({ task: 'build', cwd: s.project, agent: 'codex', scope: ['src'], account: 'cx1' });
-  assert.equal(w.ok, true, w.text);
-  assert.deepEqual(s.execs().map((x) => x.account), ['cx2'], 'even when pinned');
+  assert.match(w.text, /waiting for cx1 — code jobs off/);
+  const fallback = await workers().runWorker({ task: 'build', cwd: s.project, agent: 'codex', scope: ['src'], account: 'cx1', accountFallback: true });
+  assert.equal(fallback.ok, true, fallback.text);
+  assert.deepEqual(s.execs().map((x) => x.account), ['cx2']);
   s.store.setTakesJobs('cx2', false);
   const ro = await workers().runWorker({ task: 'review', cwd: s.project, agent: 'codex', readOnly: true });
   assert.equal(ro.ok, true, ro.text);
@@ -396,5 +399,32 @@ test('the panel: a "Takes code jobs" switch on Codex worker cards only, its API 
     assert.equal(state.accounts.find((a) => a.name === 'cx1').acceptsWriteJobs, false);
   } finally {
     srv.close?.();
+  }
+});
+
+test('relay_start follow-up waits for the named login while the parent account stays free', async () => {
+  const email = 'reviewer@example.com';
+  const limited = { email, blockedUntil: Math.floor(Date.now() / 1000) + 3600 };
+  const s = sandbox({}, [['parent'], ['older', limited], ['current', limited]]);
+  const start = await toolCall('relay_start', { cwd: s.project, task: 'prepare', account: 'parent',
+    then: { task: 'review', account: email } });
+  const parent = jobId(start.text);
+  const child = await until(() => jobs().read(parent)?.followUp?.id);
+  assert.ok(child);
+  try {
+    const waiting = await until(async () => {
+      const poll = await toolCall('relay_poll', { job_ids: [child] });
+      return /waiting for reviewer@example\.com — limited until/.test(poll.text);
+    });
+    assert.ok(waiting);
+    assert.deepEqual(s.claudeRuns().map(r => r.account), ['parent']);
+    // Only the first registration of a shared login takes new jobs: the second one coming back changes nothing.
+    s.store.markLimited('current', 0, '');
+    s.store.markLimited('older', 0, '');
+    await toolCall('relay_wait', { job_ids: [child], timeout_sec: WAIT_SEC });
+    assert.equal(jobs().read(child).state, 'done');
+    assert.deepEqual(s.claudeRuns().map(r => r.account), ['parent', 'older']);
+  } finally {
+    if (!jobs().FINISHED.has(jobs().read(child).state)) await toolCall('relay_cancel', { job_ids: [child] });
   }
 });

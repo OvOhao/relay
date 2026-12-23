@@ -53,10 +53,10 @@ const rankOf = (p) => (Object.prototype.hasOwnProperty.call(store.PRIORITY_RANK,
 // Does ticket a come before ticket b? Higher priority first; at the same priority a parked job's wake (a check whose
 // work is already running somewhere) before a new job; then the one waiting longer, then by token.
 const before = (a, b) => (rankOf(b.priority) - rankOf(a.priority)) || ((b.wake ? 1 : 0) - (a.wake ? 1 : 0)) || (a.at - b.at) || (a.token < b.token ? -1 : a.token > b.token ? 1 : 0);
-function liveTickets() {
+function liveTickets({ pending = true } = {}) {
   const dir = ticketsDir();
   let names = [];
-  try { names = fs.readdirSync(dir).filter((n) => n.endsWith('.json')); } catch { return []; }
+  try { names = fs.readdirSync(dir).filter((n) => n.endsWith('.json')); } catch { /* no process tickets */ }
   const out = [];
   for (const n of names) {
     const f = path.join(dir, n);
@@ -68,10 +68,44 @@ function liveTickets() {
     }
     out.push(t);
   }
+  // One compact snapshot, never a scan of the job records under the pick lock.
+  if (pending) out.push(...require('./scheduler').waiting().filter(t => !t.folderPos && !t.deferred));
   return out.sort(before);
 }
 
+function codexFull(registry, load) {
+  return registry.reduce((n, a) => n + (providerOf(a) === 'codex' ? load.get(a.name) || 0 : 0), 0) >= 4;
+}
+
+// Called only when no eligible, ready account has a free slot. If any is below
+// its maximum, weekly pacing is what kept that slot closed.
+function capacityWait(ready, load, max) {
+  return ready.some(a => (load.get(a.name) || 0) < store.maxJobsOf(a, max)) ? 'pacing' : 'worker';
+}
+
+// Used both to plan launches and to leave capacity for earlier tickets at the final pick.
+function ticketAccount(t, pool, { load, parked, cache, now, max }) {
+  const allowed = pool.filter(x => !Array.isArray(t.accepts) || t.accepts.includes(x.name));
+  const free = t.pinned
+    ? allowed.filter(x => [].concat(t.pinned).includes(x.name) && (load.get(x.name) || 0) < store.maxJobsOf(x, max))
+    : openAccounts(allowed, { load, cache, now, max }).open;
+  return free.find(x => x.name === t.preferred) || pickOrder(free, { load, parked, cache, now })[0]?.x;
+}
+
 const hhmm = (sec) => new Date(sec * 1000).toLocaleString([], { weekday: 'short', hour: '2-digit', minute: '2-digit' });
+
+// Shared by the start acknowledgement and by each fresh pick while the job waits.
+function pinWaitReason(selector, matches, now, codeJob) {
+  const enabled = matches.filter(x => store.acceptsJobs(x) && (!codeJob || store.acceptsWriteJobs(x)));
+  if (enabled.some(x => store.isReady(x, now))) return '';
+  const resets = enabled.filter(x => !x.needsLogin && x.blockedUntil > now).map(x => x.blockedUntil);
+  let reason = 'unavailable';
+  if (resets.length) reason = 'limited until ' + new Date(Math.min(...resets) * 1000).toISOString();
+  else if (enabled.some(x => x.needsLogin)) reason = 'signed out';
+  else if (matches.some(x => !store.acceptsJobs(x))) reason = 'paused';
+  else if (codeJob && matches.some(x => !store.acceptsWriteJobs(x))) reason = 'code jobs off';
+  return `waiting for ${selector} — ${reason}`;
+}
 
 function splitArgs(str) {
   return (str.match(/"[^"]*"|'[^']*'|\S+/g) || []).map((s) => s.replace(/^(["'])(.*)\1$/, '$2'));
@@ -91,7 +125,7 @@ function sleep(ms, signal) {
 async function runOnce(acct, opts, onEvent, setChild) {
   const backend = backendFor(acct);
   if (backend.preflight) {
-    const pf = await backend.preflight(acct, { cwd: opts.cwd, sandbox: opts.sandbox || null });
+    const pf = await backend.preflight(acct, { cwd: opts.cwd, sandbox: opts.sandbox || null, sealed: opts.sealed });
     if (onEvent.preflight) onEvent.preflight(acct, pf);
     if (!pf.ok) return { kind: 'error', code: pf.code || 'preflight_failed', sid: opts.sessionId, text: pf.text };
   }
@@ -99,16 +133,20 @@ async function runOnce(acct, opts, onEvent, setChild) {
 }
 
 // sandbox: a write-capable Codex run's sandbox ({ write, readOnly, network }; see backends/codex.js); other backends ignore it.
-function spawnRun(backend, acct, { prompt, cwd, sessionId, workerConfig, recoveryPaths, stopFile, noTools = false, extraArgs, allowedTools = [], deniedTools = [], appendSystemPrompt = '', permissionMode, model, effort, hidePaths = [], isolated = false, sandbox = null }, onEvent, setChild) {
+function spawnRun(backend, acct, { prompt, cwd, sessionId, workerConfig, recoveryPaths, stopFile, noTools = false, extraArgs, allowedTools = [], deniedTools = [], appendSystemPrompt = '', permissionMode, model, effort, hidePaths = [], isolated = false, sealed = false, web = false, sandbox = null }, onEvent, setChild) {
   return new Promise((resolve, reject) => {
-    backend.prepare(acct);
-    const context = backend.workerContext?.(acct, workerConfig, cwd);
+    // A fast resume can append a turn as soon as the CLI starts. Take the boundary before spawning it.
+    const start = backend.rolloutStart?.(acct, sessionId);
+    if (start) onEvent.rolloutStart?.(start);
+    // Sealed runs must not copy or resolve user settings, hooks or project MCP servers.
+    if (!sealed) backend.prepare(acct);
+    const context = sealed ? { configDir: acct.configDir } : backend.workerContext?.(acct, workerConfig, cwd);
     let child;
     try {
-      const args = backend.buildArgs({ context, recoveryPaths, stopFile, noTools, sessionId, model, effort, permissionMode, allowedTools, deniedTools, appendSystemPrompt, extraArgs, cwd, hidePaths, isolated, sandbox });
+      const args = backend.buildArgs({ context, recoveryPaths, stopFile, noTools, sessionId, model, effort, permissionMode, allowedTools, deniedTools, appendSystemPrompt, extraArgs, cwd, hidePaths, isolated, sealed, web, sandbox });
       // an isolated job: the backend's own switches for it (Claude: auto memory off), if it has any
       const isoEnv = isolated && typeof backend.isolatedEnv === 'function' ? backend.isolatedEnv() : {};
-      child = backend.spawn(args, { cwd: cwd || undefined, env: backend.env(acct, { RELAY_TAKEOVER: '1', ...isoEnv }), stdio: ['pipe', 'pipe', 'pipe'], group: true });
+      child = backend.spawn(args, { cwd: cwd || undefined, env: backend.env(acct, { RELAY_TAKEOVER: '1', ...isoEnv }), stdio: ['pipe', 'pipe', 'pipe'], group: true }, workerConfig);
     } catch (e) {
       context?.cleanup?.();
       return reject(e);
@@ -127,7 +165,6 @@ function spawnRun(backend, acct, { prompt, cwd, sessionId, workerConfig, recover
     let early = null; // a backend's early check found the run is not sandboxed as required: it was stopped
     // Backends that can check a running session's sandbox (Codex: the rollout's turn_context, written when the turn
     // starts) are checked as soon as the session is known, and the run is stopped at once if it is wrong.
-    const before = backend.verifyRun && sessionId ? (backend.verifyRun(acct, sessionId, { sandbox }).turns || 0) : 0;
     let watching = false;
     const watch = (id) => {
       watching = true;
@@ -135,8 +172,8 @@ function spawnRun(backend, acct, { prompt, cwd, sessionId, workerConfig, recover
       const tick = () => {
         if (closed) return;
         let v = null;
-        try { v = backend.verifyRun(acct, id, { sinceTurns: before, sandbox }); } catch { v = null; }
-        if (v && v.turns > before) {
+        try { v = backend.verifyRun(acct, id, { start, sandbox, sealed, cwd }); } catch { v = null; }
+        if (v && v.status !== 'unverifiable') {
           if (v.status === 'violation') { early = v; backend.killTree(child); }
           return;
         }
@@ -259,19 +296,33 @@ class Engine extends EventEmitter {
       activeHere.delete(this); // a failover: the account this run leaves must not count against the others
       const now = store.nowSec();
       const registry = store.load();
+      for (const [name, failure] of this.pinFailures || []) {
+        if (failure.retryAt <= Date.now()) this.pinFailures.delete(name);
+      }
       const accounts = registry.filter((x) => this._accepts(x));
-      const load = activeRuns();
+      const load = activeRuns(registry);
       const max = this.maxPerAccount;
       const ready = accounts.filter((x) => store.isReady(x, now));
       const openIn = (list, l) => (max == null ? list : openAccounts(list, { load: l, cache, now, max }).open);
-      // A pinned account (the caller's `account`) that is ready: only it, under its own maximum.
-      const pinnedReady = !!this.pinned && preferred === this.pinned && ready.some((x) => x.name === this.pinned);
-      // an account's own maximum (maxJobs), else the global one
-      const maxOf = (name) => store.maxJobsOf(accounts.find((x) => x.name === name) || store.get(name), max);
-      const pinnedRoom = (l) => max == null || (l.get(this.pinned) || 0) < maxOf(this.pinned);
-      // written into this run's ticket: the accounts it may use (the queue only counts the ready ones of them)
-      this.accepts = pinnedReady ? [this.pinned] : accounts.map((x) => x.name);
-      this.pinnedWait = pinnedReady ? this.pinned : null;
+      const matches = this._pinMatches(registry);
+      const pins = matches.filter(x => ready.includes(x));
+      const strict = this.strictPin;
+      const usePins = strict || pins.length > 0;
+      const pinOpen = counts => pins.filter(x => max == null || (counts.get(x.name) || 0) < store.maxJobsOf(x, max));
+      this.accepts = (usePins ? matches.filter(x => this._accepts(x)) : accounts).map(x => x.name);
+      this.pinnedWait = usePins ? this.accepts : null;
+      this.pinReason = null;
+      this.capacityWait = 'worker';
+      this.pinFull = strict && pins.length > 0; // ready but full: a run already on it holds instead of reporting
+      if (strict) {
+        this.pinReason = pins.length ? `waiting for ${this.pinned} — full`
+          : pinWaitReason(this.pinned, matches, now, this.codeJob) || `waiting for ${this.pinned} — unavailable`;
+        if (!pins.length) {
+          const failure = matches.map(x => this.pinFailures?.get(x.name)).find(Boolean);
+          if (failure) this.pinReason = `waiting for ${this.pinned} — ${failure.reason}`;
+          return this._wait(0);
+        }
+      }
       const workers = registry.filter((x) => providerOf(x) === this.provider && store.isWorker(x) && !x.needsLogin);
       // nothing this run may use, only because every worker of its provider is paused (not a run already on one)
       this.allPaused = max != null && !accounts.length && workers.length > 0 && workers.every((x) => !store.acceptsJobs(x));
@@ -287,11 +338,12 @@ class Engine extends EventEmitter {
         return this._wait(0);
       }
       // All leaders reserve from the same four Codex slots under this pick lock.
-      const codexFull = (counts) => this.provider === 'codex' && max != null &&
-        registry.reduce((total, account) => total + (providerOf(account) === 'codex' ? counts.get(account.name) || 0 : 0), 0) >= 4;
-      if (codexFull(load)) return this._wait(0);
+      if (this.provider === 'codex' && max != null && codexFull(registry, load)) return this._wait(0);
       let open = openIn(ready, load);
-      if (pinnedReady ? !pinnedRoom(load) : ready.length && !open.length) return this._wait(0);
+      if (usePins ? !pinOpen(load).length : ready.length && !open.length) {
+        if (!usePins) this.capacityWait = capacityWait(ready, load, max);
+        return this._wait(0);
+      }
       // The fair queue: the waiting jobs that rank before this one take the free slots first, each one the slot the
       // normal order would give it among the accounts it accepts (a pinned one: its account), its load counted as it
       // takes it; this run may only use what is left, and sees the load those jobs will add.
@@ -302,22 +354,22 @@ class Engine extends EventEmitter {
           seen = new Map(load);
           const pool = registry.filter((y) => providerOf(y) === this.provider && store.acceptsJobs(y) && store.isReady(y, now));
           for (const t of ahead) {
-            let n = null;
-            if (t.pinned) { const px = pool.find((x) => x.name === t.pinned); n = px && (seen.get(t.pinned) || 0) < store.maxJobsOf(px, max) ? t.pinned : null; }
-            else {
-              const can = openIn(pool, seen).filter((x) => !Array.isArray(t.accepts) || t.accepts.includes(x.name));
-              n = can.length ? pickOrder(can, { load: seen, parked, cache, now })[0].x.name : null;
-            }
+            const n = ticketAccount(t, pool, { load: seen, parked, cache, now, max })?.name;
             if (n) seen.set(n, (seen.get(n) || 0) + 1);
           }
-          if (codexFull(seen)) return this._wait(ahead.length);
+          if (this.provider === 'codex' && codexFull(registry, seen)) return this._wait(ahead.length);
           open = openIn(ready, seen);
-          if (pinnedReady ? !pinnedRoom(seen) : !open.length) return this._wait(ahead.length);
+          if (usePins ? !pinOpen(seen).length : !open.length) {
+            if (!usePins) this.capacityWait = capacityWait(ready, seen, max);
+            return this._wait(ahead.length);
+          }
         }
       }
       let a = null;
-      if (pinnedReady) a = ready.find((x) => x.name === this.pinned);
-      else {
+      if (usePins) {
+        const free = pinOpen(seen);
+        a = free.find(x => x.name === preferred) || pickOrder(free, { load: seen, parked, cache, now })[0]?.x;
+      } else {
         a = (preferred && open.find((x) => x.name === preferred)) || null; // a resumed session's account, under its cap
         // A parked job's wake: its own account only while it is not WAKE_SLACK or more jobs (running + parked) busier
         // than the least loaded account it could go to; otherwise the session moves (core/sessions.js carries it).
@@ -344,10 +396,12 @@ class Engine extends EventEmitter {
   // waiting, and tries again after a short jittered pause. Any other error is the caller's.
   async _pickPatient(preferred) {
     if (this.provider === 'codex') await require('./codex-accounts').recheck();
+    let retryMs = PICK_RETRY_MS();
+    const parked = parkedLoad();
     for (;;) {
       const stats = {};
       try {
-        const a = this._pick(preferred, { stats, timeoutMs: PICK_LOCK_TRY_MS() });
+        const a = this._pick(preferred, { parked, stats, timeoutMs: PICK_LOCK_TRY_MS() });
         this._noteLock(stats, false);
         return a;
       } catch (e) {
@@ -359,7 +413,8 @@ class Engine extends EventEmitter {
           this.lockNotedAt = Date.now();
           this.emit('lockwait', { since: this.lockBusySince, waitedMs: Date.now() - this.lockBusySince });
         }
-        await sleep(PICK_RETRY_MS() * (1 + 2 * Math.random()), this.abort.signal);
+        await sleep(retryMs * (0.5 + Math.random()), this.abort.signal);
+        retryMs = Math.min(10000, retryMs * 2);
         if (this.stopped) return BUSY;
       }
     }
@@ -396,15 +451,17 @@ class Engine extends EventEmitter {
   enqueue() {
     if (this.maxPerAccount == null || this.running) return;
     const now = store.nowSec();
-    const accounts = store.load().filter((x) => this._accepts(x));
-    const pinnedReady = !!this.pinned && this.account === this.pinned && accounts.some((x) => x.name === this.pinned && store.isReady(x, now));
-    this.accepts = pinnedReady ? [this.pinned] : accounts.map((x) => x.name);
-    this.pinnedWait = pinnedReady ? this.pinned : null;
+    const registry = store.load();
+    const accounts = registry.filter(x => this._accepts(x));
+    const pins = this._pinMatches(registry).filter(x => accounts.includes(x));
+    const usePins = this.pinned && (!this.accountFallback || pins.some(x => store.isReady(x, now)));
+    this.accepts = (usePins ? pins : accounts).map(x => x.name);
+    this.pinnedWait = usePins ? this.accepts : null;
     this._ensureTicket();
   }
   // This run's ticket (taken once, kept fresh by a timer until it is dropped).
   _ensureTicket() {
-    if (!this.ticket) this.ticket = { pid: process.pid, token: newToken(), priority: this.priority, wake: !!this.wakeAffinity, provider: this.provider, at: Date.now() };
+    if (!this.ticket) this.ticket = { pid: process.pid, token: newToken(), preferred: this.dispatchAccount, priority: this.priority, wake: !!this.wakeAffinity, provider: this.provider, at: this.queuedAt || Date.now() };
     try { fs.mkdirSync(ticketsDir(), { recursive: true }); } catch { /* without a ticket it still waits, only without its place */ }
     this._beatTicket();
     if (!this.ticketTimer) {
@@ -417,7 +474,9 @@ class Engine extends EventEmitter {
   _me() { return this.ticket || { priority: this.priority, wake: !!this.wakeAffinity, at: Date.now(), token: '~' }; }
   _aheadTickets() {
     const me = this._me();
-    return liveTickets().filter((t) => t.token !== me.token && t.provider === this.provider && before(t, me) < 0);
+    // A dispatched runner already holds a provisional place. Jobs still on disk cannot
+    // displace it (otherwise both could wait forever for the same slot).
+    return liveTickets({ pending: !this.queuedAt }).filter((t) => t.token !== me.token && t.provider === this.provider && before(t, me) < 0);
   }
   _ahead() { return this._aheadTickets().length; }
   // No slot for this run now: take or refresh its ticket, note its position, answer BUSY.
@@ -452,9 +511,19 @@ class Engine extends EventEmitter {
 
   // An account this run may use: the caller's filter, and the session's provider. While the session could not be
   // carried to another account (sessionHomes, until homeDeadline): only the accounts that already see it.
+  get strictPin() { return !!this.pinned && !this.accountFallback; }
+
+  _pinMatches(registry) {
+    return this.pinned ? store.matchingAccounts(registry, this.pinned).filter(x => providerOf(x) === this.provider) : [];
+  }
+
   _accepts(x) {
+    if (this.pinFailures?.has(x.name)) return false;
+    if (this.modelRejected?.has(x.name)) return false;
     if (this.authExcluded?.has(x.name)) return false;
     const homeOk = !this.sessionHomes || Date.now() >= (this.homeDeadline || 0) || this.sessionHomes.has(x.name);
+    // A login refresh can reveal a duplicate between turns. Only the job already on it may keep using it.
+    if (x.duplicateOf) return x.name === this.heldAccount && providerOf(x) === this.provider && homeOk;
     // Takeover sessions can use the desktop login independently of its worker switch. A run that already started on an
     // account keeps it for its later sends (handoff note, write phase, retry) after the account is paused: a pause only
     // stops new jobs, wakes and failovers going there.
@@ -463,6 +532,11 @@ class Engine extends EventEmitter {
     // one it already runs on).
     const codeOk = !this.codeJob || store.acceptsWriteJobs(x) || x.name === this.heldAccount;
     return eligible && codeOk && (!this.filter || this.filter(x)) && providerOf(x) === this.provider && homeOk;
+  }
+
+  _retryPin(name, reason) {
+    this.pinFailures ||= new Map();
+    this.pinFailures.set(name, { reason, retryAt: Date.now() + 60000 });
   }
 
   // Before a resume on `acct`: the backend makes the session resumable there (Claude: its transcript and session folder
@@ -485,7 +559,9 @@ class Engine extends EventEmitter {
     }
     if (r && r.code === 'copy_failed') {
       const holders = new Set((r.holders || []).map((d) => path.resolve(d)));
-      const homes = store.load().filter((x) => (!this.filter || this.filter(x)) && providerOf(x) === this.provider && x.configDir && holders.has(path.resolve(x.configDir))).map((x) => x.name);
+      const registry = store.load();
+      const candidates = this.strictPin ? this._pinMatches(registry) : registry;
+      const homes = candidates.filter((x) => (!this.filter || this.filter(x)) && providerOf(x) === this.provider && x.configDir && holders.has(path.resolve(x.configDir))).map((x) => x.name);
       if (homes.length && !homes.includes(acct.name)) {
         if (!this.homeDeadline) this.homeDeadline = Date.now() + sessionWaitSec() * 1000;
         if (Date.now() < this.homeDeadline) {
@@ -506,7 +582,7 @@ class Engine extends EventEmitter {
   // isolated: an isolated job (the backend turns off what would carry other sessions' knowledge in, e.g. auto memory).
   // noTools: every tool call is refused before it runs (Claude: a PreToolUse hook), with the tool list unchanged so the
   // session's prompt cache still matches (the handoff note turn).
-  async send({ prompt, cwd, permissionMode, workerConfig, recoveryPaths, checkTurn, noTools = false, extraArgs, allowedTools, deniedTools, appendSystemPrompt = '', hidePaths = [], isolated = false, sandbox = null, hidden = false }) {
+  async send({ prompt, cwd, permissionMode, workerConfig, recoveryPaths, checkTurn, noTools = false, extraArgs, allowedTools, deniedTools, appendSystemPrompt = '', hidePaths = [], isolated = false, sealed = false, web = false, sandbox = null, hidden = false }) {
     if (this.running) throw new Error('A task is already running');
     if (cwd && !fs.existsSync(cwd)) throw new Error(`Folder not found: ${cwd}`);
     if (permissionMode && !PERMISSION_MODES.includes(permissionMode)) throw new Error(`Unknown permission mode: ${permissionMode}`);
@@ -523,12 +599,13 @@ class Engine extends EventEmitter {
       const settings = store.loadSettings();
       const outcome = await this._loop({
         prompt, cwd, permissionMode, workerConfig, recoveryPaths, checkTurn, noTools,
-        extraArgs: splitArgs(extraArgs ?? settings.extraArgs ?? ''),
-        allowedTools: allowedTools ?? store.cleanAllowedTools(settings.allowedTools).rules,
+        extraArgs: sealed ? [] : splitArgs(extraArgs ?? settings.extraArgs ?? ''),
+        allowedTools: sealed ? [] : allowedTools ?? store.cleanAllowedTools(settings.allowedTools).rules,
         deniedTools: deniedTools ?? store.cleanAllowedTools(settings.deniedTools).rules,
-        appendSystemPrompt,
+        appendSystemPrompt: sealed ? '' : appendSystemPrompt,
         hidePaths,
-        isolated,
+        isolated: sealed || isolated,
+        sealed, web,
         sandbox,
       });
       activeHere.delete(this);
@@ -554,29 +631,34 @@ class Engine extends EventEmitter {
     }
   }
 
-  async _loop({ prompt, cwd, permissionMode, workerConfig, recoveryPaths, checkTurn, noTools = false, extraArgs, allowedTools, deniedTools, appendSystemPrompt, hidePaths = [], isolated = false, sandbox = null }) {
+  async _loop({ prompt, cwd, permissionMode, workerConfig, recoveryPaths, checkTurn, noTools = false, extraArgs, allowedTools, deniedTools, appendSystemPrompt, hidePaths = [], isolated = false, sealed = false, web = false, sandbox = null }) {
     const jobs = require('./jobs');
     let failures = this.jobId ? jobs.read(this.jobId)?.authFailures || [] : [];
-    this.authExcluded = new Set(failures.filter((f) => !f.signedOut).map((f) => f.account));
-    const authLimit = () => failures.length >= 3 || new Set(failures.map((f) => f.account)).size >= 2;
+    this.authExcluded = new Set((this.strictPin ? [] : failures).filter((f) => !f.signedOut).map((f) => f.account));
+    // A pinned job retries its own account after an auth error in the job environment, at most three times in all.
+    const authLimit = () => {
+      const counted = this.strictPin ? failures.filter(f => !f.signedOut) : failures;
+      return counted.length >= 3 || new Set(counted.map(f => f.account)).size >= 2;
+    };
     const authError = () => Object.assign(new Error(failures.at(-1)?.reason || 'Job authentication failed.'), { code: 'job_auth_env' });
     if (authLimit()) throw authError();
     let next = prompt;
-    let preferred = this.account;
+    let preferred = this.account || this.dispatchAccount;
     let busySince = 0;
     for (let attempt = 0; attempt < 200 && !this.stopped; attempt++) {
       const acct = await this._pickPatient(preferred);
       if (acct === BUSY && this.stopped) break;
       if (acct === BUSY) { // every ready worker already has its jobs: wait for one to come free
+        if (this.pinReason && this.reportPinWait && !(this.heldAccount && this.pinFull)) throw Object.assign(new Error(this.pinReason), { code: 'pin_wait' });
         if (!busySince) busySince = Date.now();
-        if (Date.now() - busySince > this.busyWaitSec * 1000) throw Object.assign(new Error('Every worker is busy with other jobs.'), { code: 'workers_busy' });
-        const waitingFor = this.allPaused ? 'paused' : this.allNoCode ? 'nocode' : 'worker';
-        if (this.waitingFor !== waitingFor || this.queuePos !== this.shownPos) { this.shownPos = this.queuePos; this._state('waiting', { waitingUntil: null, waitingFor }); }
+        if (!this.pinReason && Date.now() - busySince > this.busyWaitSec * 1000) throw Object.assign(new Error('Every worker is busy with other jobs.'), { code: 'workers_busy' });
+        const waitingFor = this.allPaused ? 'paused' : this.allNoCode ? 'nocode' : this.capacityWait;
+        if (this.waitingFor !== waitingFor || this.queuePos !== this.shownPos || this.pinReason !== this.shownPinReason) { this.shownPinReason = this.pinReason; this.shownPos = this.queuePos; this._state('waiting', { waitingUntil: null, waitingFor }); }
         await sleep(this.busyPollMs + Math.random() * 500, this.abort.signal);
         attempt--; // waiting for a free worker is not an account switch
         continue;
       }
-      if (['worker', 'paused', 'nocode'].includes(this.waitingFor)) { busySince = 0; this._state('running', { waitingFor: null }); }
+      if (['worker', 'pacing', 'paused', 'nocode'].includes(this.waitingFor)) { busySince = 0; this._state('running', { waitingFor: null }); }
       if (!acct) {
         let wake = this._limitWake();
         if (!wake && this.authExcluded.size) throw authError();
@@ -622,10 +704,10 @@ class Engine extends EventEmitter {
 
       if (this.prepare) await this.prepare(acct, this.sessionId);
       if (this._carry(acct, backend, cwd) === 'wait') { attempt--; continue; }
-      // Which model: the one asked for explicitly, else (worker runs only) the account's own default, else
-      // whatever Claude Code defaults to. A takeover never applies a worker's default: it continues someone
-      // else's session and should not silently switch its model. The effort is only ever the one asked for.
-      const model = this.model || (this.useAccountModel ? acct.model : '') || '';
+      // Resolve worker defaults on every pick, including failover. A takeover continues someone else's session
+      // and leaves its model and effort alone.
+      const model = this.model || (this.useAccountDefaults ? acct.model : '') || '';
+      this.effortUsed = this.effort || (this.useAccountDefaults ? store.effortOf(acct) : '');
       const ctx = { model }; // per-run parsing state (the stream may not name the model)
       const messageIds = new Set();
       const onEvent = (ev, be) => {
@@ -656,13 +738,14 @@ class Engine extends EventEmitter {
       };
       const runEvent = (ev, be) => { onEvent(ev, be); arm(); };
       runEvent.preflight = onEvent.preflight;
+      runEvent.rolloutStart = (start) => this.emit('rolloutStart', start);
       let out;
       let fired = false;
       try {
         arm(); // already at the cap when it starts (a resumed session): stop after its first tool round
         out = await runOnce(
           acct,
-          { prompt: next, cwd, sessionId: this.sessionId, workerConfig, recoveryPaths, stopFile, noTools, extraArgs, allowedTools, deniedTools, appendSystemPrompt, permissionMode, model, effort: this.effort || '', hidePaths, isolated, sandbox },
+          { prompt: next, cwd, sessionId: this.sessionId, workerConfig, recoveryPaths, stopFile, noTools, extraArgs, allowedTools, deniedTools, appendSystemPrompt, permissionMode, model, effort: this.effortUsed, hidePaths, isolated, sealed, web, sandbox },
           runEvent,
           (c) => { this.child = c; if (c && c.pid) this.emit('child', c.pid); }, // the model client's pid: core/localcompute.js
         );
@@ -676,6 +759,16 @@ class Engine extends EventEmitter {
       if (fired && out.kind === 'done' && this.sessionId && (out.result?.terminal_reason === 'hook_stopped' || out.result?.stop_reason === 'tool_use')) return 'turn_limit';
 
       if (out.kind === 'done') return;
+      // only a plain error: a limit or sign-out keeps its own handling below
+      if (out.kind === 'error' && this.model && /model(?:_not_found|[^\n]{0,180}(?:not found|(?:does|might|may) not exist|no access|not have access|not supported|not available))|(?:no access|not have access) to (?:the |this )?model/i.test(out.text || '')) {
+        const error = new Error(`account ${acct.name} has no access to model ${model}`);
+        // the same account and model would be refused again: a pinned job without fallback fails here
+        if (this.accountFallback) {
+          (this.modelRejected ||= new Set()).add(acct.name);
+          if (store.load().some(x => this._accepts(x) && store.isReady(x))) continue;
+        }
+        throw Object.assign(error, { code: 'model_access' });
+      }
       // The CLI did not find the session although it was carried (or another copy was written meanwhile): carry it
       // again and retry once; if that is not possible, _carry throws session_missing.
       if (out.kind === 'error' && out.code === 'session_missing' && this.sessionId && !this.missingRetried) {
@@ -709,7 +802,10 @@ class Engine extends EventEmitter {
           }
           if (authLimit()) throw authError();
           if (!signedOut) {
-            this.authExcluded.add(acct.name);
+            if (this.strictPin) {
+              this._retryPin(acct.name, reason);
+              attempt--;
+            } else this.authExcluded.add(acct.name);
             this._push({ kind: 'notice', level: 'warn', code: 'job_auth_env', text: reason });
             continue;
           }
@@ -771,7 +867,8 @@ function pickOrder(accounts, { load = activeRuns(), parked = parkedLoad(), cache
 // takes a job, one, when every other ready worker is at its own cap). Unknown usage: 2 (never above max).
 const WEEK_FULL = 95;
 const DAY = 86400;
-function dailyCap(u, now, max = 3) {
+function dailyCap(u, now, max = 3, weeklyPacing = true) {
+  if (!weeklyPacing) return { cap: max, max, spare: null };
   let pct = Number(u?.week?.pct);
   const raw = Number(u?.week?.resetsAt);
   const reset = weeklyReset(u, now);
@@ -786,7 +883,7 @@ function dailyCap(u, now, max = 3) {
 // (an account with a full week that may take one job because every other one is at its cap). `max`: the global
 // maximum (Settings' jobsPerWorker); an account with its own maxJobs uses that instead (store.maxJobsOf).
 function workerCaps(accounts, { load = activeRuns(), cache = usageCache(), now = store.nowSec(), max = 3 } = {}) {
-  const caps = new Map(accounts.map((x) => [x.name, dailyCap(cache[x.name]?.data || null, now, store.maxJobsOf(x, max))]));
+  const caps = new Map(accounts.map((x) => [x.name, dailyCap(cache[x.name]?.data || null, now, store.maxJobsOf(x, max), store.weeklyPacing(x))]));
   const full = new Map(accounts.map((x) => [x.name, (load.get(x.name) || 0) >= caps.get(x.name).cap]));
   for (const x of accounts) {
     const c = caps.get(x.name);
@@ -813,12 +910,16 @@ function parkedLoad() {
 
 // How many Relay runs use each account right now: the live run files of every process (each Claude window's Relay
 // tool writes one per job) plus this process's own engines (counted once: its own run files are skipped).
-function activeRuns() {
+function activeRuns(registry = [], runs = memory.listRuns({ includeQueued: false })) {
   const count = new Map();
   const add = (name) => name && count.set(name, (count.get(name) || 0) + 1);
-  for (const r of memory.listRuns()) if (r.pid !== process.pid) add(r.account);
+  for (const r of runs) if (r.pid !== process.pid) add(r.account);
   for (const name of activeHere.values()) add(name);
+  // Reserve those slots against the shared login while the duplicate's jobs finish in place.
+  for (const a of registry) {
+    if (a.duplicateOf && count.has(a.name)) count.set(a.duplicateOf, (count.get(a.duplicateOf) || 0) + count.get(a.name));
+  }
   return count;
 }
 
-module.exports = { Engine, splitArgs, PERMISSION_MODES, CONTINUE_PROMPT, pickOrder, weeklyReset, activeRuns, parkedLoad, WAKE_SLACK, SESSION_HOT, dailyCap, workerCaps, openAccounts, WEEK_FULL, liveTickets, ticketsDir };
+module.exports = { Engine, pinWaitReason, capacityWait, splitArgs, PERMISSION_MODES, CONTINUE_PROMPT, pickOrder, weeklyReset, activeRuns, parkedLoad, WAKE_SLACK, SESSION_HOT, dailyCap, workerCaps, openAccounts, WEEK_FULL, liveTickets, ticketsDir, before, codexFull, ticketAccount };

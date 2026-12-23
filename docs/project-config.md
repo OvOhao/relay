@@ -47,6 +47,17 @@ list selects none from that source. For example:
 Relay checks the lists against the selected account before each Claude launch, including retries and handoffs.
 A malformed list or unknown name produces an error. Concurrent jobs use their own launch settings.
 
+### `worker_git_snapshot`
+
+```json
+"worker_git_snapshot": true
+```
+
+`true` or `false`. Relay starts Claude workers without Claude Code's startup `git status` and its commit and pull request
+instructions. `true` brings them back for this project, `false` keeps them off. The field wins over the
+[`workerGitSnapshot`](settings.md#workergitsnapshot-file-only-default-false) setting. Isolated and sealed jobs never get the
+snapshot, and Codex is not affected.
+
 ### Global Claude rules
 
 Relay synchronizes the hub’s `CLAUDE.md` to `$CLAUDE_CONFIG_DIR/CLAUDE.md` by content. A cwd below the home
@@ -531,6 +542,17 @@ starts or ends; the 240 minutes become a 12-hour fallback.
 
 ## Related request parameters
 
+Use `sealed: true` on `relay_start` or `relay_run` to limit local inputs to the supplied task and files in `cwd`. It implies `isolated` and `read_only`. Start a new thread or continue a sealed one. Web tools are off by default. Sealed jobs cannot use MCP servers, shell networking or watch commands. Relay rejects `scope`, `write_paths` and requests to enable `network`. It can still save the final report with `output_file`. The usual `hide_paths` and `isolated_hide_paths` restrictions apply.
+
+Sealed jobs skip task presets, project rules and extra allowed commands, including health checks. Claude runs in [restricted mode](https://code.claude.com/docs/en/cli-reference) with Read, Glob and Grep. Its file tools can also read the current session’s own saved tool outputs. Codex uses a read-only profile with access limited to the job folder, the CLI executable and minimal system support.
+
+Add `web: true` only to a sealed job to allow public sources. [Paper reviews](review-loops.md#paper-inputs) do this automatically. Each new request must opt in. A resumed thread retains its earlier conversation, so use a fresh thread for a review independent of earlier web results.
+
+- Claude gains only WebSearch and WebFetch. [Claude Code permission rules](https://code.claude.com/docs/en/permissions#webfetch) match hostnames. Relay also uses a [PreToolUse hook](https://code.claude.com/docs/en/hooks#pretooluse) to check the requested URL before WebFetch runs. It requires HTTP or HTTPS and a dotted domain name, rejects credentials, IP literals, local names and `file:` URLs, and refuses failed lookups or any nonpublic DNS answer. These checks cover the initial request. Relay cannot pin the connection to the checked address, inspect redirects inside the tool or enforce how hosted search resolves names.
+- Codex uses its [hosted web search](https://developers.openai.com/codex/config-reference/) with `web_search="live"`. The read-only profile still sets `network={enabled=false}` for commands. Relay checks the profile before and during the run.
+
+Queries and URLs leave the machine. The review instructions govern what to search for and cite. Relay cannot guarantee that a query contains no private material. Leave web off for work requiring that guarantee.
+
 These are per job (`relay_run` / `relay_start`), not in the file:
 
 | Parameter | Effect |
@@ -539,4 +561,4 @@ These are per job (`relay_run` / `relay_start`), not in the file:
 | `read_only: true` | Claude: permission mode `default` with `Edit`, `Write`, `MultiEdit` and `NotebookEdit` denied (not `plan`, whose harness prompts push Explore agents and ExitPlanMode), and the worker is told the job is read-only, shell commands included. Checked live (Claude Code 2.1.321, haiku): `Write` and an unapproved `touch` are refused; a command Settings allows (e.g. `Bash(python3 *)`) can still write (it did when the task explicitly asked; under plan mode the worker refused by itself, and with the read-only instruction it refuses the same way). So Relay also compares the folder before and after the job: a change while no other job that may write ran in the folder flags the job **READ_ONLY_VIOLATED** (listed, kept in `readOnlyChanges`; nothing reverted). In `default` mode a headless worker cannot get an approval, so on **every** account alike (the leader taking jobs included: Relay builds the same arguments) reading files outside `cwd`, writing anywhere (also `/tmp`), and shell commands that are neither read-only to Claude Code nor allowed are refused; the worker is told so. The project's `health_checks` commands are added as exact `Bash(<cmd>)` allow rules for these jobs (and for `write_paths` jobs, also `default` mode). Codex: its read-only profile and guard. |
 | `hide_paths: [...]` | Paths (relative to `cwd`) the worker may not read. Claude: `Read(//abs/...)` deny rules for its file tools **and** Claude Code's bash sandbox with those paths in `filesystem.denyRead` (deny rules alone do not stop shell commands: a live probe's `grep -r TOKEN .` printed hidden files). In that sandbox, HTTP(S) works through its proxy, but `ssh` and other direct connections do not, and files can only be written inside `cwd`; it fails closed if the sandbox is unavailable. `isolated` jobs get the same for Relay's ledgers and job reports. Codex: deny entries in its sandbox profile. Tool calls that touch hidden paths anyway flag the job `ISOLATION BREACH` (a path named only to exclude it from a search, e.g. `--exclude-dir=x`, does not count). |
 | `output_file`, `overwrite` | Relay writes the final report to this file (inside `cwd`, atomically), also for read-only and Codex jobs. If the file appeared during the job because the job's **own** edit tool calls (`Write` / `Edit` / …) wrote it, Relay keeps the worker's file and saves its report as `<name>.relay-report.md` next to it (`reviews/g2.md` → `reviews/g2.relay-report.md`), says so in the report (`relayReport` in the job record), and the post checks run on both. If anyone else created it (a shell command, another job), the job is flagged `OUTPUT_NOT_SAVED` as before. |
-| `write_paths: [...]` | The only paths the worker may change (Claude: permission mode `default` with `Edit`/`Write` allow rules). Checked live: `Write`/`Edit` outside them and shell redirections (`echo x > f`) are refused, but a shell command Settings allows (e.g. `Bash(python3 *)`) can still write anywhere; that is not prevented, only caught: any change elsewhere fails the job (`WRITE_PATHS_VIOLATED`) with the list of files, nothing reverted. While other jobs write in the same folder at the same time, only changes Relay can attribute to this job count ([Which changes are a job's own](#which-changes-are-a-jobs-own)). Not for Codex. |
+| `write_paths: [...]` | The only paths the worker may change (Claude: permission mode `default` with `Edit`/`Write` allow rules). Checked live: `Write`/`Edit` outside them and shell redirections (`echo x > f`) are refused, but a shell command Settings allows (e.g. `Bash(python3 *)`) can still write anywhere; that is not prevented, only caught: any change elsewhere fails the job (`WRITE_PATHS_VIOLATED`) with the list of files, nothing reverted. While other jobs write in the same folder at the same time, only changes Relay can attribute to this job count ([Which changes are a job's own](#which-changes-are-a-jobs-own)). Codex: its sandbox makes only these folders writable, and the same check runs afterwards ([write-capable Codex jobs](codex-pipeline.md#write-capable-codex-jobs)). |

@@ -19,6 +19,105 @@ function home() {
   return root;
 }
 
+const sample = fs.readFileSync(path.join(__dirname, 'fixtures', 'usage-2026-12.txt'), 'utf8');
+const sampleAt = Date.UTC(2026, 11, 18, 12, 30); // 23:30 in Guadalcanal
+
+test('December /usage reads both account windows, elapsed time and time-zone resets', () => {
+  const usage = require(`${SRC}/core/usage`);
+  const data = usage.parseUsage(sample, sampleAt);
+  assert.deepEqual(data.session, {
+    label: 'Current session', pct: 9, elapsedMin: 80, windowMin: 300,
+    resetsText: 'Dec 19 at 3:10am (Pacific/Guadalcanal)', resetsAt: Date.UTC(2026, 11, 18, 16, 10) / 1000,
+  });
+  assert.deepEqual(data.week, {
+    label: 'Current week (all models)', pct: 12, day: 2, windowDays: 7,
+    resetsText: 'Dec 24 at 9am (Pacific/Guadalcanal)', resetsAt: Date.UTC(2026, 11, 23, 22) / 1000,
+  });
+  assert.deepEqual(data.others.map(r => [r.label, r.pct]), [['Current week (Fable)', 0]]);
+  assert.doesNotMatch(usage.describe({ data }), /Fable/);
+  assert.equal(usage.weekStartMs({ data }), Date.UTC(2026, 11, 16, 22));
+});
+
+test('old /usage, arbitrary intervening details, and optional resets', () => {
+  const { parseUsage } = require(`${SRC}/core/usage`);
+  const old = parseUsage('Current session: 2% used · resets 5pm (UTC)\r\nCurrent week (all models): 20% used - resets Dec 21, 4pm (UTC)', sampleAt);
+  assert.deepEqual(old.session, { label: 'Current session', pct: 2, resetsText: '5pm (UTC)', resetsAt: Date.UTC(2026, 11, 18, 17) / 1000 });
+  assert.equal(old.week.resetsAt, Date.UTC(2026, 11, 21, 16) / 1000);
+  const data = parseUsage([
+    'Current week (Opus): 0.5% used',
+    'Current session: 6% used · today · 35m of 5h · extra · resets 4pm (UTC)',
+    'Current week (all models): 27% used • day 3 of 7 · extra',
+  ].join('\n'), sampleAt);
+  assert.equal(data.session.elapsedMin, 35);
+  assert.equal(data.session.resetsAt, Date.UTC(2026, 11, 18, 16) / 1000);
+  assert.deepEqual(data.week, { label: 'Current week (all models)', pct: 27, day: 3, windowDays: 7, resetsText: '', resetsAt: null });
+  assert.deepEqual(data.others, [{ label: 'Current week (Opus)', pct: 0.5, resetsAt: null, resetsText: '' }]);
+  assert.match(require(`${SRC}/core/usage`).describe({ data }), /week 27% used, Opus week 0\.5% used/);
+});
+
+test('model weeks alone supply neither a cap nor a reset and cannot lift a limit', async t => {
+  const root = home();
+  const usage = require(`${SRC}/core/usage`);
+  const store = require(`${SRC}/core/store`);
+  const { dailyCap } = require(`${SRC}/core/engine`);
+  const models = ['Fable', 'Opus', 'Sonnet'];
+  const data = usage.parseUsage(models.map(m => `Current week (${m}): 100% used · resets 4pm (UTC)`).join('\n'), sampleAt);
+  assert.equal(data.week, null);
+  assert.equal(data.session, null);
+  assert.deepEqual(data.others.map(r => r.label), models.map(m => `Current week (${m})`));
+  assert.equal(dailyCap(data, sampleAt / 1000).unknown, true);
+  assert.equal(usage.weekStartMs({ data }), null);
+  assert.match(usage.describe({ data }), /usage unknown/);
+
+  t.mock.method(store, 'nowSec', () => sampleAt / 1000);
+  store.save([store.newAccount('a', path.join(root, 'a'))]);
+  const backend = require(`${SRC}/core/backends/claude`);
+  let reading = usage.parseUsage(sample.replace('9% used', '100% used'), sampleAt);
+  t.mock.method(backend, 'readUsage', async () => ({ data: reading }));
+  await usage.refresh('a');
+  assert.equal(store.get('a').blockedUntil, reading.session.resetsAt);
+  assert.equal(store.get('a').blockedReason, 'five_hour');
+  reading = data;
+  await usage.refresh('a', { recheck: true });
+  assert.equal(store.get('a').blockedReason, 'five_hour');
+  reading = usage.parseUsage(sample.replace('12% used', '99% used'), sampleAt);
+  await usage.refresh('a', { recheck: true });
+  assert.equal(store.get('a').blockedUntil, reading.week.resetsAt);
+  assert.equal(store.get('a').blockedReason, 'seven_day');
+});
+
+test('discard mislabelled cache entries before scheduling, status and even a failed refresh', async t => {
+  const root = home();
+  const usage = require(`${SRC}/core/usage`);
+  const store = require(`${SRC}/core/store`);
+  const { pickOrder, workerCaps } = require(`${SRC}/core/engine`);
+  t.mock.method(store, 'nowSec', () => sampleAt / 1000);
+  const accounts = ['broken', 'valid', 'cx'].map(n => store.newAccount(n, path.join(root, n), n + '@x.com'));
+  accounts[2].provider = 'codex';
+  store.save(accounts);
+  store.saveSettings({ jobsPerWorker: 3 });
+  const data = usage.parseUsage(sample, sampleAt);
+  const entry = { at: Date.now(), okAt: Date.now(), data };
+  fs.writeFileSync(path.join(process.env.RELAY_HOME, 'usage.json'), JSON.stringify({
+    broken: { ...entry, data: { session: null, week: data.others[0], others: [] } },
+    valid: entry,
+    cx: { ...entry, data: { week: { label: 'Current week', pct: 0, windowMins: 10080 } } },
+  }));
+  assert.deepEqual(usage.stale(60000), ['broken']);
+  assert.equal(usage.readCache().broken, undefined);
+  const caps = workerCaps(accounts);
+  assert.equal(caps.get('broken').unknown, true);
+  assert.equal(caps.get('valid').cap, 3);
+  assert.equal(caps.get('valid').spare.toFixed(1), '16.3');
+  assert.equal(pickOrder(accounts)[0].x.name, 'valid');
+  const text = require(`${SRC}/core/workers`).statusText();
+  assert.match(text, /broken@x.com .*usage unknown .*usage unknown → cap 2/);
+  assert.match(text, /valid@x.com .*5h window 9% used, week 12% used, resets .*daily spare 16\.3%\/day → cap 3 .*next in line/);
+  t.mock.method(require(`${SRC}/core/backends/claude`), 'readUsage', async () => ({ error: 'timeout', timedOut: true }));
+  assert.equal((await usage.refresh('broken')).data, null);
+  assert.deepEqual(usage.readCache().valid, entry);
+});
+
 test('describe: numbers, numbers after a failed try, and no numbers at all', () => {
   home();
   const { describe } = require(`${SRC}/core/usage`);

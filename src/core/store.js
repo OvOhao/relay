@@ -29,6 +29,10 @@ function isCodexArea(dir) {
 }
 const ownsConfigDir = (dir) => !isCodexArea(dir) && accountRoots().some((r) => path.resolve(dir).startsWith(path.resolve(r) + path.sep));
 const accountsFile = () => path.join(home(), 'accounts.json');
+const removedFile = () => path.join(home(), 'removed-accounts.json');
+const folderKey = dir => path.resolve(dir).toLowerCase();
+const removedAccounts = () => readJson(removedFile(), []);
+const removedFolders = () => new Set(removedAccounts().map(a => a.dir));
 const settingsFile = () => path.join(home(), 'settings.json');
 const nowSec = () => Date.now() / 1000;
 
@@ -65,7 +69,45 @@ function mutate(file, fallback, change) {
   });
 }
 
-const load = () => readJson(accountsFile(), []);
+const claudeLogin = a => (a.provider || 'claude') === 'claude' ? String(a.email || '').trim().toLowerCase() : '';
+// Array order is registration order. Prefer Relay's own folder over an older imported folder, but never
+// bypass a desktop leader's opt-out via a second registration. Recompute after every login/email change.
+function preferredLogins(accounts) {
+  const preferred = new Map();
+  const own = path.join(home(), 'accounts');
+  const rank = a => a.desktop && !a.takesJobs ? 2 : a.configDir && within(a.configDir, own) ? 1 : 0;
+  for (const a of accounts) {
+    const login = claudeLogin(a);
+    if (!login) continue;
+    const first = preferred.get(login);
+    if (!first || rank(a) > rank(first)) preferred.set(login, a);
+  }
+  return preferred;
+}
+function load() {
+  const accounts = readJson(accountsFile(), []);
+  const preferred = preferredLogins(accounts);
+  for (const a of accounts) {
+    const primary = preferred.get(claudeLogin(a));
+    // Derived only: never persist a stale link via save(), upsert() or a spread of the loaded record.
+    if (primary && primary !== a) Object.defineProperty(a, 'duplicateOf', { value: primary.name });
+  }
+  return accounts;
+}
+
+// Token records keep the original account name. Include a removed duplicate's recent runs in the same
+// login's totals, without merging unrelated accounts if a name is reused or the login changes.
+function usageAliases(accounts) {
+  const preferred = preferredLogins(accounts);
+  const names = new Set(accounts.map(a => a.name));
+  const aliases = new Map();
+  for (const a of accounts) if (a.duplicateOf) aliases.set(a.name, { name: a.duplicateOf, until: Infinity });
+  for (const a of removedAccounts()) {
+    const primary = preferred.get(a.login);
+    if (primary && !names.has(a.name)) aliases.set(a.name, { name: primary.name, until: a.at });
+  }
+  return aliases;
+}
 const save = (accounts) => { changeAccounts(() => accounts); };
 const get = (name) => load().find((a) => a.name === name) || null;
 // Keep the diagnostic prefix but never echo arbitrary provider output, which can contain a token.
@@ -84,6 +126,8 @@ function changeAccounts(fn, { source = 'health', jobId = null, error = '' } = {}
     const next = fn(accounts);
     if (next === undefined) return;
     writeJson(file, next);
+    // A restore immediately after removal must not resurrect the removed registration.
+    if (source === 'remove') fslock.writeJson(`${file}.bak`, next);
     for (const a of next) {
       if (!!before.get(a.name) === !!a.needsLogin) continue;
       const line = { at: new Date().toISOString(), event: a.needsLogin ? 'signed-out' : 'signed-in', needsLogin: !!a.needsLogin,
@@ -94,16 +138,52 @@ function changeAccounts(fn, { source = 'health', jobId = null, error = '' } = {}
   });
 }
 
-function upsert(acct) {
-  require('./leaders').withWorkerName(acct.name, () => changeAccounts((accounts) => {
+function upsert(acct, { discovered = false } = {}) {
+  return require('./leaders').withWorkerName(acct.name, () => changeAccounts((accounts) => {
     const i = accounts.findIndex((a) => a.name === acct.name);
+    if (discovered) {
+      // The auth probe runs outside the lock. A user or another tray may have changed the registry since.
+      const dir = folderKey(acct.configDir);
+      const login = claudeLogin(acct);
+      if (i >= 0 || removedFolders().has(dir) || accounts.some(a =>
+        folderKey(a.configDir) === dir || (login && claudeLogin(a) === login))) return;
+    } else if (acct.configDir) {
+      // An explicit add brings a removed folder back: forget its removal so a later recovery may list it again.
+      const dir = folderKey(acct.configDir);
+      const removed = removedAccounts();
+      if (removed.some(a => a.dir === dir)) writeJson(removedFile(), removed.filter(a => a.dir !== dir));
+    }
     if (i >= 0) accounts[i] = acct;
     else accounts.push(acct);
     return accounts;
   }));
 }
 
-const remove = (name) => { changeAccounts((accounts) => accounts.filter((a) => a.name !== name)); };
+// Removing a registration leaves the login, browser profile and config folder alone. Remember the folder
+// even after the last registration for that email is gone. An explicit add can still register it.
+function remove(name, duplicateOf) {
+  fslock.withFileLock(path.join(home(), 'pick'), () => {
+    if (require('./memory').listRuns().some(r => r.account === name)) {
+      throw new Error('This account is in use. Remove it once its jobs have finished.');
+    }
+    changeAccounts(accounts => {
+      const acct = accounts.find(a => a.name === name);
+      if (!acct) return;
+      const login = claudeLogin(acct);
+      const primary = preferredLogins(accounts).get(login);
+      if (duplicateOf && (duplicateOf === name || primary?.name !== duplicateOf)) {
+        throw new Error('This account is no longer a duplicate. Refresh the panel.');
+      }
+      if (acct.provider !== 'codex' && acct.configDir) {
+        const dir = folderKey(acct.configDir);
+        const removed = removedAccounts().filter(a => a.dir !== dir);
+        removed.push(primary && primary !== acct ? { dir, name, login, at: Date.now() } : { dir });
+        writeJson(removedFile(), removed);
+      }
+      return accounts.filter(a => a.name !== name);
+    }, { source: 'remove' });
+  });
+}
 
 function update(name, fields, context) {
   changeAccounts((accounts) => accounts.map((a) => (a.name === name ? { ...a, ...fields } : a)), context);
@@ -113,6 +193,7 @@ const newAccount = (name, configDir, email = '') => ({
   name, configDir, email, plan: '', blockedUntil: 0, blockedReason: '', needsLogin: false, lastUsed: 0, desktop: false, acceptsJobs: true,
   provider: 'claude', // which CLI this account runs (see backends/); records saved without it are Claude's
   model: '', // default model for this account's worker runs; '' = whatever Claude Code defaults to
+  effort: '', // '' leaves reasoning effort to the CLI
 });
 
 // A model alias ("haiku") or id ("claude-haiku-5-5") goes to Claude Code's own --model flag; nothing else may pass.
@@ -122,13 +203,30 @@ const cleanModel = (m) => {
   const v = String(m == null ? '' : m).trim();
   return v === '' || MODEL_RE.test(v) ? v : null;
 };
-// A reasoning effort goes to Claude Code's own --effort flag; only the levels it lists are accepted.
-// Returns the cleaned level ('' = no preference) or null for anything else.
+// Claude Code's --effort and Codex's model_reasoning_effort. Individual models may support fewer levels.
 const EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'];
-const cleanEffort = (e) => {
-  const v = String(e == null ? '' : e).trim().toLowerCase();
-  return v === '' || EFFORTS.includes(v) ? v : null;
+const EFFORT_LEVELS = { claude: EFFORTS, codex: [...EFFORTS, 'ultra', 'persistent'] };
+const cleanEffort = (e, provider = 'claude') => {
+  if (e == null) return '';
+  if (typeof e !== 'string') return null;
+  const v = e.trim().toLowerCase();
+  return v === '' || EFFORT_LEVELS[provider]?.includes(v) ? v : null;
 };
+const effortOf = (a) => cleanEffort(a.effort, a.provider) || '';
+
+function setAccountEffort(name, value) {
+  let effort;
+  changeAccounts((accounts) => {
+    const a = accounts.find((x) => x.name === name);
+    if (!a) throw new Error('Unknown account.');
+    const provider = a.provider || 'claude';
+    effort = typeof value === 'string' ? cleanEffort(value === 'default' ? '' : value, provider) : null;
+    if (effort === null) throw new Error(`For ${provider}, effort must be one of ${EFFORT_LEVELS[provider].join(', ')} or default.`);
+    a.effort = effort;
+    return accounts;
+  });
+  return effort;
+}
 
 // A job's priority: when jobs wait for a free worker, a freed slot goes to the highest priority, then the oldest.
 // Returns the cleaned level ('' = normal) or null for anything else.
@@ -139,16 +237,36 @@ const cleanPriority = (p) => {
   return v === '' ? 'normal' : PRIORITIES.includes(v) ? v : null;
 };
 
+function matchingAccounts(accounts, selector) {
+  const key = selector.trim().toLowerCase();
+  const named = accounts.find(a => a.name.toLowerCase() === key);
+  return named ? [named] : accounts.filter(a => a.email && a.email.trim().toLowerCase() === key);
+}
+
 const isReady = (a, now = nowSec()) => !a.needsLogin && a.blockedUntil <= now;
 // Who takes worker jobs: every account except the leader (the account this Claude window is signed in to), and the
 // leader too when its card's switch "Leader takes jobs too" is on (`takesJobs` on its record in accounts.json).
-const isWorker = (a) => !!a && (!a.desktop || a.takesJobs === true);
+const isWorker = (a) => !!a && !a.duplicateOf && (!a.desktop || a.takesJobs === true);
 const acceptsJobs = (a) => isWorker(a) && ((a.desktop && a.provider !== 'codex') || a.acceptsJobs !== false);
+// Accounts created before the switch keep their weekly quota cap.
+const weeklyPacing = a => a.weeklyPacing !== false;
+function setWeeklyPacing(name, on) {
+  if (typeof on !== 'boolean') throw new Error('Expected on to be a boolean.');
+  changeAccounts(accounts => {
+    const account = accounts.find(a => a.name === name);
+    if (!account) throw new Error('Unknown account.');
+    if (!isWorker(account)) throw new Error('Weekly pacing is for worker accounts.');
+    account.weeklyPacing = on;
+    return accounts;
+  });
+}
 function setTakesJobs(name, on) {
   if (typeof on !== 'boolean') throw new Error('Expected on to be a boolean.');
   changeAccounts((accounts) => {
     const account = accounts.find((a) => a.name === name);
     if (!account) throw new Error('Unknown account.');
+    const preferred = preferredLogins(accounts).get(claudeLogin(account));
+    if (on && preferred && preferred !== account) throw new Error(`Duplicate login. Use ${preferred.name} instead.`);
     account[account.desktop && account.provider !== 'codex' ? 'takesJobs' : 'acceptsJobs'] = on;
     return accounts;
   });
@@ -173,7 +291,16 @@ function setTakesCodeJobs(name, on) {
 const TIERS = [1, 2, 3];
 const cleanTier = (t) => { const n = Number(t); return TIERS.includes(n) ? n : null; };
 const tierOf = (a) => cleanTier(a && a.tier) || 1;
-const markLimited = (name, until, reason) => update(name, { blockedUntil: until, blockedReason: reason });
+// A job can report a new limit even when the usage cache is missing or a reading is still running.
+// Apply a reading only if the account's limit hasn't changed since it started.
+function markLimited(name, until, reason, observed = null) {
+  changeAccounts(accounts => {
+    const acct = accounts.find(a => a.name === name);
+    if (!acct || (observed && (acct.blockedAt !== observed.blockedAt || acct.blockedUntil !== observed.blockedUntil))) return;
+    Object.assign(acct, { blockedUntil: until, blockedReason: reason, blockedAt: until ? Date.now() : 0 });
+    return accounts;
+  });
+}
 const markNeedsLogin = (name, context) => update(name, { needsLogin: true }, context);
 const markUsed = (name) => update(name, { lastUsed: nowSec() });
 // Which account is the leader (the one this Claude window is signed in to) as last reported by a
@@ -200,7 +327,7 @@ function observeLeader(email, uuid = '') {
   rememberAccountUuid(u, e);
   let out;
   changeAccounts((accounts) => {
-    const match = accounts.find((a) => a.provider !== 'codex' && a.email && a.email.toLowerCase() === e) || null;
+    const match = preferredLogins(accounts).get(e) || null;
     const before = accounts.find((a) => a.desktop) || null;
     let prev = null;
     let seenChanged = false;
@@ -229,7 +356,7 @@ function setDesktop(name) {
 // starts at the first registered account (primary preferred); after a failover it rotates onward
 // instead of bouncing back to an account that just filled up.
 function nextAvailable(after = null, now = nowSec(), filter = null) {
-  const accounts = load().filter((a) => !filter || filter(a));
+  const accounts = load().filter((a) => !a.duplicateOf && (!filter || filter(a)));
   if (!accounts.length) return null;
   let start = 0;
   if (after != null) {
@@ -327,7 +454,8 @@ function choosePreset(asked, text, cwd = '') {
 // backgroundMaxWaitMin: how long a background job (relay_start, a parked job's wake, a job from the panel) waits for a
 // free worker or for its folder before it gives up with BUSY; 0 (the default) = it waits as long as it takes, showing
 // its place in line. relay_run (it blocks the window) keeps its own 30-minute limit.
-const DEFAULT_SETTINGS = { backgroundMaxWaitMin: 0, preventSleepForWakes: false, preventSleepMinutes: 10, handoffAt: 0.7, handoffAtTokens: 160000, wakeFreshAfterMin: 60, contextWindow: 200000, permissionMode: 'acceptEdits', extraArgs: '', allowedTools: [], deniedTools: [], folderLock: false, jobsPerWorker: 3, presets: [SECURITY_PRESET], claudePath: '', startAtLogin: true, language: 'en' };
+// workerGitSnapshot: true leaves Claude Code's startup git status and commit/PR instructions at their defaults.
+const DEFAULT_SETTINGS = { maxQueuedPerLeader: 40, taskDocHistoryKeep: 3, jobRetentionDays: 30, backgroundMaxWaitMin: 0, preventSleepForWakes: false, preventSleepMinutes: 10, handoffAt: 0.7, handoffAtTokens: 160000, wakeFreshAfterMin: 60, contextWindow: 200000, permissionMode: 'acceptEdits', extraArgs: '', allowedTools: [], deniedTools: [], folderLock: false, jobsPerWorker: 3, presets: [SECURITY_PRESET], workerGitSnapshot: false, claudePath: '', startAtLogin: true, language: 'en' };
 
 // Commands (and other tools) workers may use without asking: Claude Code permission rules, passed to every worker and
 // takeover run as --allowedTools. A rule is a tool name, optionally with a pattern in parentheses: "Bash(npm test)",
@@ -388,10 +516,13 @@ function postChecksMaxSec(settings = loadSettings()) {
   const n = Number(settings && settings.postChecksMaxSec);
   return Number.isFinite(n) && n > 0 ? n : POST_CHECKS_MAX_SEC;
 }
-const positiveSettings = ['handoffAtTokens', 'wakeFreshAfterMin'];
+const positiveSettings = ['maxQueuedPerLeader', 'handoffAtTokens', 'wakeFreshAfterMin', 'taskDocHistoryKeep', 'jobRetentionDays'];
 const validPositive = (n) => Number.isSafeInteger(n) && n > 0;
-const loadSettings = () => {
-  const settings = { ...DEFAULT_SETTINGS, ...withLegacy(readJson(settingsFile(), {})) };
+const loadSettings = ({ readOnly = false } = {}) => {
+  // Maintenance previews must never move a corrupt file or restore its backup.
+  const saved = readOnly ? fslock.readJson(settingsFile(), null) ?? fslock.readJson(settingsFile() + '.bak', {}) : readJson(settingsFile(), {});
+  const settings = { ...DEFAULT_SETTINGS, ...withLegacy(saved) };
+  if (Number.isSafeInteger(settings.taskDocHistoryKeep)) settings.taskDocHistoryKeep = Math.max(1, settings.taskDocHistoryKeep);
   for (const key of positiveSettings) if (!validPositive(settings[key])) settings[key] = DEFAULT_SETTINGS[key];
   return settings;
 };
@@ -403,8 +534,9 @@ const saveSettings = (patch) => mutate(settingsFile(), {}, (cur) => {
 });
 
 module.exports = {
-  acceptsJobs, setTakesJobs, acceptsWriteJobs, setTakesCodeJobs, changeAccounts, home, accountRoots, ownsConfigDir, codexRoot, isCodexArea, load, save, get, upsert, remove, update, newAccount, isReady, cleanModel, cleanEffort, EFFORTS,
-  PRIORITIES, PRIORITY_RANK, cleanPriority,
+  weeklyPacing, setWeeklyPacing,
+  acceptsJobs, setTakesJobs, acceptsWriteJobs, setTakesCodeJobs, changeAccounts, home, accountRoots, ownsConfigDir, codexRoot, isCodexArea, load, save, get, upsert, remove, removedFolders, folderKey, usageAliases, update, newAccount, matchingAccounts, isReady, cleanModel, cleanEffort, EFFORTS,
+  EFFORT_LEVELS, effortOf, setAccountEffort, PRIORITIES, PRIORITY_RANK, cleanPriority,
   markLimited, markNeedsLogin, markUsed, setDesktop, observeLeader, getLeaderSeen, rememberAccountUuid, emailForUuid, nextAvailable, earliestUnblock,
   isWorker, TIERS, cleanTier, tierOf, backgroundWaitSec,
   loadSettings, saveSettings, jobsPerWorker, MAX_JOBS_PER_WORKER, MAX_JOBS_PER_ACCOUNT, cleanMaxJobs, maxJobsOf, setMaxJobs, postChecksMaxSec, POST_CHECKS_MAX_SEC, cleanAllowedTools, cleanPresets, choosePreset, SECURITY_PRESET, nowSec,

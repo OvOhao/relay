@@ -38,10 +38,12 @@ const PROJECT_WATCH = '  This project has its own status probe. When you park to
 // watchProject: the project has a watch_probe; probeSwitch: Relay replaced the worker's own watch command with it;
 // allowCmds: commands the check may run although it is read-only (the project's probe for its run ids).
 // probeFail: why the worker's own watch command failed as a probe (core/probe.js steerLine), so it can fix its watch:.
-const wakePrompt = (n, { manual = false, why = '', probeOut = '', lockFree = false, watchProject = false, probeSwitch = null, probeFail = '', allowCmds = [] } = {}) => [
+const wakePrompt = (n, { manual = false, why = '', probeOut = '', lockFree = false, scopeHeld = false, watchProject = false, probeSwitch = null, probeFail = '', allowCmds = [] } = {}) => [
   manual
     ? `Progress check requested by the user now (wake ${n} of the job), before the scheduled time. Check the status of what you launched.\nStart your reply with one line "Progress: <one or two sentences: where it stands, what is done, what is left>": Relay shows that line in a notification.`
     : `Scheduled check (wake ${n} of the job). Check the status of what you launched.`,
+  ...(scopeHeld ? ['Relay holds the scope lock for this check. You have the original job’s write permissions.'] : []),
+  ...(lockFree ? [`This check starts read-only and without the folder lock, so it does not wait for other jobs: file edits are refused for now. If you need to change files (collect results, write the report files), end your reply with the single line ${NEED_WRITE} and nothing after it: Relay then waits for the folder and resumes you with write access.`] : []),
   ...(why && !manual ? [`Woken because: ${why}.`] : []),
   ...(probeSwitch ? [`Relay replaced your watch command (\`${probeSwitch.from}\`) with the project's probe (\`${probeSwitch.to}\`): ${probeSwitch.why}. When you park again, use \`| runs: <run ids> | watch: project\`.`] : []),
   ...(probeFail ? [probeFail] : []),
@@ -52,7 +54,6 @@ const wakePrompt = (n, { manual = false, why = '', probeOut = '', lockFree = fal
   watchProject
     ? 'Otherwise: report progress and park again with a new RELAY_PARK estimate, ending with `| runs: <run ids> | watch: project` while you still watch runs (no custom ssh / qstat watch command: the project has its own probe).'
     : 'Otherwise: report progress and park again with a new RELAY_PARK estimate (keep the runs: and watch: segments while you still watch runs).',
-  ...(lockFree ? [`This check starts read-only and without the folder lock, so it does not wait for other jobs: file edits are refused for now. If you need to change files (collect results, write the report files), end your reply with the single line ${NEED_WRITE} and nothing after it: Relay then waits for the folder and resumes you with write access.`] : []),
   `(Park line format, as the very last line: RELAY_PARK: <minutes> | <what to check on wake> | runs: <run ids> | watch: <read-only status command>; minutes ${MIN_MINUTES} to ${MAX_MINUTES}; runs and watch are optional.)`,
 ].join('\n');
 // The prompt that resumes a lock-free check once Relay holds the folder lock for it.
@@ -60,7 +61,7 @@ const WRITE_GRANTED = 'Relay now holds the folder lock for this job, and you hav
 // The last line a lock-free wake check ends with when it needs to change files (see wakePrompt).
 const NEED_WRITE = 'RELAY_NEED_WRITE';
 const needsWrite = (report) => {
-  const lines = String(report || '').split('\n').map((l) => l.trim()).filter(Boolean);
+  const lines = String(report || '').replace(/(?:^|\n)[ \t]*```relay-(?:summary|task-update)[ \t]*\r?\n[\s\S]*?^\s*```[ \t]*\r?$/gm, '').split('\n').map((l) => l.trim()).filter(Boolean);
   return /^[\s>*_`]*RELAY_NEED_WRITE[\s*_`.]*$/.test(lines[lines.length - 1] || '');
 };
 

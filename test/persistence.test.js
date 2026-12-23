@@ -35,7 +35,7 @@ function sandbox(accounts = [['w1', 'w1@x.com', {}]]) {
 
 // A desktop-app session file for an account, last touched `ageSec` seconds ago.
 function desktopSession(uuid, ageSec) {
-  const dir = path.join(process.env.RELAY_DESKTOP_DIR, uuid, '59f212a8-5045-4baa-ba70-df04b04233a5');
+  const dir = path.join(process.env.RELAY_DESKTOP_DIR, uuid, '33333333-aaaa-4aaa-aaaa-aaaaaaaaaaaa');
   fs.mkdirSync(dir, { recursive: true });
   const f = path.join(dir, `local_${ageSec}.json`);
   fs.writeFileSync(f, '{}');
@@ -96,7 +96,49 @@ test('on start-up: a sign-in folder the list lost is listed again, and a wrongly
   assert.deepEqual((await reconcile()).adopted, [], 'nothing is adopted twice');
 });
 
-test('usage readings: one per account at a time, accounts read side by side, only stale ones re-read', async () => {
+test('discovery skips an existing Claude login and never re-imports a removed registration from an extra root', async () => {
+  const { store, root } = sandbox([['local', 'FAKE@example.com', {}]]);
+  const extra = path.join(root, '.baton', 'accounts');
+  const dir = path.join(extra, 'legacy');
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, 'marker'), 'keep');
+  store.saveSettings({ extraAccountRoots: [extra] });
+  const { reconcile } = require('../src/core/reconcile');
+  assert.deepEqual((await reconcile()).adopted, [], 'fake auth status returns the registered email');
+
+  const legacy = store.newAccount('legacy', dir, 'fake@example.com');
+  delete legacy.provider;
+  const local = store.get('local');
+  const codex = { ...store.newAccount('cx', path.join(root, 'codex'), local.email), provider: 'codex' };
+  store.save([legacy, local, codex]);
+  assert.equal(store.get('legacy').duplicateOf, 'local');
+  assert.deepEqual(store.load().filter(store.acceptsJobs).map(a => a.name), ['local', 'cx']);
+  assert.deepEqual(require('../src/core/usage').stale(), ['local', 'cx']);
+  store.save(store.load());
+  assert.doesNotMatch(fs.readFileSync(path.join(store.home(), 'accounts.json'), 'utf8'), /duplicateOf/);
+  assert.throws(() => store.setTakesJobs('legacy', true), /Duplicate login/);
+  const tokens = require('../src/core/tokens');
+  for (const account of ['legacy', 'local']) tokens.record({ account, tokens: { input: 10 } });
+  const cli = (...args) => require('child_process').execFileSync(process.execPath, [path.join(SRC, 'cli.js'), ...args],
+    { encoding: 'utf8', env: { ...process.env, RELAY_LOGOUT_ON_REMOVE: '1' } });
+  const list = cli('list');
+  assert.match(list, /duplicate of local .*relay remove legacy/);
+  assert.match(list, /last 7 days: 20 tokens in 2 runs/);
+  assert.match(cli('remove', 'legacy'), /kept/);
+  assert.equal(store.get('legacy'), null);
+  assert.match(cli('list'), /last 7 days: 20 tokens in 2 runs/, 'removing the duplicate preserves its usage');
+  fs.writeFileSync(path.join(store.home(), 'accounts.json'), '{broken');
+  assert.equal(store.get('legacy'), null, 'the backup cannot bring it back either');
+  assert.ok(store.acceptsJobs(store.get('local')));
+  assert.deepEqual((await reconcile()).adopted, []);
+  store.update('local', { email: 'different@example.com' });
+  assert.match(cli('list'), /last 7 days: 10 tokens in 1 run/, 'the alias belongs only to the original login');
+  assert.deepEqual((await reconcile()).adopted, [], 'the removed folder stays excluded even after an email change');
+  assert.equal(fs.readFileSync(path.join(dir, 'marker'), 'utf8'), 'keep');
+  assert.equal(fs.existsSync(path.join(process.env.FAKE_STATE, 'logouts.log')), false);
+});
+
+test('usage readings: repeated requests join the queue, only stale ones re-read', async () => {
   sandbox([['a', 'a@x.com', {}], ['b', 'b@x.com', {}], ['c', 'c@x.com', { needsLogin: true }]]);
   const usage = require(`${SRC}/core/usage`);
   const first = usage.refresh('a');
@@ -106,10 +148,10 @@ test('usage readings: one per account at a time, accounts read side by side, onl
   await Promise.all([first, usage.refresh('b')]);
   assert.equal(usage.isBusy('a'), false);
   assert.deepEqual(usage.stale(60000), [], 'both were just read');
-  assert.deepEqual(usage.stale(0, ['b']), ['b'], 'a manual refresh can name one account');
+  assert.deepEqual(usage.stale(0, ['b'], { recheck: true }), ['b'], 'a manual refresh can name one account');
   const cache = usage.readCache();
   assert.equal(cache.a.data.session.pct, 12);
-  assert.ok(cache.b.at >= cache.a.at - 5000, 'both readings landed in the same round');
+  assert.ok(cache.b.at >= cache.a.at, 'both readings landed in order');
 });
 
 test('panel API: "use my current login" says plainly why it cannot see a desktop-app-only sign-in', async () => {

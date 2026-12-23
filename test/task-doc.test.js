@@ -33,12 +33,12 @@ test('thread updates replace status, append dated decisions, reconcile index and
   assert.ok(file.endsWith(path.join('tasks', 'example.md')));
   docs.event(j, 'queued');
   docs.event(j, 'parked', block({ decisions_add: ['keep UTF-8'], open_add: ['[user] choose output'], index_add: ['a', 'b', 'b'], log: 'parked' }));
-  assert.match(docs.overview('claude').text, /等用户决定\n- example · \[user\] choose output/);
+  assert.match(docs.overview('claude').text, /等你决定\n### checkout\nexample\n- D\w+ · choose output/);
   j.request.task = 'follow up';
   const text = docs.event(j, 'done', block({ status_done: 'parsed', status_doing: 'testing', status_next: 'publish', index_remove: ['a'], index_add: ['c'], open_resolve: ['[user] choose output'], log: 'merged' }));
   for (const s of ['Finish the parser', j.id + ' · keep UTF-8', '已完成 · parsed', '进行中 · testing', '下一步 · publish', '## 索引\n- b\n- c', 'done · merged']) assert.ok(text.includes(s), s);
   assert.doesNotMatch(text, /follow up|choose output/);
-  assert.match(docs.overview('claude').text, /example · done · publish/);
+  assert.match(docs.overview('claude').text, /example · 已完成 · publish/);
   assert.doesNotMatch(docs.overview('claude', null, Date.now() + 4 * 86400000).text, /example/);
   assert.match(fs.readFileSync(path.join(j.root, 'leaders/claude/overview.history.md'), 'utf8'), /example/);
 });
@@ -67,7 +67,7 @@ test('leader tools read the one-off by job id, edit sections and resolve names w
   for (const [section, text] of [['goal', 'new goal'], ['decisions', 'keep old API'], ['open', '[user] choose API']]) {
     assert.ok(tool(j, 'relay_task_note', { ...args, section, text }).text.includes(text));
   }
-  assert.match(tool(j, 'relay_overview', {}).text, /等用户决定\n.*choose API/);
+  assert.match(tool(j, 'relay_overview', {}).text, /等你决定[\s\S]*choose API/);
   assert.match(tool(j, 'relay_task_doc', { thread: j.id }).text, /claude · keep old API/);
   assert.throws(() => docs.resolve('another', args));
 });
@@ -89,13 +89,29 @@ test('continuation, wake, fresh handoff and follow-up prompts carry only the sel
 });
 test('panel returns the leader overview and opens the resolved Markdown file', async t => {
   const j = fixture(t);
-  docs.event(j, 'running');
+  docs.event({ ...j, title: 'Verify the parser', account: 'worker', provider: 'codex' }, 'parked',
+    block({ open_add: ['[user] Pick a format?', '[user] Pick a format!'], status_next: 'Check output', log: 'Ready for review' }));
   let opened;
   const server = await require('../src/server').createServer({ shell: { openTask: file => { opened = file; } } });
   t.after(() => server.close());
   const cookie = (await fetch(server.url, { redirect: 'manual' })).headers.get('set-cookie').split(';')[0];
   const state = await (await fetch(server.origin + '/api/state', { headers: { cookie } })).json();
-  assert.match(state.taskOverviews[0].text, /example · running/);
+  const overview = state.taskOverviews.find(o => o.owner === 'claude');
+  assert.equal(overview.threads.length, 1);
+  const [card] = overview.threads;
+  assert.deepEqual([card.project, card.title, card.thread, card.status, card.account, card.agent, card.next],
+    ['checkout', 'Verify the parser', 'example', 'decision', 'worker', 'codex', 'Check output']);
+  assert.deepEqual(card.jobs, [j.id]);
+  assert.match(card.log[0], /Ready for review/);
+  assert.equal(card.questions.length, 1);
+  assert.match(card.questions[0].id, /^D/);
+  const resolved = await fetch(server.origin + '/api/tasks/resolve', {
+    method: 'POST', headers: { cookie, 'content-type': 'application/json' },
+    body: JSON.stringify({ owner: overview.owner, id: card.questions[0].id }),
+  });
+  assert.equal(resolved.status, 200);
+  const refreshed = await (await fetch(server.origin + '/api/state', { headers: { cookie } })).json();
+  assert.deepEqual(refreshed.taskOverviews.find(o => o.owner === 'claude').threads[0].questions, []);
   const response = await fetch(server.origin + '/api/tasks/document', {
     method: 'POST', headers: { cookie, 'content-type': 'application/json' },
     body: JSON.stringify({ owner: 'claude', thread: 'example', open: true }),
@@ -147,4 +163,137 @@ test('a new line of work gets no document in its prompt; a broken document never
   require('../src/core/fslock').writeJson(jobs.jobFile(j.id), { ...record, state: 'running' });
   jobs.update(j.id, cur => ({ ...cur, state: 'done' }));
   assert.equal(jobs.read(j.id).state, 'done', 'the job record is saved even though its document cannot be');
+});
+
+test('overview orders projects and sections, uses local time and bounds the default digest', t => {
+  const j = fixture(t);
+  const now = new Date(2026, 5, 12, 13, 25).getTime();
+  const row = (thread, state, n, project = 'project-a/some-area/review_packets/x') => ({
+    cwd: path.join(j.root, project), thread, state, file: path.join(j.root, thread), questions: [],
+    at: new Date(now - n).toISOString(), next: '测试'.repeat(45), wakeAt: now,
+  });
+  const rows = [row('pending', 'blocked', 1000), row('sleep', 'parked', 2000), row('new', 'queued', 0, 'second'),
+    ...Array.from({ length: 5 }, (_, i) => row('finished-' + i, 'done', i + 100)),
+    row('old', 'done', 4 * 86400000)];
+  const render = require('../src/core/leader-overview').render;
+  const { text } = render(rows, now);
+  assert.match(text, /^进行中 2 · 等你决定 0 · 今天完成 5 · 失败\/受阻 1/);
+  assert.match(text, /## second[\s\S]+## project-a\n### 需要处理[\s\S]+### 进行中[\s\S]+### 今天完成 5/);
+  assert.match(text, /sleep · 已暂停（唤醒 06-12 13:25） · [测试]{69}… · 06-12 13:24/);
+  assert.doesNotMatch(text, /some-area|finished-3|old/);
+  rows.push(...Array.from({ length: 100 }, (_, i) => row('run-' + i, 'running', i)));
+  const large = render(rows, now).text;
+  assert.ok(Buffer.byteLength(large) <= 6144);
+  assert.match(large, /relay_overview/);
+  assert.doesNotMatch(large, /finished-0/);
+  assert.match(render(rows, now, true).text, /finished-4[\s\S]*old/);
+});
+
+test('a long path keeps most of the next step, and the size cut leaves no thread without its decisions', t => {
+  const j = fixture(t);
+  const now = new Date(2026, 5, 12, 13, 25).getTime();
+  const render = require('../src/core/leader-overview').render;
+  const base = { cwd: path.join(j.root, 'p'), state: 'running', at: new Date(now).toISOString() };
+  const next = 'From an ssh-capable session: delete /srv/data/tmp/some-very-long-folder-name-20261203/ on the server';
+  assert.match(render([{ ...base, file: 'a', thread: 'a', questions: [], next }], now).text, /delete \/srv\/data\/tmp\/\S+… · /);
+  for (let n = 1; n < 40; n++) {
+    const rows = Array.from({ length: n }, (_, i) => ({ ...base, file: 'q' + i, thread: 'thread-' + i, state: 'blocked',
+      questions: ['[user] ' + 'long question about budget '.repeat(4) + i, '[user] another unrelated choice ' + i] }));
+    const lines = render(rows, now).text.trimEnd().split('\n');
+    const before = lines.at(-2);
+    if (lines.at(-1).includes('relay_overview')) assert.match(before, /^- D/, 'last line before the hint: ' + before);
+  }
+});
+
+test('stable decision ids merge spelling variants, resolve aliases and preserve dated notes', t => {
+  const j = fixture(t);
+  const add = text => docs.note('claude', { thread: 'example', section: 'open', text: '[user] ' + text });
+  docs.event(j, 'done');
+  add('Choose the public API version?');
+  const first = tool(j, 'relay_overview', {}).text.match(/- (D\w+) · Choose/)[1];
+  add('Choose THE public API version now!');
+  add('When to publish?');
+  const updated = tool(j, 'relay_overview', {}).text;
+  assert.match(updated, /等你决定 2/);
+  assert.ok(updated.includes(first + ' · Choose THE public API version now!'));
+  assert.doesNotMatch(updated, /version\?/);
+  assert.equal(updated, fs.readFileSync(path.join(j.root, 'leaders/claude/overview.md'), 'utf8'));
+  const closed = tool(j, 'relay_overview', { resolve: [first], note: 'Use v2' }).text;
+  assert.match(closed, /等你决定 1/);
+  assert.match(docs.read(docs.location(j)), /已解决.*\d{4}-\d\d-\d\d.*Use v2/);
+  assert.match(tool(j, 'relay_overview', { resolve_thread: 'example' }).text, /等你决定 0/);
+});
+
+test('older completed threads show only questions explicitly reopened after completion', t => {
+  const j = fixture(t);
+  docs.event(j, 'done', block({ open_add: ['[user] first question'] }));
+  const meta = docs.location(j).replace(/\.md$/, '.json');
+  const d = JSON.parse(fs.readFileSync(meta));
+  d.stateAt = d.at = new Date(Date.now() - 4 * 86400000).toISOString();
+  d.questionGroups[0].at = d.at;
+  fs.writeFileSync(meta, JSON.stringify(d));
+  docs.note('claude', { thread: 'example', section: 'open', text: '[user] new question' });
+  assert.doesNotMatch(docs.overview('claude').text, /first question|今天完成 1/);
+  assert.match(docs.overview('claude').text, /new question/);
+  assert.match(tool(j, 'relay_overview', { all: true }).text, /first question/);
+});
+
+test('legacy index rows deduplicate on read and retain their id on the first edit', t => {
+  const j = fixture(t);
+  const a = '[user] Should we publish now?';
+  const b = '[user] Should we publish now!';
+  docs.event(j, 'done', block({ open_add: [a, b] }));
+  const index = path.join(j.root, 'leaders/claude/threads.json');
+  const rows = JSON.parse(fs.readFileSync(index));
+  delete rows[0].decisions;
+  fs.writeFileSync(index, JSON.stringify(rows));
+  const meta = docs.location(j).replace(/\.md$/, '.json');
+  const data = JSON.parse(fs.readFileSync(meta));
+  delete data.questionGroups;
+  fs.writeFileSync(meta, JSON.stringify(data));
+  const legacy = docs.overview('claude').text;
+  const id = legacy.match(/- (D\w+) · Should we publish now!/)[1];
+  docs.note('claude', { thread: 'example', section: 'goal', text: 'Release' });
+  assert.ok(docs.overview('claude').text.includes(id));
+  docs.event(j, 'done', block({ open_resolve: [b] }));
+  assert.match(docs.overview('claude').text, /等你决定 0/);
+});
+
+test('an outstanding flag brings an old completed thread back until acknowledged', t => {
+  const j = fixture(t);
+  docs.event(j, 'done');
+  const job = { ...j, state: 'done', flags: ['CHECKS_FAILED'] };
+  require('../src/core/fslock').writeJson(jobs.jobFile(j.id), job);
+  const later = Date.now() + 4 * 86400000;
+  assert.match(docs.overview('claude', null, later).text, /需要处理\n- example · 已完成 · CHECKS_FAILED/);
+  job.acks = [{ at: Date.now(), flags: job.flags }];
+  require('../src/core/fslock').writeJson(jobs.jobFile(j.id), job);
+  assert.doesNotMatch(docs.overview('claude', null, later).text, /需要处理|example/);
+});
+
+test('card status prioritizes attention, decisions, worker state and local calendar completion', () => {
+  const { cardStatus } = require('../src/core/leader-overview');
+  const now = new Date(2026, 9, 2, 0, 5).getTime();
+  const beforeMidnight = now - 600000;
+  for (const [state, at, flag, question, expected] of [
+    ['running', now, true, true, 'action'], ['blocked', now, false, true, 'action'],
+    ['failed', beforeMidnight, false, false, 'action'], ['failed', now - 86400001, false, false, null],
+    ['done', beforeMidnight, false, true, 'decision'], ['queued', now, false, false, 'queued'],
+    ['running', now, false, false, 'running'], ['parked', now, false, false, 'parked'],
+    ['done', now, false, false, 'today'], ['done', beforeMidnight, false, false, 'older'],
+  ]) assert.equal(cardStatus(state, at, now, flag, question, ''), expected);
+});
+
+test('panel cards drop questions on threads done more than 3 days ago, as the digest does, and keep long briefs short', () => {
+  const { panelCard } = require('../src/core/leader-overview');
+  const now = Date.now();
+  const end = new Date(now - 4 * 86400000).toISOString();
+  const row = { file: '/x/t.md', cwd: '/x/proj', thread: 't', state: 'done', at: end, stateAt: end, jobs: [],
+    decisions: [{ id: 'Dold', question: 'old?', at: new Date(now - 5 * 86400000).toISOString() }] };
+  const stale = panelCard(row, new Map(), now);
+  assert.deepEqual([stale.status, stale.questions], ['older', []]);
+  const late = panelCard({ ...row, decisions: [...row.decisions, { id: 'Dnew', question: 'new?', at: new Date(now - 86400000).toISOString() }] }, new Map(), now);
+  assert.deepEqual([late.status, late.questions.map(q => q.id)], ['decision', ['Dnew']]);
+  const long = panelCard({ ...row, goal: 'g'.repeat(5000) }, new Map(), now);
+  assert.ok([...long.title].length <= 160 && [...long.goal].length <= 400 && long.goal.endsWith('…'));
 });

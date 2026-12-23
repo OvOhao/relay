@@ -3,7 +3,8 @@
 // so saved sign-ins survive restarts, shutdowns and a damaged accounts file.
 //
 //  1. adoptOrphans: a login folder under ~/.relay/accounts that the registry does not list (accounts.json lost,
-//     damaged beyond its backup, or edited by hand) is checked with Claude Code itself and listed again.
+//     damaged beyond its backup, or edited by hand) is checked with Claude Code itself and listed again,
+//     except for deliberately removed folders and logins already registered in another folder.
 //     Codex homes (~/.relay/codex, any Codex account's folder) are never scanned: Codex accounts are added by hand.
 //  2. recheckSignedOut: an account flagged "sign in needed" is tried again. If Claude Code still accepts its
 //     login (the usage reading works), the flag is cleared; nobody has to sign in again for nothing.
@@ -27,17 +28,19 @@ async function adoptOrphans() {
       }
     } catch { /* this root does not exist (yet) */ }
   }
-  const known = new Set(store.load().map((a) => path.resolve(a.configDir).toLowerCase()));
-  const taken = new Set(store.load().map((a) => a.name));
+  const accounts = store.load();
+  const known = store.removedFolders();
+  for (const a of accounts) known.add(store.folderKey(a.configDir));
+  const taken = new Set(accounts.map((a) => a.name));
   const adopted = [];
   for (const { dir, name: base } of dirs) {
-    if (known.has(path.resolve(dir).toLowerCase())) continue;
+    if (known.has(store.folderKey(dir))) continue;
     let name = base;
     for (let i = 2; taken.has(name); i++) name = `${base}-${i}`; // the same name in both roots: keep both
     const probe = store.newAccount(name, dir);
     const info = await authStatus(probe);
     if (!info.loggedIn) continue; // a half-made folder, not a sign-in worth listing
-    store.upsert({ ...probe, email: info.email || '', plan: info.subscriptionType || '' });
+    if (!store.upsert({ ...probe, email: info.email || '', plan: info.subscriptionType || '' }, { discovered: true })) continue;
     taken.add(name);
     adopted.push(name);
   }
@@ -51,7 +54,7 @@ async function recheckSignedOut() {
     try { backend = backendFor(a); } catch { continue; } // a provider this version of Relay cannot check
     const info = await backend.loginStatus(a);
     if (!info.loggedIn) continue; // really signed out (no credentials in its folder)
-    await usage.refresh(a.name, { recheck: true });
+    await usage.refresh(a.name, { recheck: true, force: false, maxAgeMs: usage.refreshInterval(false) });
     const now = store.get(a.name);
     if (now && !now.needsLogin) {
       store.update(a.name, { email: info.email || now.email, plan: info.subscriptionType || now.plan });

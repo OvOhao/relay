@@ -178,7 +178,7 @@ test('the 95% rule only orders accounts with the same number of jobs', () => {
   } finally { s.release(); }
 });
 
-test('pinned account: wins while it has a free slot, waits for it when full, is passed over when limited', () => {
+test('pinned account: wins while it has a free slot, waits for it when full, waits when limited', () => {
   const s = sandbox(['a', 'b']);
   s.setUsage({ a: [10, 5 * 24 * H], b: [10, 5 * H] });
   s.busy('a', 2);
@@ -187,9 +187,9 @@ test('pinned account: wins while it has a free slot, waits for it when full, is 
   // a resumed thread's own account (preferred, not pinned): full -> the normal order instead of waiting
   assert.equal(s.job({ preferred: 'a' }), 'b');
   s.release();
-  // pinned to an account that is limited: the normal order
+  // A limited pin keeps its place until that account is available.
   s.store.markLimited('a', s.now + 3 * H, 'usage');
-  assert.equal(s.job({ pinned: 'a' }), 'b');
+  assert.equal(s.job({ pinned: 'a' }), 'BUSY');
   s.release();
 });
 

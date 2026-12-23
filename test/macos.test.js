@@ -191,10 +191,10 @@ test('a login Claude Code cannot read: "sign in needed" after two tries in a row
   process.env.FAKE_LOGGED_OUT = '1';
   try {
     await new Promise((r) => setTimeout(r, 5));
-    const once = await usage.refresh('w');
+    const once = await usage.refresh('w', { recheck: true });
     assert.equal(store.get('w').needsLogin, false, 'one "no" may be the Keychain refusing for a moment');
     assert.equal(once.okAt, okAt);
-    const bad = await usage.refresh('w');
+    const bad = await usage.refresh('w', { recheck: true });
     assert.equal(store.get('w').needsLogin, true, 'two in a row: sign in needed');
     assert.equal(bad.okAt, okAt, 'the numbers keep the time they were really read');
     assert.ok(bad.at > okAt);
@@ -450,7 +450,7 @@ test('a reading cut short on a busy computer says so, keeps the numbers, and doe
   process.env.RELAY_USAGE_TIMEOUT_MS = '400';
   try {
     for (let i = 0; i < 3; i++) {
-      const r = await usage.refresh('w');
+      const r = await usage.refresh('w', { recheck: true });
       assert.match(r.error, /timed out after 0 s: the computer is very busy/);
       assert.equal(r.okAt, ok.okAt);
       assert.equal(r.data.session.pct, 12);

@@ -131,7 +131,7 @@ test('failover on a usage limit to an account with its own projects folder: the 
   const { project, invocations, store } = sandbox({ w1: ['ok', 'limit:3600'], w2: ['limit:3600'], w3: ['ok'] });
   const a = await workers().runWorker({ task: 'turn 1', cwd: project, thread: 'f', account: 'w1' });
   assert.equal(a.ok, true, a.text);
-  const b = await workers().runWorker({ task: 'turn 2', cwd: project, thread: 'f' });
+  const b = await workers().runWorker({ task: 'turn 2', cwd: project, thread: 'f', accountFallback: true });
   assert.equal(b.ok, true, b.text);
   assert.equal(b.accountName, 'w3');
   assert.equal(b.sessionId, a.sessionId);
@@ -175,7 +175,7 @@ test('a session that cannot be copied waits for an account that has it (bounded)
     store.markLimited('w1', until, 'usage');
     store.markLimited('w2', until, 'usage');
     process.env.RELAY_SESSION_WAIT_SEC = '60';
-    const b = await workers().runWorker({ task: 'turn 2', cwd: project, thread: 'h' });
+    const b = await workers().runWorker({ task: 'turn 2', cwd: project, thread: 'h', accountFallback: true });
     assert.equal(b.ok, true, b.text);
     assert.equal(b.sessionId, a.sessionId, 'the same session');
     assert.ok(['w1', 'w2'].includes(b.accountName), `ran on an account that has it, not ${b.accountName}`);
@@ -185,7 +185,7 @@ test('a session that cannot be copied waits for an account that has it (bounded)
     store.markLimited('w1', later, 'usage');
     store.markLimited('w2', later, 'usage');
     process.env.RELAY_SESSION_WAIT_SEC = '1';
-    const c = await workers().runWorker({ task: 'turn 3', cwd: project, thread: 'h' });
+    const c = await workers().runWorker({ task: 'turn 3', cwd: project, thread: 'h', accountFallback: true });
     assert.equal(c.ok, true, c.text);
     assert.equal(c.accountName, 'w3');
     assert.notEqual(c.sessionId, a.sessionId);
@@ -199,7 +199,7 @@ test('a session that cannot be copied waits for an account that has it (bounded)
 
 test('"No conversation found" is its own outcome (session_missing), never a usage or context limit', () => {
   const be = require(`${SRC}/core/backends/claude`);
-  const o = be.outcome({ sid: 's', result: { is_error: true, result: 'No conversation found with session ID: 44ea251b-77eb-4c1d-8cc2-1e7f4b1bae3b' } });
+  const o = be.outcome({ sid: 's', result: { is_error: true, result: 'No conversation found with session ID: 44444444-aaaa-4aaa-aaaa-aaaaaaaaaaaa' } });
   assert.equal(o.kind, 'error');
   assert.equal(o.code, 'session_missing');
   assert.equal(be.outcome({ sid: 's', stderr: 'No conversation found with session ID: x', code: 1 }).code, 'session_missing');
@@ -230,6 +230,12 @@ test('a wake moves off its own account when that one has 2 or more jobs (running
   assert.equal(stay.sessionId, sid);
 
   parkedRecord('w1', s.project); // w1: 2 parked, w3: 0 -> 2 more: the wake moves to w3
+  const pinned = await workers().runWorker({ task: 'check progress', cwd: s.project, thread: 'exp',
+    wake: { ...wake(2), pinnedAccount: 'w1', pinnedModel: 'sonnet' } });
+  assert.ok(pinned.ok, pinned.text);
+  assert.equal(pinned.accountName, 'w1');
+  assert.equal(pinned.sessionId, sid);
+  assert.equal(s.invocations().at(-1).model, 'sonnet');
   const moved = await workers().runWorker({ task: 'turn 1: launch it', cwd: s.project, thread: 'exp', wake: wake(2) });
   assert.equal(moved.ok, true, moved.text);
   assert.equal(moved.accountName, 'w3', 'the least loaded worker takes the wake');

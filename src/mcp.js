@@ -26,6 +26,7 @@ function tools() {
   const leaders = require('./core/leaders');
   // The review tools are listed only to review leaders (their schemas would push every other session's tool list past
   // its size budget); a full leader can still call them, and relay_help documents them.
+  if (!process.env.RELAY_TAKEOVER && process.env.RELAY_ALL_TOOLS === '1') return all;
   if (!process.env.RELAY_TAKEOVER && process.env.RELAY_LEADER && leaders.reviewOnly(process.env.RELAY_LEADER)) return all.filter(t => leaders.reviewTools.has(t.name));
   return all.filter(t => !t.name.startsWith('relay_review_'));
 }
@@ -108,6 +109,11 @@ async function handle(msg) {
     case 'initialize':
       if (!heartbeat && !process.env.RELAY_TAKEOVER) heartbeat = setInterval(() => {
         try { const leaders = require('./core/leaders'); leaders.seen(leaders.resolveMcp()); } catch { /* registration removed */ }
+        // Let the tray collect post-job readings first. With no tray, a leader can still keep caps current.
+        try {
+          const usage = require('./core/usage');
+          for (const name of usage.requested(60_000)) usage.refresh(name).catch(() => {});
+        } catch { /* retry on the next heartbeat */ }
       }, 30000).unref();
       reportIdentity();
       return reply({ protocolVersion: params.protocolVersion || '2025-06-18', capabilities: { tools: { listChanged: true } }, serverInfo: { name: 'relay', version: VERSION } });

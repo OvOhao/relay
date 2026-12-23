@@ -56,6 +56,7 @@ const T = {
     usage_failed: 'Could not read usage', usage_from: 'numbers from\u00a0', usage_from_post: '', usage_old: 'numbers are old',
     updated_pre: 'Updated ', updated_post: '', age_now: 'just now', age_s: (s) => `${s}s ago`, age_m: (m) => `${m} min ago`, age_h: (h) => `${h} h ago`, age_d: (d) => (d === 1 ? 'yesterday' : `${d} days ago`),
     model_aria: (x) => `Model: ${x}. Change`, model_tip: 'The model this account uses when Relay runs work on it. A model named in a request wins over this.',
+    effort_tip: 'Reasoning effort for jobs on this account. A job can override it.', effort_xhigh: 'Extra high',
     model_default: 'Account default', model_haiku: 'Haiku', model_sonnet: 'Sonnet', model_opus: 'Opus', model_fable: 'Fable', model_custom: 'Other…',
     model_haiku_d: 'Light, saves usage', model_sonnet_d: 'Balanced', model_opus_d: 'Strong, all-round', model_fable_d: 'Most capable, has its own weekly limit',
     model_custom_title: 'Choose a model', model_custom_sub: 'An alias (haiku, sonnet, opus, fable) or a full model id such as claude-haiku-5-5 or claude-fable-5-1. Leave empty for the account default.',
@@ -177,6 +178,7 @@ const T = {
     usage_failed: '额度读取失败', usage_from: '显示的是', usage_from_post: '的数据', usage_old: '显示的是旧数据',
     updated_pre: '', updated_post: '更新', age_now: '刚刚', age_s: (s) => `${s} 秒前`, age_m: (m) => `${m} 分钟前`, age_h: (h) => `${h} 小时前`, age_d: (d) => (d === 1 ? '昨天' : `${d} 天前`),
     model_aria: (x) => `模型：${x}。点击更改`, model_tip: 'Relay 在这个账号上干活时用的模型。请求里单独指定了模型时，以请求为准。',
+    effort_tip: '这个账号运行任务时的思考强度。任务里单独指定时，以任务为准。', effort_xhigh: '超高',
     model_default: '账号默认', model_haiku: 'Haiku', model_sonnet: 'Sonnet', model_opus: 'Opus', model_fable: 'Fable', model_custom: '其他…',
     model_haiku_d: '轻量，省额度', model_sonnet_d: '均衡', model_opus_d: '强，全面', model_fable_d: '能力最强，单独计周额度',
     model_custom_title: '选择模型', model_custom_sub: '填别名（haiku、sonnet、opus、fable）或完整模型 ID，比如 claude-haiku-5-5、claude-fable-5-1。留空表示账号默认。',
@@ -598,6 +600,8 @@ function codexControls(a) {
   }, t(label));
   return [
     modelChip(a),
+    h('button', { class: 'chip-btn', type: 'button', 'data-act': 'effort', 'data-name': a.name, 'aria-haspopup': 'menu', 'aria-expanded': 'false', title: t('effort_tip') },
+      h('span', {}, `${t('f_effort')} ${a.effort || t('effort_default')}`), icon('down', 'ic xs')),
     button('codex-signin', 'signin_again', { disabled: active, class: a.status === 'login' ? 'btn sm primary' : 'btn sm' }),
     active ? button('codex-cancel', 'cancel') : button('codex-device', 'codex_device'),
     login ? h('span', { role: 'status', class: 'selectable' }, t('codex_' + login.phase), login.message ? ' · ' + login.message : '') : null,
@@ -695,7 +699,7 @@ function accountCard(a, { overview = false } = {}) {
     usageBlock(a, overview ? 'overview' : 'accounts'),
     leaderSwitch(a),
     overview ? null : workerControls(a),
-    foot.length ? h('div', { class: 'acct-foot' }, foot) : null);
+    foot.length ? h('div', { class: codex ? 'acct-foot codex' : 'acct-foot' }, foot) : null);
 }
 
 /* ---------- jobs ---------- */
@@ -838,6 +842,7 @@ function tabsBar() {
 }
 function taskMarkdown(text) {
   return text.split('\n').filter(Boolean).map(line => {
+    if (line.startsWith('### ')) return h('h4', {}, line.slice(4));
     if (line.startsWith('## ')) return h('h3', {}, line.slice(3));
     if (line.startsWith('# ')) return h('h2', {}, line.slice(2));
     return h('p', { class: 'selectable' }, line.replace(/^- /, '• '));
@@ -846,22 +851,88 @@ function taskMarkdown(text) {
 async function taskSheet(selector) {
   try {
     const doc = await api('/api/tasks/document', selector);
-    sheet(d => d.append(...taskMarkdown(doc.text), actions(
+    sheet(d => d.append(...taskMarkdown(taskText(doc.text)), actions(
       ...(doc.canOpen ? [btn(t('open_task'), () => api('/api/tasks/document', { ...selector, open: true }).catch(e => toast(e.message)))] : []),
       btn(t('close'), () => d.close()))));
   } catch (e) { toast(e.message); }
 }
+const taskOpen = new Set();
+let taskFilter = '';
+const taskWords = {
+  zh: { active: '进行中', running: '进行中', queued: '排队中', parked: '挂起', action: '需要处理', decision: '等你决定',
+    today: '今天完成', done: '已完成', earlier: '显示更早', doing: '现在在做', next: '下一步', resolve: '已解决', copy: '复制', pending: '待分配', wakes: '醒' },
+  en: { active: 'In progress', running: 'Running', queued: 'Queued', parked: 'Parked', action: 'Needs attention', decision: 'Your decisions',
+    today: 'Completed today', done: 'Completed', earlier: 'Show earlier', doing: 'Working on', next: 'Next step', resolve: 'Resolve', copy: 'Copy', pending: 'Unassigned', wakes: 'wake' },
+};
+const tw = key => taskWords[LANG][key];
+function taskText(value) {
+  return String(value || '').replace(/(?:(?<![\w])[A-Za-z]:[\\/]|\\\\|(?<![\w/])\/(?!\/))[^\s"'<>，。；）)]+/gu,
+    match => match.split(/[\\/]/).filter(Boolean).pop() || '…')
+    .replace(/\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?Z/g, iso => new Date(iso).toLocaleString(LOCALE()));
+}
+function taskToggle(id, label, cls = 'btn sm') {
+  return h('button', { type: 'button', class: cls, 'data-act': 'task-toggle', 'data-id': id,
+    'aria-expanded': String(taskOpen.has(id)) }, label);
+}
+function threadCard(row) {
+  const done = ['today', 'older'].includes(row.status);
+  let badge = tw(done ? 'done' : row.status);
+  if (row.status === 'parked' && row.wakeAt) badge += ' · ' + new Date(row.wakeAt).toLocaleTimeString(LOCALE(), { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }) + ' ' + tw('wakes');
+  const doing = ['running', 'queued', 'parked', 'waking', 'handoff'].includes(row.doing) ? '' : taskText(row.doing);
+  const next = taskText(row.next);
+  const planned = next || (!done && taskText(row.goal || row.title));
+  const line = doing ? tw('doing') + ' · ' + doing : planned ? tw(row.status === 'running' && !next ? 'doing' : 'next') + ' · ' + planned : '';
+  const account = row.account ? taskText(labelOf(row.account)) : tw('pending');
+  return h('article', { class: 'thread-card', 'data-key': row.id },
+    taskToggle(row.id, [
+      h('span', { class: 'thread-badge ' + row.status }, badge),
+      h('strong', {}, taskText(row.title)), h('small', {}, taskText(row.thread)),
+      line && h('span', { class: 'thread-preview', title: line }, line),
+      h('small', {}, row.agent === 'codex' ? '⌘ Codex · ' : row.agent === 'claude' ? '✳ Claude · ' : '',
+        account, ' · ', h('span', { 'data-age': row.at }, fmtAge(row.at))),
+    ], 'thread-summary'),
+    taskOpen.has(row.id) && h('div', { class: 'thread-detail selectable' },
+      doing && h('p', {}, tw('doing') + ' · ' + doing), next && h('p', {}, tw('next') + ' · ' + next),
+      row.flags.map(f => h('p', {}, taskText(f))), row.questions.map(q => h('p', {}, q.id + ' · ' + taskText(q.text))),
+      row.log.map(l => h('small', {}, taskText(l))),
+      row.jobs.map(id => h('div', {}, id, ' ', h('button', { class: 'btn sm', 'data-act': 'task-copy', 'data-id': id }, tw('copy')))),
+      row.jobs.length > 0 && h('button', { class: 'btn sm', 'data-act': 'task-doc', 'data-owner': row.owner, 'data-id': row.jobs.at(-1) }, t('task_doc'))));
+}
+function taskGroups(rows, section = 'active') {
+  const groups = new Map();
+  for (const row of rows) {
+    if (!groups.has(row.projectId)) groups.set(row.projectId, []);
+    groups.get(row.projectId).push(row);
+  }
+  return [...groups.values()].map(group => h('section', { class: 'task-project', 'data-key': section + group[0].projectId },
+    h('h3', {}, taskText(group[0].project)), group.map(threadCard)));
+}
+function taskOverview() {
+  const rows = (S.taskOverviews || []).flatMap(({ owner, threads }) => threads.map(row => ({ ...row, owner })));
+  if (!rows.length) return null;
+  const order = ['action', 'decision', 'running', 'queued', 'parked'];
+  const active = rows.filter(r => order.includes(r.status)).sort((a, b) => order.indexOf(a.status) - order.indexOf(b.status) || b.at - a.at);
+  const working = active.filter(r => ['running', 'queued', 'parked'].includes(r.status));
+  const questions = rows.flatMap(row => row.questions.map(q => ({ row, q })));
+  const today = rows.filter(r => r.status === 'today');
+  const older = rows.filter(r => r.status === 'older');
+  const counts = { active: working.length, decision: questions.length, action: active.filter(r => r.status === 'action').length, today: today.length };
+  return h('section', { class: 'card task-overview', 'data-key': 'tasks' }, h('h2', {}, t('task_overview')),
+    h('div', { class: 'task-filters' }, Object.entries(counts).map(([key, n]) => h('button', {
+      class: 'btn sm', 'data-act': 'task-filter', 'data-id': key, 'aria-pressed': String(taskFilter === key),
+    }, tw(key) + ' ' + n))),
+    taskFilter === 'decision' ? questions.map(({ row, q }) => h('article', { class: 'thread-detail thread-card', 'data-key': q.id },
+      h('small', {}, q.id + ' · ' + taskText(row.project)), h('strong', {}, taskText(row.title)), h('p', {}, taskText(q.text)),
+      h('button', { class: 'btn sm', 'data-act': 'task-resolve', 'data-owner': row.owner, 'data-id': q.id }, tw('resolve')))) :
+      taskGroups(taskFilter === 'today' ? today : taskFilter === 'active' ? working : taskFilter === 'action' ? active.filter(r => r.status === 'action') : active),
+    !taskFilter && today.length > 0 && taskToggle('today', tw('today') + ' (' + today.length + ')'),
+    !taskFilter && taskOpen.has('today') && taskGroups(today, 'today'),
+    !taskFilter && older.length > 0 && taskToggle('older', tw('earlier') + ' (' + older.length + ')'),
+    !taskFilter && taskOpen.has('older') && taskGroups(older, 'older'));
+}
 function overviewPanel() {
   const st = setupStatus();
-  const out = [];
-  for (const overview of S.taskOverviews || []) {
-    if (overview.threads.length) out.push(h('section', { class: 'card', 'data-key': 'tasks-' + overview.owner },
-      h('h2', {}, t('task_overview') + ' · ' + overview.owner), ...taskMarkdown(overview.text).slice(1),
-      ...overview.threads.map(row => h('button', {
-        class: 'btn sm', type: 'button', 'data-act': 'task-doc', 'data-owner': overview.owner,
-        'data-thread': row.thread, 'data-cwd': row.cwd, title: row.cwd,
-      }, t('task_doc') + ' · ' + row.thread))));
-  }
+  const out = [taskOverview()].filter(Boolean);
   if (S.claudeProblem) {
     out.push(h('div', { class: 'notice warn', role: 'alert', 'data-key': 'noclaude' }, icon('alert', 'ic sm'), h('span', {}, t('no_claude')),
       h('a', { href: 'https://claude.com/claude-code', target: '_blank', rel: 'noopener' }, t('get_claude'), icon('external', 'ic xs'))));
@@ -1154,6 +1225,15 @@ function modelMenu(anchor, a) {
     { label: t('model_custom'), checked: false, run: () => openModelDialog(a) },
   ].filter(Boolean), t('model_label'));
 }
+function effortOptions(provider) {
+  return [['', t('effort_default')], ...S.effortLevels[provider].map((level) => [level, level])];
+}
+function effortMenu(anchor, a) {
+  openMenu(anchor, effortOptions(a.provider).map(([effort, label]) => ({
+    label, hint: effort === 'xhigh' ? t('effort_xhigh') : '', checked: (a.effort || '') === effort,
+    run: guard(() => api('/api/accounts/effort', { name: a.name, effort })),
+  })), t('f_effort'));
+}
 function moreMenu(anchor, a) {
   const codex = isCodex(a); // never the leader, and no Claude sign-in in its folder
   openMenu(anchor, [
@@ -1267,7 +1347,6 @@ function presetSheet(i) {
 // "Dispatch a job": starts a background job exactly like relay_start (the server runs the same checks; a refusal is
 // shown in the dialog). The job then shows under Activity and any Claude window collects it with relay_poll (cwd).
 const MODELS = ['haiku', 'sonnet', 'opus', 'fable'];
-const EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'];
 async function dispatchSheet() {
   let folders = [];
   try { folders = (await api('/api/projects', {})).folders || []; } catch { /* type it */ }
@@ -1286,21 +1365,25 @@ async function dispatchSheet() {
     const agent = select([['claude', 'Claude'], ...(hasCodex ? [['codex', 'Codex']] : [])], 'claude');
     const models = h('datalist', { id: `dl-m${++sheetId}` }, MODELS.map((m) => h('option', { value: m })));
     const model = h('input', { type: 'text', list: models.id, autocomplete: 'off', spellcheck: 'false', placeholder: t('model_default') });
-    const effort = select([['', t('effort_default')], ...EFFORTS.map((e) => [e, e])]);
+    const effort = h('select', {});
     const ro = h('input', { type: 'checkbox' });
     const scope = h('input', { type: 'text', autocomplete: 'off', spellcheck: 'false', placeholder: 'src/auth, docs' });
     const scopeHint = h('p', { class: 'tip', hidden: true }, t('f_scope_req'));
     const cwdHint = h('p', { class: 'tip warn', hidden: true }, t('folder_missing'));
     const prio = select([['normal', t('prio_normal')], ['high', t('prio_high')], ['low', t('prio_low')]], 'normal');
     const target = h('select', {});
-    const fillTargets = () => {
+    const fillAgentOptions = () => {
+      const level = effort.value;
+      const options = effortOptions(agent.value);
+      effort.replaceChildren(...options.map(([v, label]) => h('option', { value: v }, label)));
+      effort.value = options.some(([v]) => v === level) ? level : '';
       const keep = target.value;
       const who = S.accounts.filter((a) => a.worker && a.status !== 'login' && (a.provider || 'claude') === agent.value);
       target.replaceChildren(h('option', { value: '' }, t('target_auto')), ...who.map((a) => h('option', { value: a.name }, a.desktop ? t('target_leader', a.label) : a.label)));
       target.value = who.some((a) => a.name === keep) ? keep : '';
     };
-    fillTargets();
-    agent.addEventListener('change', () => { fillTargets(); if (agent.value === 'codex') ro.checked = true; ro.disabled = agent.value === 'codex'; syncScope(); });
+    fillAgentOptions();
+    agent.addEventListener('change', () => { fillAgentOptions(); if (agent.value === 'codex') ro.checked = true; ro.disabled = agent.value === 'codex'; syncScope(); });
     let requireScope = false;
     const syncScope = () => { scopeHint.hidden = !requireScope || ro.checked; };
     ro.addEventListener('change', syncScope);
@@ -1431,7 +1514,18 @@ function renderLogin() {
 /* ---------- actions (delegated) ---------- */
 const nameOf = (el) => acctOf(el.dataset.name);
 const ACT = {
-  'task-doc': el => taskSheet({ owner: el.dataset.owner, thread: el.dataset.thread, cwd: el.dataset.cwd }),
+  'task-toggle': el => {
+    const id = el.dataset.id;
+    if (taskOpen.has(id)) taskOpen.delete(id); else taskOpen.add(id);
+    schedule();
+  },
+  'task-filter': el => { taskFilter = taskFilter === el.dataset.id ? '' : el.dataset.id; schedule(); },
+  'task-copy': guard(async el => { await navigator.clipboard.writeText(el.dataset.id); toast(t('copied')); }),
+  'task-resolve': guard(async el => {
+    await api('/api/tasks/resolve', { owner: el.dataset.owner, id: el.dataset.id });
+    if (SHOWN) await refreshState();
+  }),
+  'task-doc': el => taskSheet({ owner: el.dataset.owner, jobId: el.dataset.id }),
   tab: (el) => setTab(el.dataset.tab),
   settings: () => (S.view === 'settings' ? closeSettings() : openSettings()),
   back: () => closeSettings(),
@@ -1446,6 +1540,7 @@ const ACT = {
   intro: () => startIntro(),
   stop: guard((el) => api('/api/takeover/stop', { id: el.dataset.id })),
   model: (el) => { const a = nameOf(el); if (MENU?.anchor === el) closeMenu(true); else if (a) modelMenu(el, a); },
+  effort: (el) => { const a = nameOf(el); if (MENU?.anchor === el) closeMenu(true); else if (a) effortMenu(el, a); },
   more: (el) => { const a = nameOf(el); if (MENU?.anchor === el) closeMenu(true); else if (a) moreMenu(el, a); },
   'setup-autostart': () => { S.autoStart = !autoStartChoice(); render(); },
   connect: guard(async () => {
@@ -1570,7 +1665,7 @@ function applyState(s) {
   Object.assign(S, {
     taskOverviews: s.taskOverviews || [], leaders: s.leaders || [], leaderJobs: s.leaderJobs || [], accounts: s.accounts, jobs: s.jobs, runs: s.runs || [], recent: s.recent || [], connect: s.connect, leader: s.leader, desktop: s.desktop || S.desktop,
     cli: s.cli || S.cli, settings: s.settings || {}, login: s.login, claudeProblem: s.claudeProblem, canAutoStart: s.canAutoStart, conflicts: s.conflicts || [],
-    platform: s.platform || S.platform, canPickFolder: !!s.canPickFolder,
+    platform: s.platform || S.platform, canPickFolder: !!s.canPickFolder, effortLevels: s.effortLevels,
   });
   setLang(S.settings.language);
 }

@@ -8,6 +8,7 @@
 //   FAKE_CODEX_SIGNED_OUT     : comma-separated CODEX_HOME folder names without a login
 //   FAKE_CODEX_DELAY_MS       : the review takes this long (after the rollout is written, before it reports)
 //   FAKE_CODEX_NO_ROLLOUT     : no rollout file is written (the session's sandbox cannot be verified)
+//   FAKE_CODEX_EXTRA_ROOT     : the rollout reports this writable folder in addition to the requested ones
 // Behaviours: ok | limit | auth | write (changes a file in the job folder) | filechange (the same, and reports it as a
 // Codex file_change event) | badprofile (rollout shows another profile) | badprofile-hang (the same, then never
 // finishes) | modelbad | hang
@@ -101,6 +102,7 @@ process.stdin.on('end', async () => {
   const active = sFlag ? null : ['relay-review', 'relay-write'].includes(profName) && !behaviour.startsWith('badprofile') ? { id: profName } : { id: ':workspace' };
   const perms = cfg('permissions') || '';
   const writes = [...perms.matchAll(/"((?:[^"\\]|\\.)*)"="write"/g)].map((m) => JSON.parse(`"${m[1]}"`));
+  if (process.env.FAKE_CODEX_EXTRA_ROOT) writes.push(process.env.FAKE_CODEX_EXTRA_ROOT);
   const netOn = /network=\{enabled=true/.test(perms) || behaviour === 'badnet'; // on, or loopback only (also "enabled")
   const mode = JSON.parse(cfg('sandbox_mode') || '"read-only"');
   const entries = [{ path: { type: 'path', path: os.homedir() }, access: 'deny' }, { path: { type: 'path', path: process.cwd() }, access: behaviour.startsWith('badprofile') ? 'write' : 'read' }, ...writes.map((w) => ({ path: { type: 'path', path: w }, access: 'write' }))];

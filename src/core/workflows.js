@@ -18,7 +18,7 @@ function compile(args) {
         task: [d.task, 'Role: ' + p.role, 'Include SUMMARY: <one line>. End with AGREE or DISAGREE: <one line>.'].join('\n') };
     });
     steps = Array.from({ length: d.rounds * 2 }, (_, i) => pair[i % 2]);
-    args = { cwd: args.cwd, force: args.force, priority: args.priority, context: args.context, deadline_min: args.deadline_min, on_deadline: args.on_deadline, ...steps.shift() };
+    args = { cwd: args.cwd, account: args.account, account_fallback: args.account_fallback, force: args.force, priority: args.priority, context: args.context, deadline_min: args.deadline_min, on_deadline: args.on_deadline, ...steps.shift() };
     dialogue = { roles: d.participants.map(p => p.role), stop: d.stop_when ?? 'agree', turn: 0, summary: '', positions: [] };
   } else if (!Array.isArray(steps) || !steps.length || steps.length > 6) throw Error('steps must contain 1–6 follow-ups.');
   const cleaned = steps.map(s => {

@@ -3,7 +3,10 @@
 // by CLAUDE_CONFIG_DIR. Locating and spawning the binary lives in ../claude.js (also used by login, connect and the
 // CLI); this module is what the engine, usage readings and login checks need from it. Interface: see ./index.js.
 
+const fs = require('fs');
+const path = require('path');
 const setup = require('../setup');
+const workerContext = require('../worker-context');
 const { spawnClaude, accountEnv, killTree, authStatus } = require('../claude');
 const { looksLikeLimit, isJobAuthFailure, looksLikeContextLimit, looksLikeMissingSession, parseReset } = require('../parse');
 
@@ -20,13 +23,13 @@ const id = 'claude';
 // are in the settings schema bundled with Claude Code 2.1.323; ISOLATED_ENV sets the env switch for auto memory too.
 const ISOLATED_SETTINGS = { autoMemoryEnabled: false, includeGitInstructions: false };
 const ISOLATED_ENV = { CLAUDE_CODE_DISABLE_AUTO_MEMORY: '1' };
-function sandboxSettings(hidePaths, { isolated = false } = {}) {
+function sandboxSettings(hidePaths, { isolated = false, sealed = false } = {}) {
   return {
-    ...(isolated ? ISOLATED_SETTINGS : {}),
+    ...(isolated || sealed ? ISOLATED_SETTINGS : {}),
     sandbox: {
       enabled: true, failIfUnavailable: true, allowUnsandboxedCommands: false,
       filesystem: { denyRead: require('../project').compactDenies(hidePaths, { max: Infinity }) }, // compacted with keep paths by the caller
-      network: { allowedDomains: ['*'] },
+      network: { allowedDomains: sealed ? [] : ['*'] },
     },
   };
 }
@@ -49,21 +52,83 @@ const NO_TOOLS_REASON = 'Relay handoff turn: tools are disabled. Write the hando
 const NO_TOOLS_JSON = JSON.stringify({ hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: NO_TOOLS_REASON } });
 const noToolsHook = () => ({ matcher: '*', hooks: [{ type: 'command', command: `printf '%s' ${shq(NO_TOOLS_JSON)}; exit 0` }] });
 
-function buildArgs({ context, stopFile, noTools = false, sessionId, model, effort, permissionMode, allowedTools = [], deniedTools = [], appendSystemPrompt = '', extraArgs = [], hidePaths = [], isolated = false } = {}) {
+// Claude Code's --settings accepts a regular JSON file up to 2 MiB. permissions.deny wins over allow,
+// including for Read rules (https://code.claude.com/docs/en/permissions). Unlike //absolute rules, /path
+// rules anchor at the settings file's directory. Preserve their original CLI anchor at the job's cwd.
+const SETTINGS_MAX_BYTES = 2 * 1024 * 1024;
+function fileRule(rule, cwd) {
+  return rule.replace(/^((?:Read|Edit|Write)\()\/(?!\/)/, (_, tool) => `${tool}/${path.resolve(cwd || '.').split(path.sep).join('/')}/`);
+}
+
+// --restricted ignores user and repository settings (including permissions.allow and hooks).
+// Claude exempts some of its own files from the working-directory check. The hook narrows
+// that exception to this session's saved outputs, even if another session starts concurrently.
+const WEB_TOOLS = ['WebSearch', 'WebFetch'];
+function sealedSettings(cwd, configDir, sid, web) {
+  if (!cwd || !path.isAbsolute(cwd) || !/^[a-zA-Z0-9_-]+$/.test(sid)) throw Error('A sealed run needs an absolute cwd and a valid session id.');
+  // Resolved even before the account's first session creates the folder: the guard compares real paths.
+  const real = p => (fs.existsSync(p) ? fs.realpathSync(p) : p);
+  const root = real(path.join(real(path.resolve(configDir || setup.hubDir())), 'projects'));
+  const results = require('../sessions').folderNames(cwd).map(name => path.join(root, name, sid, 'tool-results'));
+  const guard = path.join(__dirname, '..', '..', 'sealed-read.js');
+  const command = `ELECTRON_RUN_AS_NODE=1 ${[process.execPath, guard, ...(web ? ['--web'] : []), cwd, ...results].map(shq).join(' ')} || exit 2`;
+  // Bare WebFetch grants the tool without adding domains to the shell sandbox.
+  // Keep it a direct tool even on versions that offer a web-fetch subagent.
+  const denyWeb = web ? ['Agent(web-fetch)', ...require('../../sealed-read').denyDomains] : WEB_TOOLS;
+  return {
+    claudeMdExcludes: ['**'],
+    permissions: {
+      blockReadsOutsideWorkingDirectories: true,
+      additionalDirectories: results,
+      allow: [...results.map(dir => require('../project').absRule('Read', path.join(dir, '**'))), ...(web ? WEB_TOOLS : [])],
+      deny: ['Bash', 'PowerShell', ...denyWeb, 'mcp__*', 'Edit', 'Write', 'MultiEdit', 'NotebookEdit'],
+    },
+    hooks: { PreToolUse: [{ matcher: '*', hooks: [{ type: 'command', command }] }] },
+  };
+}
+
+function buildArgs({ context = {}, cwd, stopFile, noTools = false, sessionId, model, effort, permissionMode, allowedTools = [], deniedTools = [], appendSystemPrompt = '', extraArgs = [], hidePaths = [], isolated = false, sealed = false, web = false } = {}) {
   const args = ['-p', '--output-format', 'stream-json', '--verbose'];
+  let settings = { ...context.settings };
+  if (sealed) {
+    const sid = sessionId || require('crypto').randomUUID();
+    settings = sealedSettings(cwd, context.configDir, sid, web === true);
+    if (!sessionId) args.push('--session-id', sid);
+    args.push('--restricted', '--disable-slash-commands', '--tools', ['Read', 'Grep', 'Glob', ...(web === true ? WEB_TOOLS : [])].join(','));
+    permissionMode = 'dontAsk';
+    allowedTools = [];
+    extraArgs = [];
+    appendSystemPrompt = '';
+  }
   if (permissionMode) args.push('--permission-mode', permissionMode);
   if (model) args.push('--model', model);
   if (effort) args.push('--effort', effort);
   if (sessionId) args.push('--resume', sessionId);
-  if (allowedTools.length) args.push('--allowedTools', ...allowedTools); // the rules from Settings, one value each
-  if (deniedTools.length) args.push('--disallowedTools', ...deniedTools); // and the ones workers may never use
+  if (allowedTools.length && allowedTools.reduce((n, r) => n + Buffer.byteLength(r) + 1, 0) <= 8192) {
+    args.push('--allowedTools', ...allowedTools);
+  } else if (allowedTools.length) {
+    settings.permissions = { ...settings.permissions, allow: [...(settings.permissions?.allow || []), ...allowedTools.map(r => fileRule(r, cwd))] };
+  }
+  if (deniedTools.length) {
+    settings.permissions = { ...settings.permissions, deny: [...new Set([...(settings.permissions?.deny || []), ...deniedTools.map(r => fileRule(r, cwd))])] };
+  }
   if (appendSystemPrompt) args.push('--append-system-prompt', appendSystemPrompt); // a task preset's background
-  const settings = { ...context?.settings };
-  if (hidePaths?.length || isolated) Object.assign(settings, sandboxSettings(hidePaths || [], { isolated }));
+  if (hidePaths?.length || isolated || sealed) Object.assign(settings, sandboxSettings(hidePaths || [], { isolated, sealed }));
   if (noTools) settings.hooks = { ...settings.hooks, PreToolUse: [noToolsHook(), ...(settings.hooks?.PreToolUse || [])] };
   if (stopFile) settings.hooks = { ...settings.hooks, PostToolUse: [...(settings.hooks?.PostToolUse || []), stopHook(stopFile)] };
-  if (Object.keys(settings).length) args.push('--settings', JSON.stringify(settings));
-  if (context?.mcpFile) {
+  if (Object.keys(settings).length) {
+    if (extraArgs.some(arg => arg === '--settings' || arg.startsWith('--settings='))) {
+      throw new Error('Worker permissions and hooks conflict with --settings in Relay extra arguments.');
+    }
+    const json = JSON.stringify(settings);
+    const size = Buffer.byteLength(json);
+    if (size > SETTINGS_MAX_BYTES) throw new Error(`Claude --settings exceeds the 2 MiB limit (${size} bytes). Refusing to drop worker permissions.`);
+    args.push('--settings', workerContext.writeContextFile(context, 'settings.json', json));
+  }
+  if (sealed) {
+    const empty = workerContext.writeContextFile(context, 'sealed-servers.json', JSON.stringify({ mcpServers: {} }));
+    args.push('--strict-mcp-config', '--mcp-config', empty);
+  } else if (context?.mcpFile) {
     if (extraArgs.some(arg => arg === '--mcp-config' || arg.startsWith('--mcp-config='))) {
       throw new Error('worker_mcp conflicts with --mcp-config in Relay extra arguments.');
     }
@@ -75,7 +140,11 @@ function buildArgs({ context, stopFile, noTools = false, sessionId, model, effor
 
 const env = (acct, extra = {}) => accountEnv(acct, extra);
 const isolatedEnv = () => ({ ...ISOLATED_ENV });
-const spawn = (args, opts) => spawnClaude(args, opts);
+function spawn(args, opts, workerConfig) {
+  // Workers already have the parsed project config. Health checks and takeovers supply only a cwd.
+  const config = workerConfig ?? (opts?.cwd ? require('../project').loadConfig(opts.cwd).config : null);
+  return spawnClaude(args, { ...opts, workerGitSnapshot: args.includes('--restricted') ? false : config?.workerGitSnapshot });
+}
 const prepare = (acct) => setup.syncSharedFiles(acct.configDir);
 // Before a resume: the session's newest copy (any account's sign-in folder, or ~/.claude) is carried into this
 // account's own projects folder, under Claude Code's folder name for the cwd (core/sessions.js). Returns carry()'s answer.
@@ -186,6 +255,6 @@ const readUsage = (acct, timeoutMs) => require('../usage').fetchUsage(acct, time
 const loginStatus = (acct, timeoutMs) => authStatus(acct, timeoutMs);
 
 module.exports = {
-  workerContext: require('../worker-context'), id, buildArgs, stopHook, noToolsHook, NO_TOOLS_REASON, sandboxSettings, carrySession, ISOLATED_SETTINGS, ISOLATED_ENV, isolatedEnv, env, spawn, killTree, prepare, parseEvent, sessionIdFrom, limitFromEvent, resultFrom, outcome,
+  workerContext, id, buildArgs, stopHook, noToolsHook, NO_TOOLS_REASON, sandboxSettings, carrySession, ISOLATED_SETTINGS, ISOLATED_ENV, isolatedEnv, env, spawn, killTree, prepare, parseEvent, sessionIdFrom, limitFromEvent, resultFrom, outcome,
   detectLimit, detectAuth: isJobAuthFailure, readUsage, loginStatus, toolSummary, toolInput, contextTokens, contextWindowOf, contextWindows,
 };

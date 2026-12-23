@@ -23,6 +23,7 @@ function sandbox(plan, accounts = [['lead', { desktop: true }], ['w1']], { minut
   Object.assign(process.env, {
     RELAY_HOME: path.join(root, 'home'), RELAY_HUB: path.join(root, 'hub'), FAKE_STATE: path.join(root, 'state'),
     FAKE_PLAN: JSON.stringify(plan), RELAY_CLAUDE_CMD: JSON.stringify([process.execPath, FAKE_CLAUDE]),
+    RELAY_CODEX_CMD: JSON.stringify([process.execPath, path.join(__dirname, 'fake-codex.js')]),
     RELAY_TICK: '0.05', RELAY_SLACK: '0', RELAY_PARK_MINUTE_MS: String(minuteMs), RELAY_PARK_STEP_MS: '100', RELAY_BUSY_POLL_MS: '100',
   });
   for (const k of ['RELAY_TAKEOVER', 'FAKE_DELAY_MS', 'FAKE_REPORT', 'RELAY_QUEUE_WAIT_SEC', 'RELAY_BG_WAIT_SEC', 'RELAY_MAX_WAKES']) delete process.env[k];
@@ -93,6 +94,34 @@ test('the leader takes jobs only with its switch on: named while off is refused;
   r = await toolCall('relay_run', { detail: 'full', task: 'x', cwd: s.project, account: 'lead@x.com' });
   assert.match(r.text, /\[relay\] worker lead@x\.com .*finished/);
   assert.equal(s.invocations()[0].account, 'lead');
+});
+
+test('panel account effort: provider levels, validation, status and clearing', async () => {
+  const s = sandbox({}, [['w1'], ['cx', { provider: 'codex', model: 'gpt-6.3-astra' }]]);
+  const p = await panel();
+  try {
+    const save = (name, effort) => p.api('/api/accounts/effort', { name, effort });
+    assert.equal((await save('cx', 'xhigh')).effort, 'xhigh');
+    assert.equal((await save('w1', 'max')).effort, 'max');
+    for (const bad of ['turbo', ['high'], 1, null, undefined]) assert.equal((await save('cx', bad)).status, 400);
+    assert.equal((await save('unknown', 'low')).status, 400);
+    assert.equal((await save('w1', 'ultra')).status, 400);
+    assert.equal(s.store.get('cx').effort, 'xhigh');
+    const state = await p.api('/api/state');
+    assert.deepEqual(state.effortLevels.claude, ['low', 'medium', 'high', 'xhigh', 'max']);
+    assert.deepEqual(state.effortLevels.codex, [...state.effortLevels.claude, 'ultra', 'persistent']);
+    assert.equal(state.accounts.find(a => a.name === 'cx').effort, 'xhigh');
+    assert.equal(state.accounts.find(a => a.name === 'w1').effort, 'max');
+    const status = await toolCall('relay_status', {});
+    assert.match(status.text, /model gpt-6\.3-astra · effort xhigh/);
+    assert.match(status.text, /w1@x\.com .*effort max/);
+    assert.equal((await save('cx', 'ultra')).effort, 'ultra');
+    assert.equal((await save('cx', '')).effort, '');
+    assert.equal(s.store.get('cx').effort, '');
+    assert.equal((await save('w1', 'default')).effort, '');
+  } finally {
+    p.close();
+  }
 });
 
 /* ---------- 1b. the dispatch dialog ---------- */

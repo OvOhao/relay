@@ -12,9 +12,9 @@
 // (workspace trusted or not, sandboxed or not, permission mode). A network command that fails the way a dropped
 // connection does (ssh exit 255, "Connection timed out", "Could not resolve hostname", …) is tried once more about
 // 10 s later before it counts as failed. In a workspace the account has not trusted, network commands are not run:
-// they are reported "skipped (untrusted)", next to the untrusted workspace itself. Checked at most every 6 h per account and
-// project (the tray app), and on demand (relay_health, the panel). Relay never changes an account's trust or
-// permissions: a problem comes with the exact fix for the user.
+// they are reported "skipped (untrusted)", next to the untrusted workspace itself. Checked every 6 h per account and
+// project, sooner after trust or quota changes, and on demand (relay_health, the panel). Relay never changes
+// an account's trust or permissions: a problem comes with the exact fix for the user.
 // When a job's text names a command that a worker refused at its last check (or the worker has not trusted the
 // project), Relay runs the job on a healthy worker when there is one; otherwise it runs anyway with a warning.
 
@@ -24,7 +24,7 @@ const store = require('./store');
 const memory = require('./memory');
 const project = require('./project');
 const fslock = require('./fslock');
-const { providerOf } = require('./backends');
+const { getBackend, providerOf } = require('./backends');
 
 const EVERY_MS = () => Number(process.env.RELAY_HEALTH_EVERY_MS || 6 * 3600e3);
 const file = () => path.join(store.home(), 'health.json');
@@ -152,12 +152,15 @@ const latest = (account, root) => readAll()[key(account, root)] || null;
 // no problem, and it is due again as soon as the account is ready (records from before `limited` existed: by their error).
 const LIMITED_ERROR = 'the account is at its usage limit';
 const isLimitedRecord = (rec) => !!rec && (!!rec.limited || rec.error === LIMITED_ERROR);
-// Is this account's check for this project due: never checked, older than EVERY_MS, or it could not run at a usage
-// limit and the account is ready now.
+const skippedForTrust = (rec) => Array.isArray(rec.results) && rec.results.some(r => r?.status === 'skipped' && r.reason === 'untrusted');
+// Retry early only when the account can now run a check it missed.
+function readyToRecheck(acct, rec) {
+  return store.isReady(acct) && (isLimitedRecord(rec) || (skippedForTrust(rec) && trustOf(acct, rec.root).trusted));
+}
 function isDue(acct, root, now = Date.now()) {
   const rec = latest(acct.name, root);
   if (!rec || now - rec.at >= EVERY_MS()) return true;
-  return isLimitedRecord(rec) && store.isReady(acct);
+  return readyToRecheck(acct, rec);
 }
 // The last records (newest first) for one account and project root.
 const history = (account, root, n = HISTORY_MAX) => ((readHistory()[key(account, root)] || []).slice(-n).reverse());
@@ -307,6 +310,21 @@ async function checkOne(acct, cwd, config, { signal = null } = {}) {
   return rec;
 }
 
+// Report CLI selection once per on-demand check, independently of the Claude worker records.
+function codexHealth(accounts) {
+  let info;
+  try { info = getBackend('codex').codexInfo(); } catch (e) {
+    if (e.code === 'codex_missing' && !accounts.some((a) => providerOf(a) === 'codex')) return '';
+    return `WARNING · ${e.message}`;
+  }
+  if (!info) return '';
+  const versions = new Set(info.candidates.map((c) => c.version).filter(Boolean));
+  const describe = (c) => `${c.path} (${c.version || 'version unknown'})`;
+  const others = info.candidates.filter((c) => c.path !== info.path);
+  const warning = versions.size > 1 ? 'WARNING · Multiple Codex versions installed. ' : '';
+  return `${warning}Relay uses Codex CLI ${describe(info)}.${others.length ? ` Also found ${others.map(describe).join(', ')}.` : ''}`;
+}
+
 // relay_health: every Claude worker (or the one asked for) for the project at cwd. force = ignore the 6-hour rule.
 async function run({ cwd, account = '', force = true, onProgress = () => {}, signal = null } = {}) {
   if (!cwd || !path.isAbsolute(cwd) || !fs.existsSync(cwd)) return { ok: false, text: `relay_health needs cwd, an existing absolute project folder (got: ${cwd || 'nothing'}).`, isError: true };
@@ -314,13 +332,17 @@ async function run({ cwd, account = '', force = true, onProgress = () => {}, sig
   if (pc.error) return { ok: false, text: pc.error, isError: true };
   const config = pc.config;
   const root = rootOf(cwd, config);
-  let workers = store.load().filter(isClaudeWorker);
+  const accounts = store.load();
+  const diagnostics = force ? [codexHealth(accounts), require('./retention').healthLine()].filter(Boolean) : [];
+  let workers = accounts.filter(isClaudeWorker);
   if (account) {
     const want = String(account).trim().toLowerCase();
     workers = workers.filter((w) => w.name.toLowerCase() === want || (w.email || '').toLowerCase() === want);
-    if (!workers.length) return { ok: false, text: `No signed-in Claude worker account "${account}" (relay_status lists them).`, isError: true };
   }
-  if (!workers.length) return { ok: false, text: 'No signed-in Claude worker accounts to check.', isError: true };
+  if (!workers.length) {
+    const why = account ? `No signed-in Claude worker account "${account}" (relay_status lists them).` : 'No signed-in Claude worker accounts to check.';
+    return { ok: false, text: [why, ...diagnostics].join('\n'), isError: true };
+  }
   const due = workers.filter((w) => force || isDue(w, root));
   if (due.length) onProgress(`Checking ${due.map((w) => w.email || w.name).join(', ')}…`);
   const recs = await Promise.all(due.map((w) => checkOne(w, cwd, config, { signal }).catch((e) => {
@@ -333,6 +355,7 @@ async function run({ cwd, account = '', force = true, onProgress = () => {}, sig
   const lines = [
     `Worker health for ${root}${config.file ? '' : ' (no .relay/project.json)'}: ${checks.length ? `${checks.length} health_check${checks.length > 1 ? 's' : ''} (${checks.map((c) => c.cmd).join(' | ')})` : 'no health_checks in the project config, so only workspace trust was checked'}.`,
   ];
+  lines.push(...diagnostics);
   const fixLines = [];
   for (const [i, w] of workers.entries()) {
     const rec = all[i];
@@ -355,7 +378,7 @@ async function run({ cwd, account = '', force = true, onProgress = () => {}, sig
   return { ok: true, text: lines.join('\n'), records: all };
 }
 
-// The tray app: every project with health_checks that had a job in the last 7 days, accounts not checked for 6 h.
+// The tray app: every project with health_checks that had a job in the last 7 days, accounts due for a check.
 async function runDue({ cwds = null } = {}) {
   let list = cwds;
   if (!list) {
@@ -408,22 +431,93 @@ function choose({ cwd, config, text, workers }) {
   };
 }
 
-// The accounts (names) that are ready now and whose latest check in some project could not run at a usage limit: the
-// tray checks them again soon instead of showing an old "not run".
-function limitedReady() {
+// The tray picks an account for an early round. isDue checks each project separately. Records older than EVERY_MS
+// are due in the regular round anyway; leaving them out keeps a record of a removed project from being picked forever.
+function recheckReady(now = Date.now()) {
+  const accounts = new Map(store.load().filter(isClaudeWorker).map(a => [a.name, a]));
   const out = new Set();
   for (const r of Object.values(readAll())) {
-    if (!isLimitedRecord(r) || out.has(r.account)) continue;
-    const a = store.get(r.account);
-    if (a && isClaudeWorker(a) && store.isReady(a)) out.add(r.account);
+    const a = accounts.get(r?.account);
+    if (!a || out.has(a.name) || typeof r.root !== 'string' || !Number.isFinite(r.at) || now - r.at >= EVERY_MS()) continue;
+    if (readyToRecheck(a, r)) out.add(a.name);
   }
   return [...out];
 }
 
-// For relay_status and the panel: the latest record per account (for one project root, or the newest of any).
-function forAccount(account, root = null) {
-  const all = Object.values(readAll()).filter((r) => r.account === account && (!root || r.root === path.resolve(root)));
-  return all.sort((a, b) => b.at - a.at)[0] || null;
+// Current problems for the panel and relay_status. Keep the original trust and run mode in the check history.
+function projectIssues(rec, trust, zh) {
+  const issues = new Set();
+  if (!trust.known) issues.add(zh ? '信任状态未知' : 'trust unknown');
+  else if (!trust.trusted) issues.add(zh ? '未信任' : 'untrusted');
+  if (rec.error) issues.add(zh ? '检查失败' : 'check failed');
+  for (const r of Array.isArray(rec.results) ? rec.results : []) {
+    if (!r) continue;
+    const name = r.name || commandName(r.cmd);
+    if (r.status === 'refused') issues.add(`${name} ${zh ? '被拒' : 'refused'}`);
+    if (r.status === 'allowed' && r.exit != null && r.exit !== 0) issues.add(`${name} ${zh ? '失败' : 'failed'}`);
+    if (r.status === 'not_run' && !rec.error) issues.add(`${name} ${zh ? '未运行' : 'not run'}`);
+  }
+  return [...issues];
 }
 
-module.exports = { isLimitedRecord, isDue, limitedReady, LIMITED_ERROR, commandName, checksOf, trustOf, prompt, parseReport, problems, summary, fixes, checkOne, run, runDue, choose, latest, history, forAccount, rootOf, file, historyFile, isNetworkCheck, networkFailure, EVERY_MS, HISTORY_MAX };
+function summarizeProjects(acct, records, zh) {
+  const groups = new Map();
+  const sep = zh ? '；' : '; ';
+  let good = 0;
+  let limited = false;
+  let pending = false;
+  let hasProblems = false;
+  const projects = records.sort((a, b) => a.root.localeCompare(b.root)).map((rec) => {
+    const project = path.basename(rec.root) || rec.root;
+    const issues = [];
+    if (isLimitedRecord(rec)) {
+      limited = true;
+      issues.push(zh ? '未检查（额度用完）' : 'not checked (usage limit)');
+    } else {
+      const trust = trustOf(acct, rec.root);
+      if (trust.trusted && skippedForTrust(rec)) {
+        pending = true;
+        issues.push(zh ? '待复查' : 'pending re-check');
+      }
+      const problems = projectIssues(rec, trust, zh);
+      if (problems.length) hasProblems = true;
+      issues.push(...problems);
+    }
+    if (!issues.length) good++;
+    for (const issue of issues) {
+      if (!groups.has(issue)) groups.set(issue, []);
+      groups.get(issue).push(project);
+    }
+    return { root: rec.root, project, at: rec.at, status: issues.join(sep) || 'ok' };
+  });
+  const parts = [];
+  for (const [issue, names] of groups) {
+    const short = names.slice(0, 3).map(n => n.length > 16 ? n.slice(0, 11) + '…' : n);
+    if (names.length > short.length) short.push('…');
+    const list = short.join(zh ? '、' : ', ');
+    if (names.length >= 3) parts.push(zh ? `${issue} ${names.length} 个项目（${list}）` : `${issue} in ${names.length} projects (${list})`);
+    else parts.push(issue + (zh ? '：' : ': ') + list);
+  }
+  // Keep the healthy count visible even when a long project name is ellipsized on a narrow card.
+  const others = good && parts.length ? sep + (zh ? `其余 ${good} 个正常` : `${good} other${good === 1 ? '' : 's'} ok`) : '';
+  const summary = (parts.join(sep) || 'ok') + others;
+  return { summary, others, projects, limited, pending, hasProblems };
+}
+
+// health.json already contains just the latest attempt per root. Read it once for the whole view.
+function recentSummaries(language = store.loadSettings().language, now = Date.now()) {
+  const byAccount = new Map();
+  for (const r of Object.values(readAll())) {
+    if (!r?.account || typeof r.root !== 'string' || !Number.isFinite(r.at) || r.at < now - 7 * 86400e3 || r.at > now) continue;
+    if (!byAccount.has(r.account)) byAccount.set(r.account, []);
+    byAccount.get(r.account).push(r);
+  }
+  const summaries = new Map();
+  for (const acct of store.load()) {
+    const records = byAccount.get(acct.name);
+    if (records) summaries.set(acct.name, summarizeProjects(acct, records, language === 'zh'));
+  }
+  return summaries;
+}
+
+module.exports = { isLimitedRecord, isDue, recheckReady, LIMITED_ERROR, commandName, checksOf, trustOf, prompt, parseReport, problems, summary, fixes, checkOne, run, runDue, choose, latest, history, recentSummaries, rootOf, file, historyFile, isNetworkCheck, networkFailure, EVERY_MS, HISTORY_MAX };
